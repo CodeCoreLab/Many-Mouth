@@ -1,0 +1,792 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Many Mouth Install</title>
+<style>
+  :root {
+    --canvas: #f6f5fd;
+    --ink: #0a0a0a;
+    --muted: #7a7a7a;
+    --off: #b8b8b8;
+    --hover: #1f1f1f;
+    --radius: 16px;
+  }
+
+  * { box-sizing: border-box; }
+
+  html, body { height: 100%; margin: 0; }
+
+  body {
+    background: var(--canvas);
+    color: var(--ink);
+    font-family: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei",
+      "PingFang SC", system-ui, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    overflow: hidden;
+    user-select: none;
+    cursor: default;
+  }
+
+  /* 内部面板：纯白底，连续曲率圆角 */
+  #app {
+    height: 100vh;
+    padding: 40px 28px 18px;
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    background: #ffffff;
+    border-radius: var(--radius);
+    corner-shape: squircle;
+    overflow: hidden;
+  }
+
+  .main {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .icons {
+    height: 82px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 16px;
+    pointer-events: none;
+  }
+
+  .icons svg { width: 82px; height: 82px; display: block; }
+
+  .name {
+    margin: 36px 0 0;
+    text-align: center;
+    font-size: 36px;
+    line-height: 1.2;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+  }
+
+  button {
+    font: inherit;
+    color: inherit;
+    cursor: pointer;
+    -webkit-appearance: none;
+    appearance: none;
+  }
+
+  .tools {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 26px;
+  }
+
+  /* 底部三选项：图标 + 文字 */
+  .opt {
+    padding: 0;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    border: 0;
+    background: transparent;
+    color: var(--muted);
+    font-size: 13px;
+    line-height: 1;
+    transition: color 0.15s ease, opacity 0.15s ease;
+  }
+
+  .opt svg { width: 16px; height: 16px; display: block; }
+
+  .opt[hidden] { display: none; }
+
+  .opt:hover { color: var(--ink); }
+
+  /* 安装位置是普通入口，文字固定纯黑；更新模式下不可选 */
+  #btn-file { color: var(--ink); }
+  #btn-file:disabled { cursor: default; }
+  .opt:active { opacity: 0.5; }
+
+  .opt:focus-visible,
+  .install:focus-visible {
+    outline: 2px solid var(--ink);
+    outline-offset: 2px;
+  }
+
+  /* 开机启动：圆圈复选框，勾选时黑底白勾、文字变黑 */
+  .opt[aria-pressed="true"] { color: var(--ink); }
+
+  .circle {
+    width: 16px;
+    height: 16px;
+    border-radius: 50%;
+    border: 1.5px solid currentColor;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--off);
+    transition: background-color 0.15s ease, border-color 0.15s ease;
+  }
+
+  .circle svg { width: 10px; height: 10px; display: none; }
+
+  .opt[aria-pressed="true"] .circle {
+    background: var(--ink);
+    border-color: var(--ink);
+    color: #ffffff;
+  }
+
+  .opt[aria-pressed="true"] .circle svg { display: block; }
+
+  .actions {
+    margin-top: 36px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  /* 安装完成后从左侧冒出的打开网关按钮：与打勾按钮同款胶囊 */
+  .open {
+    width: 0;
+    height: 52px;
+    margin-right: 0;
+    padding: 0;
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border: 0;
+    border-radius: 999px;
+    corner-shape: squircle;
+    background: var(--ink);
+    color: #ffffff;
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
+    overflow: hidden;
+    transition: width 0.5s cubic-bezier(0.4, 0, 0.2, 1), margin-right 0.5s cubic-bezier(0.4, 0, 0.2, 1), opacity 0.25s ease, background-color 0.15s ease, transform 0.12s ease;
+  }
+
+  .open.show {
+    width: 116px;
+    margin-right: 12px;
+    opacity: 1;
+    visibility: visible;
+    pointer-events: auto;
+  }
+
+  .open svg { width: 24px; height: 24px; display: block; flex: none; }
+  .open:hover { background: var(--hover); }
+  .open:active { transform: scale(0.96); }
+  .open:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+
+  .install {
+    width: 116px;
+    height: 52px;
+    padding: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border: 0;
+    border-radius: 999px;
+    corner-shape: squircle;
+    background: var(--ink);
+    color: #ffffff;
+    overflow: hidden;
+    transition: width 0.5s cubic-bezier(0.4, 0, 0.2, 1), background-color 0.15s ease, transform 0.12s ease;
+  }
+
+  /* 安装状态：安装中拉长显示进度，完成后缩回初始长度并显示勾 */
+  .install[data-state="installing"] {
+    width: 280px;
+    pointer-events: none;
+    cursor: default;
+  }
+
+  .install[data-state="done"] { width: 116px; }
+
+  .install svg { width: 24px; height: 24px; display: block; }
+  .install-check svg { width: 22px; height: 22px; }
+  .install:hover { background: var(--hover); }
+  .install:active { transform: scale(0.96); }
+
+  .install-arrow,
+  .install-check {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .install-label {
+    display: none;
+    font-size: 15px;
+    font-weight: 500;
+    letter-spacing: 0.02em;
+    white-space: nowrap;
+  }
+
+  .install-check { display: none; }
+
+  .install[data-state="installing"] .install-arrow { display: none; }
+  .install[data-state="installing"] .install-label {
+    display: inline;
+    animation: install-fade 0.25s ease 0.12s both;
+  }
+
+  .install[data-state="done"] .install-arrow { display: none; }
+  .install[data-state="done"] .install-check {
+    display: inline-flex;
+    animation: install-fade 0.2s ease 0.2s both;
+  }
+
+  .install[data-state="error"] {
+    width: 280px;
+    pointer-events: none;
+    cursor: default;
+  }
+
+  .install[data-state="error"] .install-arrow { display: none; }
+  .install[data-state="error"] .install-label {
+    display: inline;
+    animation: install-fade 0.25s ease 0.12s both;
+  }
+
+  @keyframes install-fade {
+    from { opacity: 0; }
+    to { opacity: 1; }
+  }
+
+  .setup {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+  }
+
+  /* 自绘顶栏：左侧标题 + 右侧最小化/关闭按钮 */
+  .titlebar {
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    height: 34px;
+    z-index: 3;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 10px 0 14px;
+    --wails-draggable: drag;
+  }
+
+  .app-title {
+    font-size: 13px;
+    font-weight: 500;
+    color: #6e6e6e;
+    letter-spacing: 0.01em;
+    white-space: nowrap;
+  }
+
+  .win-controls {
+    display: flex;
+    gap: 4px;
+    --wails-draggable: no-drag;
+  }
+
+  .win-btn {
+    width: 30px;
+    height: 30px;
+    padding: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: #5f5f5f;
+    transition: background-color 0.15s ease, color 0.15s ease;
+  }
+
+  .win-btn svg { width: 12px; height: 12px; display: block; }
+  .win-btn:hover { background: rgba(0, 0, 0, 0.06); color: var(--ink); }
+  .win-btn:active { background: rgba(0, 0, 0, 0.1); }
+  .win-btn:focus-visible { outline: 2px solid var(--ink); outline-offset: 1px; }
+</style>
+</head>
+<body>
+<div id="app">
+  <div class="main">
+    <div class="setup">
+      <div class="icons" aria-hidden="true">
+    <svg viewBox="0 0 256 256" role="img" aria-label="Trae">
+      <defs>
+        <linearGradient id="trae-bg" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0" stop-color="#4ADE80" />
+          <stop offset="0.55" stop-color="#22C55E" />
+          <stop offset="1" stop-color="#15803D" />
+        </linearGradient>
+        <radialGradient id="trae-hl" cx="0.3" cy="0.12" r="0.8">
+          <stop offset="0" stop-color="#ffffff" stop-opacity="0.38" />
+          <stop offset="0.7" stop-color="#ffffff" stop-opacity="0" />
+        </radialGradient>
+      </defs>
+      <rect width="256" height="256" rx="58" fill="url(#trae-bg)" />
+      <rect width="256" height="256" rx="58" fill="url(#trae-hl)" />
+      <rect x="0.75" y="0.75" width="254.5" height="254.5" rx="57.25" fill="none" stroke="#ffffff" stroke-opacity="0.2" stroke-width="1.5" />
+      <rect x="56" y="64" width="144" height="112" rx="24" fill="none" stroke="#ffffff" stroke-opacity="0.45" stroke-width="18" />
+      <rect x="56" y="82" width="144" height="112" rx="24" fill="#0B3B26" stroke="#ffffff" stroke-width="18" />
+      <rect x="-13" y="-13" width="26" height="26" rx="6" transform="translate(104 138) rotate(45)" fill="#ffffff" />
+      <rect x="-13" y="-13" width="26" height="26" rx="6" transform="translate(152 138) rotate(45)" fill="#ffffff" />
+    </svg>
+
+    <svg viewBox="0 0 256 256" role="img" aria-label="XHX">
+      <defs>
+        <linearGradient id="xhx-bg" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0" stop-color="#B4A3DD" />
+          <stop offset="0.55" stop-color="#8B78B8" />
+          <stop offset="1" stop-color="#685691" />
+        </linearGradient>
+        <radialGradient id="xhx-hl" cx="0.3" cy="0.12" r="0.8">
+          <stop offset="0" stop-color="#ffffff" stop-opacity="0.36" />
+          <stop offset="0.7" stop-color="#ffffff" stop-opacity="0" />
+        </radialGradient>
+      </defs>
+      <rect width="256" height="256" rx="58" fill="url(#xhx-bg)" />
+      <rect width="256" height="256" rx="58" fill="url(#xhx-hl)" />
+      <rect x="0.75" y="0.75" width="254.5" height="254.5" rx="57.25" fill="none" stroke="#ffffff" stroke-opacity="0.2" stroke-width="1.5" />
+      <path d="M 52 42 L 84 52 L 68 74 Z" fill="#2F2542" stroke="#2F2542" stroke-width="9" stroke-linejoin="round" />
+      <path d="M 204 42 L 172 52 L 188 74 Z" fill="#2F2542" stroke="#2F2542" stroke-width="9" stroke-linejoin="round" />
+      <path d="M 128 80 C 120 74 108 70 96 72 C 82 74 62 94 44 112 Q 36 120 44 128 C 56 142 66 160 74 178 Q 78 196 96 196 L 160 196 Q 178 196 182 178 C 190 160 200 142 212 128 Q 220 120 212 112 C 194 94 174 74 160 72 C 148 70 136 74 128 80 Z" fill="#2F2542" />
+      <path d="M 128 92 Q 133 92 138 98 L 184 140 Q 192 148 185 156 L 146 190 Q 136 198 126 190 L 71 156 Q 64 148 72 140 L 118 98 Q 122 92 128 92 Z" fill="#F7F3FF" />
+      <path d="M 112 128 Q 108 128 111 134 L 121 146 Q 125 151 128 151 Q 131 151 135 146 L 145 134 Q 148 128 144 128 Z" fill="#2F2542" />
+      <path d="M 134 190 L 166 158" fill="none" stroke="#2F2542" stroke-width="12" stroke-linecap="round" />
+      <circle cx="92" cy="114" r="10" fill="#F7F3FF" />
+      <circle cx="164" cy="114" r="10" fill="#F7F3FF" />
+    </svg>
+
+    <svg viewBox="0 0 256 256" role="img" aria-label="Buddy">
+      <defs>
+        <linearGradient id="buddy-bg" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0" stop-color="#67E8F9" />
+          <stop offset="0.55" stop-color="#22D3EE" />
+          <stop offset="1" stop-color="#0891B2" />
+        </linearGradient>
+        <radialGradient id="buddy-hl" cx="0.3" cy="0.12" r="0.8">
+          <stop offset="0" stop-color="#ffffff" stop-opacity="0.38" />
+          <stop offset="0.7" stop-color="#ffffff" stop-opacity="0" />
+        </radialGradient>
+        <linearGradient id="buddy-face" x1="0.15" y1="0.1" x2="0.85" y2="0.95">
+          <stop offset="0" stop-color="#0B4A63" />
+          <stop offset="1" stop-color="#0E7490" />
+        </linearGradient>
+      </defs>
+      <rect width="256" height="256" rx="58" fill="url(#buddy-bg)" />
+      <rect width="256" height="256" rx="58" fill="url(#buddy-hl)" />
+      <rect x="0.75" y="0.75" width="254.5" height="254.5" rx="57.25" fill="none" stroke="#ffffff" stroke-opacity="0.2" stroke-width="1.5" />
+      <path d="M 132 228 L 132 196 C 132 174 146 160 166 148 C 184 136 208 128 228 124 L 228 196 Q 228 228 196 228 Z" fill="url(#buddy-face)" />
+      <path d="M 186 32 C 202 54 220 86 228 110 L 228 124 C 208 128 184 136 166 148 C 146 160 132 174 132 196 L 132 228 L 84 228 L 84 190 C 68 172 50 150 38 134 C 50 126 70 118 88 114 C 104 108 120 104 136 96 C 152 80 172 56 186 32 Z" fill="#F0FDFF" />
+      <path d="M 192 154 L 209 181" fill="none" stroke="#F0FDFF" stroke-width="18" stroke-linecap="round" />
+      <path d="M 152 190 L 173 213" fill="none" stroke="#F0FDFF" stroke-width="18" stroke-linecap="round" />
+    </svg>
+  </div>
+
+    <h1 class="name" id="app-name">Many Mouth Install</h1>
+
+    <div class="actions">
+      <button class="open" id="btn-open" type="button" aria-label="打开网关" title="打开网关">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M13.5 5.5h5v5" />
+          <path d="M18.5 5.5 11 13" />
+          <path d="M10 6.5H7a2 2 0 0 0-2 2v8.5a2 2 0 0 0 2 2h8.5a2 2 0 0 0 2-2v-3" />
+        </svg>
+      </button>
+      <button class="install" id="btn-install" type="button" data-state="idle" aria-label="Install" title="Install">
+        <span class="install-arrow" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M5.5 12h12.5" />
+            <path d="m12 5.5 6.5 6.5-6.5 6.5" />
+          </svg>
+        </span>
+        <span class="install-label" id="install-label" aria-hidden="true"></span>
+        <span class="install-check" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M5 12.5 9.8 17.3 19 7.5" />
+          </svg>
+        </span>
+      </button>
+    </div>
+    </div>
+  </div>
+
+  <div class="tools">
+    <button class="opt" id="btn-file" type="button">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M3.5 7.5a2 2 0 0 1 2-2h3.4l2 2.2h7.6a2 2 0 0 1 2 2v7.6a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z" />
+      </svg>
+      <span id="lbl-file">安装位置</span>
+    </button>
+    <button class="opt" id="btn-desktop" type="button" aria-pressed="true">
+      <span class="circle" aria-hidden="true">
+        <svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M2.5 6.2 5 8.7 9.5 3.5" />
+        </svg>
+      </span>
+      <span id="lbl-desktop">桌面图标</span>
+    </button>
+    <button class="opt" id="btn-autostart" type="button" aria-pressed="true">
+      <span class="circle" aria-hidden="true">
+        <svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M2.5 6.2 5 8.7 9.5 3.5" />
+        </svg>
+      </span>
+      <span id="lbl-autostart">开机启动</span>
+    </button>
+    <button class="opt" id="btn-backup" type="button" aria-pressed="true" hidden>
+      <span class="circle" aria-hidden="true">
+        <svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M2.5 6.2 5 8.7 9.5 3.5" />
+        </svg>
+      </span>
+      <span id="lbl-backup">备份账号数据</span>
+    </button>
+  </div>
+</div>
+
+<div class="titlebar">
+  <span class="app-title" id="app-title">Many Mouth Install</span>
+  <div class="win-controls">
+  <button class="win-btn" id="btn-win-min" type="button" aria-label="最小化" title="最小化">
+    <svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true">
+      <path d="M2 6h8" />
+    </svg>
+  </button>
+  <button class="win-btn" id="btn-win-close" type="button" aria-label="关闭" title="关闭">
+    <svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true">
+      <path d="M2.5 2.5l7 7M9.5 2.5l-7 7" />
+    </svg>
+  </button>
+  </div>
+</div>
+
+<script>
+(function () {
+  'use strict';
+
+  var text = {
+    location: '安装位置',
+    pickLocation: '选择安装位置',
+    desktop: '桌面图标',
+    autostart: '开机启动',
+    backup: '备份账号数据',
+    open: '打开网关',
+    minimise: '最小化',
+    close: '关闭',
+    mode: {
+      install: { title: 'Many Mouth Install', action: 'Install', verb: 'Installing', done: 'Installed' },
+      update: { title: 'Many Mouth Update', action: 'Update', verb: 'Updating', done: 'Updated' },
+      uninstall: { title: 'Many Mouth Uninstall', action: 'Uninstall', verb: 'Uninstalling', done: 'Uninstalled' }
+    }
+  };
+
+  var mode = 'install';
+  var installDir = '';
+  var installPct = 0;
+  var installDoneTimer = 0;
+  var installError = '';
+
+  function $(id) { return document.getElementById(id); }
+  function bindings() {
+    return (window.go && window.go.main && window.go.main.App) || null;
+  }
+
+  function installState() {
+    return $('btn-install').getAttribute('data-state') || 'idle';
+  }
+
+  function modeText() {
+    return text.mode[mode] || text.mode.install;
+  }
+
+  function renderInstall() {
+    var el = $('btn-install');
+    var m = modeText();
+    var st = installState();
+    if (st === 'installing') {
+      var text = m.verb + '... ' + installPct + '%';
+      $('install-label').textContent = text;
+      el.setAttribute('aria-label', text);
+      el.title = text;
+    } else if (st === 'error') {
+      var failText = m.action + ' failed';
+      $('install-label').textContent = failText;
+      el.setAttribute('aria-label', installError || failText);
+      el.title = installError || failText;
+    } else if (st === 'done') {
+      el.setAttribute('aria-label', m.done);
+      el.title = m.done;
+    } else {
+      el.setAttribute('aria-label', m.action);
+      el.title = m.action;
+    }
+  }
+
+  function installFailed(msg) {
+    var el = $('btn-install');
+    installError = msg || '';
+    window.clearTimeout(installDoneTimer);
+    el.setAttribute('data-state', 'error');
+    el.removeAttribute('aria-busy');
+    renderInstall();
+    installDoneTimer = window.setTimeout(function () {
+      if (installState() !== 'error') return;
+      el.setAttribute('data-state', 'idle');
+      renderInstall();
+    }, 2400);
+  }
+
+  function installDone() {
+    var el = $('btn-install');
+    installPct = 100;
+    renderInstall();
+    window.clearTimeout(installDoneTimer);
+    installDoneTimer = window.setTimeout(function () {
+      el.setAttribute('data-state', 'done');
+      el.removeAttribute('aria-busy');
+      renderInstall();
+      if (mode !== 'uninstall') {
+        $('btn-open').classList.add('show');
+      }
+      finishInstall();
+    }, 350);
+  }
+
+  function startInstall() {
+    var app = bindings();
+    if (!app || typeof app.StartInstall !== 'function') return;
+    var el = $('btn-install');
+    if (installState() === 'installing') return;
+    installPct = 0;
+    installError = '';
+    el.setAttribute('data-state', 'installing');
+    el.setAttribute('aria-busy', 'true');
+    renderInstall();
+    var backupOn = $('btn-backup').getAttribute('aria-pressed') === 'true';
+    app.StartInstall(installDir || '', backupOn).catch(function (err) {
+      installFailed(err && err.message ? String(err.message) : '');
+    });
+  }
+
+  // 更新前先比对版本：安装包不高于已装版本时提示并询问是否重新安装。
+  function confirmVersionThenInstall() {
+    var app = bindings();
+    if (!app || typeof app.VersionBlocked !== 'function') { startInstall(); return; }
+    app.VersionBlocked().then(function (blocked) {
+      if (!blocked) { startInstall(); return; }
+      if (typeof app.ConfirmReinstall !== 'function') return;
+      return app.ConfirmReinstall().then(function (ok) {
+        if (ok) startInstall();
+      });
+    }).catch(function () { startInstall(); });
+  }
+
+  function finishInstall() {
+    var app = bindings();
+    if (mode === 'uninstall') return;
+    if (app && typeof app.InstallCompleted === 'function') {
+      app.InstallCompleted().catch(function () {});
+    }
+  }
+
+  function bindEvents() {
+    if (!window.runtime || typeof window.runtime.EventsOn !== 'function') return;
+    window.runtime.EventsOn('install:progress', function (pct) {
+      if (installState() !== 'installing') return;
+      var v = Number(pct);
+      if (!isFinite(v)) return;
+      v = Math.max(0, Math.min(100, Math.round(v)));
+      if (v > installPct) {
+        installPct = v;
+        renderInstall();
+      }
+    });
+    window.runtime.EventsOn('install:done', function () {
+      if (installState() !== 'installing') return;
+      installDone();
+    });
+    window.runtime.EventsOn('install:error', function (msg) {
+      if (installState() !== 'installing') return;
+      installFailed(msg ? String(msg) : '');
+    });
+  }
+
+  function openGateway() {
+    var app = bindings();
+    if (app && typeof app.OpenGateway === 'function') {
+      app.OpenGateway().catch(function () {});
+      return;
+    }
+    window.open('http://127.0.0.1:18792', '_blank');
+  }
+
+  function render() {
+    var t = text;
+    var m = modeText();
+    var uninstall = mode === 'uninstall';
+    document.title = m.title;
+    $('app-name').textContent = m.title;
+    $('app-title').textContent = m.title;
+    $('lbl-file').textContent = t.location;
+    $('lbl-desktop').textContent = t.desktop;
+    $('lbl-autostart').textContent = t.autostart;
+    $('lbl-backup').textContent = t.backup;
+    // 卸载模式只显示“备份账号数据”，其余安装选项隐藏
+    $('btn-file').hidden = uninstall;
+    $('btn-desktop').hidden = uninstall;
+    $('btn-autostart').hidden = uninstall;
+    $('btn-backup').hidden = !uninstall;
+    // 更新模式固定沿用原安装目录，不允许重新选择
+    $('btn-file').disabled = mode === 'update';
+    renderInstall();
+    $('btn-file').title = installDir ? t.pickLocation + ' — ' + installDir : t.pickLocation;
+    $('btn-file').setAttribute('aria-label', t.pickLocation);
+    $('btn-desktop').title = t.desktop;
+    $('btn-desktop').setAttribute('aria-label', t.desktop);
+    $('btn-autostart').title = t.autostart;
+    $('btn-autostart').setAttribute('aria-label', t.autostart);
+    $('btn-backup').title = t.backup;
+    $('btn-backup').setAttribute('aria-label', t.backup);
+    $('btn-open').title = t.open;
+    $('btn-open').setAttribute('aria-label', t.open);
+    $('btn-win-min').title = t.minimise;
+    $('btn-win-min').setAttribute('aria-label', t.minimise);
+    $('btn-win-close').title = t.close;
+    $('btn-win-close').setAttribute('aria-label', t.close);
+  }
+
+  function syncTitle() {
+    var app = bindings();
+    if (!app) return;
+    var title = modeText().title + (installDir ? ' — ' + installDir : '');
+    app.SetTitle(title).catch(function () {});
+  }
+
+  function init() {
+    render();
+    var app = bindings();
+    if (!app) return;
+    bindEvents();
+    var apply = function (info) {
+      if (info && typeof info === 'object') {
+        if (typeof info.mode === 'string' && text.mode[info.mode]) mode = info.mode;
+        if (typeof info.installDir === 'string' && info.installDir) installDir = info.installDir;
+        if (typeof info.autostart === 'boolean') {
+          $('btn-autostart').setAttribute('aria-pressed', String(info.autostart));
+        }
+        if (typeof info.desktop === 'boolean') {
+          $('btn-desktop').setAttribute('aria-pressed', String(info.desktop));
+        }
+        if (typeof info.backup === 'boolean') {
+          $('btn-backup').setAttribute('aria-pressed', String(info.backup));
+        }
+      }
+      render();
+      syncTitle();
+    };
+    if (typeof app.Bootstrap === 'function') {
+      app.Bootstrap().then(apply).catch(function () {});
+    } else if (typeof app.DefaultInstallDir === 'function') {
+      app.DefaultInstallDir().then(function (dir) {
+        apply({ installDir: dir });
+      }).catch(function () {});
+    }
+  }
+
+  (function waitBindings(retries) {
+    if (bindings() || retries <= 0) { init(); return; }
+    window.setTimeout(function () { waitBindings(retries - 1); }, 50);
+  })(20);
+
+  $('btn-desktop').addEventListener('click', function () {
+    var el = $('btn-desktop');
+    var on = el.getAttribute('aria-pressed') === 'true';
+    var next = !on;
+    el.setAttribute('aria-pressed', String(next));
+    var app = bindings();
+    if (app && typeof app.SetDesktop === 'function') {
+      app.SetDesktop(next).catch(function () {});
+    }
+  });
+
+  $('btn-backup').addEventListener('click', function () {
+    var el = $('btn-backup');
+    var on = el.getAttribute('aria-pressed') === 'true';
+    el.setAttribute('aria-pressed', String(!on));
+  });
+
+  $('btn-autostart').addEventListener('click', function () {
+    var el = $('btn-autostart');
+    var on = el.getAttribute('aria-pressed') === 'true';
+    var next = !on;
+    el.setAttribute('aria-pressed', String(next));
+    var app = bindings();
+    if (app && typeof app.SetAutostart === 'function') {
+      app.SetAutostart(next).catch(function () {});
+    }
+  });
+
+  $('btn-file').addEventListener('click', function () {
+    if (mode === 'update') return;
+    var app = bindings();
+    if (!app) return;
+    app.PickFolder(installDir || '').then(function (picked) {
+      if (!picked) return;
+      installDir = picked;
+      render();
+      syncTitle();
+    }).catch(function () {});
+  });
+
+  $('btn-win-min').addEventListener('click', function () {
+    var app = bindings();
+    if (app) app.Minimise().catch(function () {});
+  });
+
+  $('btn-win-close').addEventListener('click', function () {
+    var app = bindings();
+    if (!app) return;
+    var fn = (typeof app.CloseWindow === 'function') ? app.CloseWindow : app.Quit;
+    fn.call(app).catch(function () {});
+  });
+
+  $('btn-install').addEventListener('click', function () {
+    if (installState() === 'done') {
+      // 卸载完成后的勾：退出；安装/更新完成后勾只隐藏窗口，不再打开网关
+      var app = bindings();
+      if (mode === 'uninstall') {
+        if (app && typeof app.Quit === 'function') app.Quit().catch(function () {});
+        return;
+      }
+      if (app && typeof app.HideWindow === 'function') {
+        app.HideWindow().catch(function () {});
+      }
+      return;
+    }
+    if (installState() === 'installing') return;
+    confirmVersionThenInstall();
+  });
+
+  $('btn-open').addEventListener('click', function () {
+    openGateway();
+    var app = bindings();
+    if (app && typeof app.HideWindow === 'function') {
+      app.HideWindow().catch(function () {});
+    } else if (app && typeof app.CloseWindow === 'function') {
+      app.CloseWindow().catch(function () {});
+    }
+  });
+})();
+</script>
+</body>
+</html>

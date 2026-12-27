@@ -1,0 +1,21 @@
+services:
+  many-mouth:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ${MANY_MOUTH_IMAGE:-many-mouth:latest}
+    container_name: many-mouth
+    restart: unless-stopped
+    ports:
+      - "${TRAE_MOUTH_PORT:-18792}:${TRAE_MOUTH_PORT:-18792}"
+    env_file:
+      - .env
+    environment:
+      TRAE_MOUTH_HOST: 0.0.0.0
+      TRAE_MOUTH_DATA_DIR: /app/data
+      TZ: Asia/Shanghai
+    volumes:
+      - many-mouth-data:/app/data
+
+volumes:
+  many-mouth-data:

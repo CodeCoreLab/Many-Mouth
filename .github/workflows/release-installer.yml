@@ -1,0 +1,138 @@
+name: Release Installer
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "可选：写入安装包的版本号（留空沿用仓库根目录 VERSION 或 0.1）"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  installer:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: "go.mod"
+          cache-dependency-path: "go.sum"
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: "web/admin/package-lock.json"
+
+      - name: Build admin frontend
+        working-directory: "web/admin"
+        run: |
+          npm ci
+          npm run build
+
+      - name: Sync installer frontend
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "installer/frontend/dist" | Out-Null
+          Copy-Item "installer/frontend/index.html" "installer/frontend/dist/index.html" -Force
+
+      - name: Resolve version
+        shell: pwsh
+        run: |
+          $ver = ""
+          if ("${{ github.ref_type }}" -eq "tag") {
+            $ver = "${{ github.ref_name }}".TrimStart("v")
+          } elseif ("${{ inputs.version }}" -ne "") {
+            $ver = "${{ inputs.version }}".TrimStart("v")
+          }
+          if ($ver -ne "") {
+            Set-Content -Path "VERSION" -Value $ver -Encoding ascii -NoNewline
+            Write-Output "version=$ver"
+          } else {
+            Write-Output "version=unchanged"
+          }
+
+      - name: Build gateway payload
+        shell: pwsh
+        run: ./installer/build-payload.ps1
+
+      - name: Install Wails CLI
+        run: go install github.com/wailsapp/wails/v2/cmd/wails@v2.17.4
+
+      - name: Add Go bin to PATH
+        shell: pwsh
+        run: |
+          "$(go env GOPATH)\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Build installer
+        working-directory: installer
+        shell: pwsh
+        run: wails build -s -skipbindings -trimpath -o ManyMouth-Setup.exe
+
+      - name: Build release package
+        shell: pwsh
+        run: |
+          $env:CGO_ENABLED = "0"
+          $env:GOOS = "windows"
+          $env:GOARCH = "amd64"
+          go build -trimpath -ldflags "-s -w" -o gateway.exe ./cmd/gateway
+          if ($LASTEXITCODE -ne 0) { throw "gateway windows build failed" }
+          $env:GOOS = "linux"
+          $env:GOARCH = "amd64"
+          go build -trimpath -ldflags "-s -w" -o gateway ./cmd/gateway
+          if ($LASTEXITCODE -ne 0) { throw "gateway linux build failed" }
+
+          $stage = "release-package"
+          Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          git archive --format=zip -o release-source.zip HEAD
+          if ($LASTEXITCODE -ne 0) { throw "git archive failed" }
+          Expand-Archive -Path release-source.zip -DestinationPath $stage -Force
+          Remove-Item release-source.zip -Force
+          Copy-Item gateway.exe, gateway, VERSION -Destination $stage -Force
+          New-Item -ItemType Directory -Force -Path (Join-Path $stage "web/admin/dist") | Out-Null
+          Copy-Item "web/admin/dist/*" (Join-Path $stage "web/admin/dist") -Recurse -Force
+          Remove-Item gateway.exe, gateway -Force
+
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          [System.IO.Compression.ZipFile]::CreateFromDirectory((Resolve-Path $stage).Path, (Join-Path (Get-Location).Path "ManyMouth.zip"), [System.IO.Compression.CompressionLevel]::Optimal, $false)
+          Remove-Item -Recurse -Force $stage
+
+          $zipHash = (Get-FileHash -Path "ManyMouth.zip" -Algorithm SHA256).Hash.ToLower()
+          Set-Content -Path "ManyMouth.zip.sha256" -Value "$zipHash  ManyMouth.zip" -Encoding ascii
+          $exeHash = (Get-FileHash -Path "installer/build/bin/ManyMouth-Setup.exe" -Algorithm SHA256).Hash.ToLower()
+          Set-Content -Path "ManyMouth-Setup.exe.sha256" -Value "$exeHash  ManyMouth-Setup.exe" -Encoding ascii
+          Get-Item "ManyMouth.zip", "ManyMouth.zip.sha256", "ManyMouth-Setup.exe.sha256" | Select-Object Name, Length
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ManyMouth-Setup
+          path: |
+            installer/build/bin/ManyMouth-Setup.exe
+            ManyMouth-Setup.exe.sha256
+            ManyMouth.zip
+            ManyMouth.zip.sha256
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            installer/build/bin/ManyMouth-Setup.exe
+            ManyMouth-Setup.exe.sha256
+            ManyMouth.zip
+            ManyMouth.zip.sha256

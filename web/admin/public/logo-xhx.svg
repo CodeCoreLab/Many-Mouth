@@ -1,0 +1,69 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="Many Mouth — Xhx">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#B4A3DD"/>
+      <stop offset="0.55" stop-color="#8B78B8"/>
+      <stop offset="1" stop-color="#685691"/>
+    </linearGradient>
+    <radialGradient id="hl" cx="0.3" cy="0.12" r="0.8">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.36"/>
+      <stop offset="0.7" stop-color="#ffffff" stop-opacity="0"/>
+    </radialGradient>
+    <filter id="shadow" x="-40%" y="-40%" width="180%" height="180%">
+      <feDropShadow dx="0" dy="6" stdDeviation="8" flood-color="#2F2542" flood-opacity="0.32"/>
+    </filter>
+  </defs>
+
+  <rect width="256" height="256" rx="58" fill="url(#bg)"/>
+  <rect width="256" height="256" rx="58" fill="url(#hl)"/>
+  <rect x="0.75" y="0.75" width="254.5" height="254.5" rx="57.25" fill="none"
+        stroke="#ffffff" stroke-opacity="0.2" stroke-width="1.5"/>
+
+  <g filter="url(#shadow)">
+    <!-- ears -->
+    <path d="M 52 42 L 84 52 L 68 74 Z" fill="#2F2542" stroke="#2F2542" stroke-width="9" stroke-linejoin="round"/>
+    <path d="M 204 42 L 172 52 L 188 74 Z" fill="#2F2542" stroke="#2F2542" stroke-width="9" stroke-linejoin="round"/>
+
+    <!-- head mask -->
+    <path d="M 128 80
+             C 120 74 108 70 96 72
+             C 82 74 62 94 44 112
+             Q 36 120 44 128
+             C 56 142 66 160 74 178
+             Q 78 196 96 196
+             L 160 196
+             Q 178 196 182 178
+             C 190 160 200 142 212 128
+             Q 220 120 212 112
+             C 194 94 174 74 160 72
+             C 148 70 136 74 128 80 Z" fill="#2F2542"/>
+
+    <!-- white muzzle -->
+    <path d="M 128 92
+             Q 133 92 138 98
+             L 184 140
+             Q 192 148 185 156
+             L 146 190
+             Q 136 198 126 190
+             L 71 156
+             Q 64 148 72 140
+             L 118 98
+             Q 122 92 128 92 Z" fill="#F7F3FF"/>
+
+    <!-- dark nose -->
+    <path d="M 112 128
+             Q 108 128 111 134
+             L 121 146
+             Q 125 151 128 151
+             Q 131 151 135 146
+             L 145 134
+             Q 148 128 144 128 Z" fill="#2F2542"/>
+
+    <!-- dark diagonal slash through lower-right muzzle -->
+    <path d="M 134 190 L 166 158" fill="none" stroke="#2F2542" stroke-width="12" stroke-linecap="round"/>
+
+    <!-- eyes -->
+    <circle cx="92" cy="114" r="10" fill="#F7F3FF"/>
+    <circle cx="164" cy="114" r="10" fill="#F7F3FF"/>
+  </g>
+</svg>

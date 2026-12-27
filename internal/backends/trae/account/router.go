@@ -1,0 +1,612 @@
+package account
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math"
+	"net/http"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/many-mouth/many-mouth/internal/core/config"
+	"github.com/many-mouth/many-mouth/internal/core/model"
+	"github.com/many-mouth/many-mouth/internal/core/provider"
+)
+
+// ErrNoAccount 表示当前没有满足条件的可用账号。
+var ErrNoAccount = errors.New("trae: no available account")
+
+const (
+	// 积分耗尽（1008/4008）冷却一天。
+	creditsCooldown = config.SecondsPerDay
+	// 对话粘性默认保留 24 小时。
+	defaultAffinityTTL = config.SecondsPerDay
+)
+
+// RouterOptions 控制选号策略。
+type RouterOptions struct {
+	AffinityTTL        int64
+	CooldownSeconds    int64
+	DefaultConcurrency int
+	// MinCredits 低于它不再接新请求；没有余额记录的账号不受限。
+	MinCredits float64
+	// PreferExpiring 新对话优先挑有临期积分的账号。
+	PreferExpiring bool
+	ExpiringWindow int64
+	// RotationIdleSeconds / RotationCreditShare 控制粘性会话何时轮转。
+	RotationIdleSeconds int64
+	RotationCreditShare float64
+	// Shared=true 时在途计数写 SQLite（多 worker 共享容量），否则只放内存。
+	Shared bool
+	Now    func() int64
+}
+
+// Router 负责可用账号过滤、粘性选号、并发计数与失败冷却。
+type Router struct {
+	store *Store
+	opts  RouterOptions
+
+	mu             sync.Mutex
+	inflight       map[string]int
+	rows           map[string][]int64
+	cursors        map[string]int
+	leaseOnce      sync.Once
+	leaseCloseOnce sync.Once
+	leaseStop      chan struct{}
+	leaseDone      chan struct{}
+}
+
+func NewRouter(store *Store, opts RouterOptions) *Router {
+	if opts.AffinityTTL <= 0 {
+		opts.AffinityTTL = defaultAffinityTTL
+	}
+	if opts.CooldownSeconds <= 0 {
+		opts.CooldownSeconds = 120
+	}
+	if opts.DefaultConcurrency <= 0 {
+		opts.DefaultConcurrency = 3
+	}
+	if opts.Now == nil {
+		opts.Now = func() int64 { return time.Now().Unix() }
+	}
+	router := &Router{
+		store:    store,
+		opts:     opts,
+		inflight: map[string]int{},
+		rows:     map[string][]int64{},
+		cursors:  map[string]int{},
+	}
+	if opts.Shared {
+		router.startLeaseRenewal()
+	}
+	return router
+}
+
+func (r *Router) startLeaseRenewal() {
+	if r == nil {
+		return
+	}
+	r.leaseOnce.Do(func() {
+		stop := make(chan struct{})
+		done := make(chan struct{})
+		r.mu.Lock()
+		r.leaseStop = stop
+		r.leaseDone = done
+		r.mu.Unlock()
+		go func() {
+			defer close(done)
+			ticker := time.NewTicker(time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-stop:
+					return
+				case <-ticker.C:
+					r.touchLeases()
+				}
+			}
+		}()
+	})
+}
+
+// Close 停止共享模式下的在途租约续租 goroutine；可重复调用。
+func (r *Router) Close() {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	stop, done := r.leaseStop, r.leaseDone
+	r.mu.Unlock()
+	if stop == nil {
+		return
+	}
+	r.leaseCloseOnce.Do(func() { close(stop) })
+	if done != nil {
+		<-done
+	}
+}
+
+func (r *Router) touchLeases() {
+	if r == nil || r.store == nil {
+		return
+	}
+	r.mu.Lock()
+	shared := r.opts.Shared
+	var ids []int64
+	if shared {
+		for _, list := range r.rows {
+			ids = append(ids, list...)
+		}
+	}
+	r.mu.Unlock()
+	if !shared || len(ids) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_ = r.store.TouchLeases(ctx, ids)
+}
+
+// Configure 热更新选号参数（对齐 admin PATCH 后无需重启）。
+func (r *Router) Configure(opts RouterOptions) {
+	if r == nil {
+		return
+	}
+	if opts.AffinityTTL <= 0 {
+		opts.AffinityTTL = defaultAffinityTTL
+	}
+	if opts.CooldownSeconds <= 0 {
+		opts.CooldownSeconds = 120
+	}
+	if opts.DefaultConcurrency <= 0 {
+		opts.DefaultConcurrency = 3
+	}
+	r.mu.Lock()
+	if opts.Now == nil {
+		opts.Now = r.opts.Now
+	}
+	r.opts = opts
+	shared := opts.Shared
+	r.mu.Unlock()
+	if shared {
+		r.startLeaseRenewal()
+	}
+}
+
+func (r *Router) now() int64 {
+	if r.opts.Now != nil {
+		return r.opts.Now()
+	}
+	return time.Now().Unix()
+}
+
+// FilterCandidates 按白名单、排除列表、状态与 model_requests_enabled 过滤候选账号。
+// 冷却已到期的账号视为 active，并通过第二个返回值告知调用方需要回写状态。
+func FilterCandidates(records []AccountRecord, allowed, excluded map[string]struct{}, now int64) ([]AccountRecord, []string) {
+	out := make([]AccountRecord, 0, len(records))
+	var reactivated []string
+	for _, rec := range records {
+		if allowed != nil {
+			if _, ok := allowed[rec.ID]; !ok {
+				continue
+			}
+		}
+		if excluded != nil {
+			if _, ok := excluded[rec.ID]; ok {
+				continue
+			}
+		}
+		switch rec.Status {
+		case StatusActive:
+			if rec.ModelRequestsEnabled {
+				out = append(out, rec)
+			}
+		case StatusCooldown:
+			if rec.CooldownUntil > 0 && rec.CooldownUntil <= now {
+				rec.Status = StatusActive
+				rec.StatusReason = ""
+				rec.CooldownUntil = 0
+				reactivated = append(reactivated, rec.ID)
+				if rec.ModelRequestsEnabled {
+					out = append(out, rec)
+				}
+			}
+		}
+	}
+	return out, reactivated
+}
+
+// Active 返回当前可用账号（已处理冷却到期恢复与 model_requests_enabled）。
+func (r *Router) Active(ctx context.Context, allowed map[string]struct{}) ([]AccountRecord, error) {
+	records, err := r.store.List(ctx)
+	if err != nil {
+		return nil, err
+	}
+	candidates, reactivated := FilterCandidates(records, allowed, nil, r.now())
+	for _, id := range reactivated {
+		_ = r.store.SetStatus(ctx, id, StatusActive, "", 0)
+	}
+	return candidates, nil
+}
+
+// Pick 按 PickPolicy 选号：池/白名单/排除列表 → 状态过滤 → 积分闸值 → 会话粘性 → 临期/积分/并发/轮转。
+func (r *Router) Pick(ctx context.Context, policy model.PickPolicy) (*AccountRecord, error) {
+	var allowed map[string]struct{}
+	if policy.PoolID != "" {
+		ids, err := r.store.PoolAccountIDs(ctx, policy.PoolID)
+		if err != nil {
+			return nil, err
+		}
+		// 池为空时白名单为空集合，结果是无号可用，而不是回落全部账号。
+		allowed = ids
+	} else if len(policy.AllowedAccounts) > 0 {
+		allowed = make(map[string]struct{}, len(policy.AllowedAccounts))
+		for _, id := range policy.AllowedAccounts {
+			if id != "" {
+				allowed[id] = struct{}{}
+			}
+		}
+	}
+	excluded := make(map[string]struct{}, len(policy.ExcludeAccounts))
+	for _, id := range policy.ExcludeAccounts {
+		if id != "" {
+			excluded[id] = struct{}{}
+		}
+	}
+
+	records, err := r.store.List(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if disabled := r.store.DisabledPools(ctx); len(disabled) > 0 {
+		filtered := records[:0]
+		for _, rec := range records {
+			if rec.PoolID != "" && disabled[rec.PoolID] {
+				continue
+			}
+			filtered = append(filtered, rec)
+		}
+		records = filtered
+	}
+	candidates, reactivated := FilterCandidates(records, allowed, excluded, r.now())
+	for _, id := range reactivated {
+		_ = r.store.SetStatus(ctx, id, StatusActive, "", 0)
+	}
+	if r.opts.MinCredits > 0 && len(candidates) > 0 {
+		balances := r.store.CreditBalances(ctx)
+		filtered := make([]AccountRecord, 0, len(candidates))
+		for _, rec := range candidates {
+			balance, ok := balances[rec.ID]
+			if !ok || balance >= r.opts.MinCredits {
+				filtered = append(filtered, rec)
+			}
+		}
+		candidates = filtered
+	}
+	if len(candidates) == 0 {
+		return nil, ErrNoAccount
+	}
+
+	inflight := r.inflightSnapshot(ctx)
+
+	// 会话粘性：绑定账号仍有并发容量时优先保持；已满则让溢出请求走正常选号。
+	if policy.ConversationKey != "" {
+		if bound := r.affinityOrRotate(ctx, policy.ConversationKey); bound != "" {
+			defaultConcurrency := r.store.DefaultConcurrency()
+			for i := range candidates {
+				if candidates[i].ID == bound {
+					if inflight[bound] < concurrencyOf(candidates[i], defaultConcurrency) {
+						return &candidates[i], nil
+					}
+					break
+				}
+			}
+		}
+	}
+	balances := r.store.CreditBalances(ctx)
+	var expiring map[string]int64
+	if r.opts.PreferExpiring {
+		window := r.opts.ExpiringWindow
+		if window <= 0 {
+			window = 7 * config.SecondsPerDay
+		}
+		expiring = r.store.ExpiringAccounts(ctx, window)
+	}
+	scope := scopeKey(candidates)
+	r.mu.Lock()
+	cursor := r.cursors[scope]
+	r.mu.Unlock()
+	ordered := make([]AccountRecord, len(candidates))
+	copy(ordered, candidates)
+	total := len(ordered)
+	positions := make(map[string]int, total)
+	for i, rec := range candidates {
+		positions[rec.ID] = i
+	}
+	sort.SliceStable(ordered, func(i, j int) bool {
+		return provider.SelectionLess(ordered[i].ID, ordered[j].ID, inflight[ordered[i].ID], inflight[ordered[j].ID], balances, expiring, cursor, total, positions)
+	})
+	chosen := ordered[0]
+	for _, rec := range ordered {
+		cap := rec.ConcurrencyLimit
+		if cap <= 0 {
+			cap = r.store.DefaultConcurrency()
+		}
+		if inflight[rec.ID] < cap {
+			chosen = rec
+			break
+		}
+	}
+	// 全部满并发：退回最空闲账号
+	if inflight[chosen.ID] >= concurrencyOf(chosen, r.store.DefaultConcurrency()) {
+		chosen = ordered[0]
+		for _, rec := range ordered[1:] {
+			if inflight[rec.ID] < inflight[chosen.ID] {
+				chosen = rec
+			}
+		}
+	}
+	// 游标推进到选中账号的下一位
+	idx := 0
+	for i, rec := range candidates {
+		if rec.ID == chosen.ID {
+			idx = i
+			break
+		}
+	}
+	r.mu.Lock()
+	r.cursors[scope] = (idx + 1) % len(candidates)
+	r.mu.Unlock()
+
+	return &chosen, nil
+}
+
+// BindConversation 记录会话粘性绑定；调用方应在上游请求成功后再调用。
+func (r *Router) BindConversation(ctx context.Context, conversationKey, accountID string) {
+	if r == nil || conversationKey == "" || accountID == "" {
+		return
+	}
+	var purge int64
+	if r.opts.AffinityTTL > 0 {
+		purge = r.now() - r.opts.AffinityTTL
+	}
+	_ = r.store.BindConversationAccount(ctx, conversationKey, accountID, purge)
+}
+
+func concurrencyOf(rec AccountRecord, def int) int {
+	if rec.ConcurrencyLimit > 0 {
+		return rec.ConcurrencyLimit
+	}
+	if def <= 0 {
+		return 3
+	}
+	return def
+}
+
+func (r *Router) affinityOrRotate(ctx context.Context, conversationKey string) string {
+	bound, updatedAt, ok := r.store.ConversationAffinity(ctx, conversationKey)
+	if !ok {
+		return ""
+	}
+	now := r.now()
+	if r.opts.AffinityTTL > 0 && now-updatedAt > r.opts.AffinityTTL {
+		_ = r.store.UnbindConversationAccount(ctx, conversationKey)
+		return ""
+	}
+	if r.opts.RotationIdleSeconds > 0 && now-updatedAt > r.opts.RotationIdleSeconds {
+		return ""
+	}
+	balance := r.store.AccountCreditBalance(ctx, bound)
+	if balance != nil && *balance <= 0 {
+		return ""
+	}
+	if r.opts.RotationCreditShare > 0 {
+		used := r.store.ConversationCredits(ctx, conversationKey, bound)
+		if used > 0 && balance != nil && used >= *balance*r.opts.RotationCreditShare {
+			return ""
+		}
+	}
+	return bound
+}
+
+// selectIndex 选出最空闲且未满容量的账号；全满时退回最空闲的账号。
+// cursor 用于在负载相同时轮转，避免总落在同一账号上。
+func selectIndex(records []AccountRecord, inflight map[string]int, defaultConcurrency, cursor int) int {
+	total := len(records)
+	if total == 0 {
+		return -1
+	}
+	if defaultConcurrency <= 0 {
+		defaultConcurrency = 3
+	}
+	if cursor < 0 {
+		cursor = 0
+	}
+	best, bestLoad, bestOffset := -1, math.MaxInt, math.MaxInt
+	for offset := 0; offset < total; offset++ {
+		idx := (cursor + offset) % total
+		rec := records[idx]
+		load := inflight[rec.ID]
+		cap := rec.ConcurrencyLimit
+		if cap <= 0 {
+			cap = defaultConcurrency
+		}
+		if load >= cap {
+			continue
+		}
+		if load < bestLoad || (load == bestLoad && offset < bestOffset) {
+			best, bestLoad, bestOffset = idx, load, offset
+		}
+	}
+	if best >= 0 {
+		return best
+	}
+	// 全部满并发：退回当前最空闲的账号，避免整站无号可用。
+	for offset := 0; offset < total; offset++ {
+		idx := (cursor + offset) % total
+		load := inflight[records[idx].ID]
+		if load < bestLoad {
+			best, bestLoad = idx, load
+		}
+	}
+	return best
+}
+
+func scopeKey(records []AccountRecord) string {
+	ids := make([]string, 0, len(records))
+	for _, rec := range records {
+		ids = append(ids, rec.ID)
+	}
+	return provider.ScopeKey(ids)
+}
+
+func (r *Router) inflightSnapshot(ctx context.Context) map[string]int {
+	if r.opts.Shared {
+		counts, err := r.store.InflightCounts(ctx)
+		if err == nil {
+			return counts
+		}
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make(map[string]int, len(r.inflight))
+	for id, n := range r.inflight {
+		out[id] = n
+	}
+	return out
+}
+
+// Acquire 记一次在途请求；Pick 成功后由 Provider 调用。
+func (r *Router) Acquire(ctx context.Context, accountID string) {
+	if accountID == "" {
+		return
+	}
+	if r.opts.Shared {
+		if rowID, err := r.store.AddInflight(ctx, accountID); err == nil {
+			r.mu.Lock()
+			r.rows[accountID] = append(r.rows[accountID], rowID)
+			r.mu.Unlock()
+			return
+		}
+	}
+	r.mu.Lock()
+	r.inflight[accountID]++
+	r.mu.Unlock()
+}
+
+// Release 释放在途请求计数。
+func (r *Router) Release(ctx context.Context, accountID string) {
+	if accountID == "" {
+		return
+	}
+	if r.opts.Shared {
+		r.mu.Lock()
+		rows := r.rows[accountID]
+		var rowID int64
+		if len(rows) > 0 {
+			rowID = rows[len(rows)-1]
+			rows = rows[:len(rows)-1]
+			if len(rows) == 0 {
+				delete(r.rows, accountID)
+			} else {
+				r.rows[accountID] = rows
+			}
+		}
+		r.mu.Unlock()
+		if rowID > 0 {
+			_ = r.store.RemoveInflight(ctx, rowID)
+		} else {
+			// 本地没有记录（如进程重启后兜底）：删掉自己名下最近的一条。
+			_ = r.store.RemoveLatestInflight(ctx, accountID)
+		}
+		return
+	}
+	r.mu.Lock()
+	if cur := r.inflight[accountID]; cur <= 1 {
+		delete(r.inflight, accountID)
+	} else {
+		r.inflight[accountID] = cur - 1
+	}
+	r.mu.Unlock()
+}
+
+// Inflight 返回账号当前在途请求数。
+func (r *Router) Inflight(ctx context.Context, accountID string) int {
+	if r.opts.Shared {
+		if counts, err := r.store.InflightCounts(ctx); err == nil {
+			return counts[accountID]
+		}
+		return 0
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.inflight[accountID]
+}
+
+// MarkFailure 根据错误状态码更新账号状态：401/403 需重登，429/5xx/网络失败进冷却，积分耗尽冷却一天。
+func (r *Router) MarkFailure(ctx context.Context, accountID string, err error) {
+	if accountID == "" || err == nil {
+		return
+	}
+	status, code, reason := failureInfo(err)
+	reason = truncate(reason, 500)
+	detail := reason
+	if status <= 0 {
+		if detail == "" {
+			detail = "连接失败"
+		}
+	} else if !strings.Contains(detail, "HTTP ") {
+		detail = strings.TrimSpace(fmt.Sprintf("HTTP %d %s", status, reason))
+	}
+	if creditsExhausted(code, reason) {
+		_ = r.store.MarkCreditsSpent(ctx, accountID)
+		_ = r.store.LogEvent(ctx, accountID, "credit_exhausted", truncate(reason, 500))
+		_ = r.store.SetStatus(ctx, accountID, StatusCooldown, truncate(reason, 500), r.now()+creditsCooldown)
+		return
+	}
+	switch {
+	case status == http.StatusUnauthorized || status == http.StatusForbidden || LoginInvalidCodes[code]:
+		_ = r.store.SetStatus(ctx, accountID, StatusRelogin, detail, 0)
+	case status == http.StatusTooManyRequests || status >= http.StatusInternalServerError || status == 0:
+		_ = r.store.SetStatus(ctx, accountID, StatusCooldown, detail, r.now()+r.opts.CooldownSeconds)
+	default:
+		// 请求侧错误（400/404 等）不算账号故障，只记最近错误。
+		_ = r.store.MarkError(ctx, accountID, detail)
+	}
+}
+
+func failureInfo(err error) (int, string, string) {
+	var apiErr *model.APIError
+	if errors.As(err, &apiErr) && apiErr != nil {
+		return apiErr.Status, apiErr.Code, apiErr.Message
+	}
+	status := 0
+	if sc, ok := err.(interface{ StatusCode() int }); ok {
+		status = sc.StatusCode()
+	}
+	code := ""
+	if ec, ok := err.(interface{ ErrorCode() string }); ok {
+		code = ec.ErrorCode()
+	}
+	return status, code, err.Error()
+}
+
+func creditsExhausted(code, message string) bool {
+	if code == "4008" || code == "1008" {
+		return true
+	}
+	text := strings.ToLower(message)
+	for _, marker := range []string{
+		"exceeded the quota", "quota exceeded", "insufficient credit",
+		"no credit", "积分不足", "额度不足",
+	} {
+		if strings.Contains(text, marker) {
+			return true
+		}
+	}
+	return strings.Contains(text, "code=4008") || strings.Contains(text, "code=1008") ||
+		strings.Contains(text, "code: 4008") || strings.Contains(text, "code: 1008")
+}

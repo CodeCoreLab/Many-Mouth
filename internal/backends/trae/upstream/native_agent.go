@@ -54,6 +54,34 @@ var NativeExtraConfig = map[string]any{
 	"hooks_configured": false, "enable_ask_user_question_tool_user_config": true,
 }
 
+// NativeAvailableToolList 是官方 3.4.45 客户端 create_agent_task 声明的内置工具清单。
+// 上游风控会校验该清单：为空或少于 10 项时 403 access_rejected [U002]。
+var NativeAvailableToolList = []string{
+	"ApplyPatch", "AskUserQuestion", "CheckCommandStatus", "CreateTask", "DeleteFile", "Edit",
+	"EnterPlanMode", "Exec", "ExternalMemory", "GenerateImage", "GenerateVideo", "GetDiagnostics",
+	"Glob", "Grep", "LS", "ListMcpResourceTemplates", "ListMcpResources", "ListTask",
+	"MultiEdit", "NotebookEdit", "NotifyUser", "OpenPreview", "PureShowWidget", "Read",
+	"ReadMcpResource", "ReadMediaFile", "ReplyUser", "RequestAuthorization", "RunCommand", "Schedule",
+	"SearchReplace", "SendMessage", "Shell", "Skill", "StopCommand", "TaskCreate", "TaskGet", "TaskList",
+	"TaskUpdate", "TodoWrite", "ViewFiles", "WebFetch", "WebSearch", "Write", "assistant_profile",
+	"browser_click", "browser_connect_plugin", "browser_console_messages", "browser_drag",
+	"browser_evaluate", "browser_fill", "browser_fill_form", "browser_get_attribute",
+	"browser_get_bounding_box", "browser_get_input_value", "browser_handle_dialog",
+	"browser_highlight", "browser_hover", "browser_is_checked", "browser_is_enabled",
+	"browser_is_visible", "browser_lock", "browser_navigate", "browser_navigate_back",
+	"browser_network_requests", "browser_press_key", "browser_repl", "browser_repl_reset",
+	"browser_run_code", "browser_scroll", "browser_search", "browser_select_option",
+	"browser_setup_builtin", "browser_setup_plugin", "browser_snapshot", "browser_tabs",
+	"browser_take_screenshot", "browser_type", "browser_unlock", "browser_upload_file",
+	"browser_wait_for", "create_goal", "create_session", "exec_command", "exec_tools", "finish",
+	"fork_session", "get_goal", "list_archived_sessions", "list_assistant_resources", "list_machines",
+	"list_projects", "list_sessions", "load_workspace_dependencies", "mcp_list_tools",
+	"navigate_to_trae_page", "open_in_trae", "read_session", "read_session_terminal",
+	"request_user_input", "request_user_input_async", "run_mcp", "send_message_to_session",
+	"set_session_archived", "set_session_title", "show_diff", "show_diff_fc", "update_goal",
+	"update_plan", "view_image", "wait_sessions", "write_stdin",
+}
+
 var reSafeName = regexp.MustCompile(`[^0-9A-Za-z_-]`)
 
 // NativeUnavailable 表示原生通道整体不可用，可回退文本通道。
@@ -457,7 +485,7 @@ func NativeCreateBody(resolved *ResolvedModel, cfg *config.Config, device accoun
 		"conversation_id": conversationID, "session_id": sessionID, "agent_type": "solo_agent",
 		"model_name": configName, "config_name": configName, "reasoning_effort_level": effort,
 		"user_input":          map[string]any{"id": sessionID, "messages": messages, "query": queryJSON},
-		"available_tool_list": []any{}, "extra": map[string]any{"auth_token": ""},
+		"available_tool_list": NativeAvailableToolList, "extra": map[string]any{"auth_token": ""},
 		"user_id": "", "device_id": "", "access_type": 0, "session_type": "side_chat",
 		"permission_profile_id": "full_access", "ide_version": ideVersion,
 		"config_source": configSource, "agent_version": "v3", "history_id_list": []any{},

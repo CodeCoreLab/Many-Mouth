@@ -290,7 +290,9 @@ func (p *Provider) openNativeV5ChatWith(ctx context.Context, req *model.ChatRequ
 	historyRefs := p.historyImageRefs(ctx, imageKey)
 	hasAnyImages := len(historyRefs) > 0 || len(upstream.ToolImageURLs(req.Messages)) > 0 || messagesHaveImages(req.Messages)
 	entries, backMap := upstream.NativeToolsForRequest(req.Tools, choice, true, hasAnyImages)
-	if len(entries) == 0 {
+	// 文本通道冻结后纯文本请求也走 V5；没有工具定义时 entries 为空是正常情况，
+	// 只有请求带工具却筛不出任何条目时才视为不可用。
+	if len(entries) == 0 && len(req.Tools) > 0 {
 		return nil, false
 	}
 	var sessions []*upstream.NativeSession

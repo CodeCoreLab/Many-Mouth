@@ -54,6 +54,8 @@ type Config struct {
 	StreamHeartbeat   int
 	// StreamHeartbeatFailover 开启后，流式请求在换号重试期间以间隔心跳保活连接，避免客户端等待超时报错。
 	StreamHeartbeatFailover bool
+	// StreamSmooth 开启后，网关将密集连续到达的小分片簇与大块 delta 缓存后按实测节奏匀速下发；均匀细流直通，首字与结束排空不额外等待。
+	StreamSmooth bool
 	// AccountFailoverLimit 是单次请求最多换号次数；-1 表示自动取账号池账号数 - 1。
 	AccountFailoverLimit int
 	AccountCooldown      int
@@ -226,6 +228,7 @@ func Load(root string) (*Config, error) {
 		FirstTokenTimeout:            envInt("TRAE_MOUTH_FIRST_TOKEN_TIMEOUT", 60),
 		StreamHeartbeat:              envInt("TRAE_MOUTH_STREAM_HEARTBEAT", 15),
 		StreamHeartbeatFailover:      EnvBool("TRAE_MOUTH_STREAM_HEARTBEAT_FAILOVER", true),
+		StreamSmooth:                 EnvBool("TRAE_MOUTH_STREAM_SMOOTH", true),
 		AccountFailoverLimit:         envInt("TRAE_MOUTH_ACCOUNT_FAILOVER_LIMIT", -1),
 		AccountCooldown:              envInt("TRAE_MOUTH_ACCOUNT_COOLDOWN", 120),
 		CreditExhaustedCooldownTrae:  envInt("TRAE_MOUTH_CREDIT_EXHAUSTED_COOLDOWN_TRAE", 7*SecondsPerDay),

@@ -633,7 +633,8 @@ func nativeBillingIdleTTL(cfg *config.Config) time.Duration {
 	return defaultNativeBillingIdleTTL
 }
 
-// nativeChannelAllowed 判断本次请求能否走原生工具通道；ForceNative 不受 native_tools 开关影响。
+// nativeChannelAllowed 判断本次请求能否走原生通道；ForceNative 不受 native_tools 开关影响。
+// 文本通道冻结：纯文本请求也走原生 V3，只有 ForceText / native_tools 关闭 / 远端模型 / tool_choice=none 才回退文本桥。
 func nativeChannelAllowed(cfg *config.Config, req *model.ChatRequest, resolved *upstream.ResolvedModel) bool {
 	if cfg == nil || req == nil || resolved == nil {
 		return false
@@ -650,7 +651,7 @@ func nativeChannelAllowed(cfg *config.Config, req *model.ChatRequest, resolved *
 	if req.ToolChoice != nil && req.ToolChoice.Mode == "none" {
 		return false
 	}
-	return len(req.Tools) > 0 || messagesHaveImages(req.Messages)
+	return true
 }
 
 func promptTokenLimit(entry map[string]any) int {

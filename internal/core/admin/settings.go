@@ -43,7 +43,7 @@ var persistedSettingKeys = []string{
 	"solo_version_code", "remote_version_code", "work_version_code",
 	"native_v5_followup_continue",
 	"native_history_chars", "native_history_ttl", "account_rotation_idle_seconds", "conversation_affinity_ttl",
-	"stream_heartbeat", "stream_heartbeat_failover", "image_history_ttl",
+	"stream_heartbeat", "stream_heartbeat_failover", "stream_smooth", "image_history_ttl",
 }
 
 var settingsAllowed = map[string]bool{
@@ -69,7 +69,7 @@ var settingsAllowed = map[string]bool{
 	"solo_version_code": true, "remote_version_code": true, "work_version_code": true,
 	"native_history_chars": true, "native_history_ttl": true,
 	"account_rotation_idle_seconds": true, "conversation_affinity_ttl": true,
-	"stream_heartbeat": true, "stream_heartbeat_failover": true, "image_history_ttl": true,
+	"stream_heartbeat": true, "stream_heartbeat_failover": true, "stream_smooth": true, "image_history_ttl": true,
 }
 
 var settingsIntKeys = map[string]bool{
@@ -112,7 +112,7 @@ var settingsPersistKeys = map[string]bool{
 	"native_v5_followup_continue": true,
 	"native_history_chars":        true, "native_history_ttl": true,
 	"account_rotation_idle_seconds": true, "conversation_affinity_ttl": true,
-	"stream_heartbeat": true, "stream_heartbeat_failover": true, "image_history_ttl": true,
+	"stream_heartbeat": true, "stream_heartbeat_failover": true, "stream_smooth": true, "image_history_ttl": true,
 }
 
 var settingsPersistMap = map[string]string{
@@ -215,6 +215,7 @@ func (a *Admin) settingsPayload() map[string]any {
 		"account_rotation_idle_seconds": cfg.AccountRotationIdleSeconds,
 		"native_history_chars":          cfg.NativeHistoryChars, "native_history_ttl": cfg.NativeHistoryTTL,
 		"stream_heartbeat": cfg.StreamHeartbeat, "stream_heartbeat_failover": cfg.StreamHeartbeatFailover,
+		"stream_smooth":         cfg.StreamSmooth,
 		"image_history_ttl":     cfg.ImageHistoryTTL,
 		"token_refresh_enabled": cfg.TokenRefreshEnabled, "token_refresh_margin": cfg.RefreshWindow,
 		"telemetry_retention_days": 30, "refresh_interval": cfg.RefreshInterval,
@@ -324,6 +325,7 @@ func (a *Admin) settingsResponse(r *http.Request) map[string]any {
 		"host": cfg.Host, "port": cfg.Port, "workers": cfg.Workers, "session_ttl": cfg.SessionTTL,
 		"import_code_ttl": cfg.ImportCodeTTL, "stream_heartbeat": cfg.StreamHeartbeat,
 		"stream_heartbeat_failover":     cfg.StreamHeartbeatFailover,
+		"stream_smooth":                 cfg.StreamSmooth,
 		"conversation_affinity_ttl":     cfg.ConversationAffinityTTL,
 		"account_rotation_idle_seconds": cfg.AccountRotationIdleSeconds,
 		"account_rotation_credit_share": cfg.AccountRotationCreditShare,
@@ -745,6 +747,9 @@ func (a *Admin) applySettingValue(key string, value any, sideEffects bool) (any,
 	case "stream_heartbeat_failover":
 		cfg.StreamHeartbeatFailover = asBool(value)
 		return cfg.StreamHeartbeatFailover, nil
+	case "stream_smooth":
+		cfg.StreamSmooth = asBool(value)
+		return cfg.StreamSmooth, nil
 	case "image_history_ttl":
 		n, err := intOf()
 		if err != nil {

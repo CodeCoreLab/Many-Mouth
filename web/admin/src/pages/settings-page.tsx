@@ -1117,6 +1117,7 @@ const TraeSettingsPanel = memo(function TraeSettingsPanel({ tab, onSavingChange 
       (BOOLEAN_KEYS as readonly string[]).includes(key) ||
       (MODEL_RESPONSE_KEYS as readonly string[]).includes(key) ||
       key === "stream_heartbeat_failover" ||
+      key === "stream_smooth" ||
       key === "global_ide" ||
       key === "auto_update"
     ) {
@@ -1226,6 +1227,12 @@ const TraeSettingsPanel = memo(function TraeSettingsPanel({ tab, onSavingChange 
                 hint={BOOLEAN_HINTS.stream_heartbeat_failover}
                 checked={Boolean(values.stream_heartbeat_failover)}
                 onChange={field("stream_heartbeat_failover")}
+              />
+              <ToggleRow
+                label={BOOLEAN_LABELS.stream_smooth}
+                hint={BOOLEAN_HINTS.stream_smooth}
+                checked={Boolean(values.stream_smooth)}
+                onChange={field("stream_smooth")}
               />
               <NumberField
                 label="最多换号次数"
@@ -2402,6 +2409,7 @@ const BOOLEAN_LABELS: Record<string, string> = {
   native_v5_followup_continue: "V5 追问续用会话",
   prewarm_catalogs: "模型目录预热",
   stream_heartbeat_failover: "间隔心跳保活",
+  stream_smooth: "流式输出平滑",
   prefer_expiring_credits: "临期积分优先",
   refresh_device_info: "续期走设备签名",
 };
@@ -2419,6 +2427,7 @@ const BOOLEAN_HINTS: Record<string, string> = {
   native_v5_followup_continue: "同一会话追问时复用已有 V5 上下文，减少重复建态",
   prewarm_catalogs: "启动时预加载模型目录，首次打开更快（下次启动生效）",
   stream_heartbeat_failover: "仅在流式请求发生换号时生效：换号等待期间按流式心跳间隔发送 SSE 心跳保活，避免客户端长时间无数据而报错；默认开启",
+  stream_smooth: "把密集连续吐出的小分片聚簇后按实测节奏匀速下发，均匀细流直通；首字立即发出，结束或工具调用前立即排空；仅作用于流式响应；默认开启",
   prefer_expiring_credits: "新对话优先选用 7 天内有过期积分的账号",
   refresh_device_info: "开启后续期走带设备签名的原生接口；反复失败可关闭改走旧接口",
 };

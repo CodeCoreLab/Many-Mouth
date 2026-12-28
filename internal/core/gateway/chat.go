@@ -796,6 +796,9 @@ attemptLoop:
 				}
 			}
 			stream = &prefixedStream{buffered: buffered[1:], inner: stream}
+			if req.Stream && g.cfg != nil && g.cfg.StreamSmooth {
+				stream = newStreamSmoothStream(r.Context(), stream)
+			}
 			if ac, ok := stream.(interface{ AfterCompaction() bool }); ok {
 				opts.afterCompaction = ac.AfterCompaction()
 			}

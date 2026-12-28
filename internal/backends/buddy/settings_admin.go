@@ -14,7 +14,7 @@ import (
 	"github.com/many-mouth/many-mouth/internal/core/checkinslot"
 )
 
-// settingsHandler 提供 /settings：签到弹窗在这里读写三个签到设置，其余字段沿用中转后端的只读默认值。
+// settingsHandler 提供 /settings：签到弹窗在这里读写三个签到设置，其余字段沿用通用后端的只读默认值。
 func (p *Provider) settingsHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
@@ -22,8 +22,7 @@ func (p *Provider) settingsHandler() http.Handler {
 			payload := p.settingsPayload(r.Context())
 			adminapi.WriteJSON(w, http.StatusOK, map[string]any{
 				"ok": true, "settings": payload, "raw": payload, "provider": p.ID(),
-				"config": map[string]any{"base_url": p.ConfigSnapshot().BaseURL},
-				"native": p.nativeUpstreamPayload(),
+				"config": map[string]any{"base_url": ""},
 			})
 		case http.MethodPatch, http.MethodPost, http.MethodPut:
 			p.handleSettingsUpdate(w, r)
@@ -33,12 +32,12 @@ func (p *Provider) settingsHandler() http.Handler {
 	})
 }
 
-// relaySettingsDefaults 是中转后端 /settings 的只读默认值，与 adminapi.handleRelaySettingsCompat 返回的一致。
+// relaySettingsDefaults 是 Buddy /settings 的只读默认值，与 adminapi.handleRelaySettingsCompat 返回的一致。
 func relaySettingsDefaults() map[string]any {
 	return map[string]any{
 		"version": "0.1", "reasoning_as_content": true, "strict_tool_args": false,
-		"native_early_tool_header": false, "global_ide": false, "prewarm_catalogs": false,
-		"fingerprint_clean": true, "dialog_egress_sanitize": true, "native_tools": false, "native_v5": false,
+		"global_ide": false, "prewarm_catalogs": false,
+		"native_tools": false, "native_v5": false,
 		"prefer_expiring_credits": false, "refresh_device_info": false, "token_refresh_enabled": false,
 		"models_list_ide": true, "models_list_solo": true, "models_list_remote": false, "models_list_work": false,
 		"max_concurrency": 0, "billing_scan_seconds": 0, "model_catalog_ttl": 0, "refresh_interval": 0,
@@ -80,7 +79,7 @@ func (p *Provider) settingsPayload(ctx context.Context) map[string]any {
 		creditShare = *refresh.CreditShare
 	}
 	settings["session_credit_share"] = creditShare
-	// 原生上游：地址与客户端标识来自环境变量叠加已保存设置；估算系数三个后端共用。
+	// 原生上游：地址与客户端标识来自环境变量叠加已保存设置。
 	nativeCfg := p.effectiveNativeConfig(ctx)
 	settings["endpoint"] = nativeCfg.Endpoint
 	settings["prefix_path"] = nativeCfg.PrefixPath
@@ -89,53 +88,19 @@ func (p *Provider) settingsPayload(ctx context.Context) map[string]any {
 	settings["ide_version"] = nativeCfg.IDEVersion
 	settings["account_min_interval"] = p.effectiveMinIntervalSeconds(ctx)
 	settings["endpoints"] = strings.Join(nativeCfg.Endpoints, ",")
-	settings["auth_type"] = nativeCfg.AuthType
-	settings["ide_type"] = nativeCfg.IDEType
-	settings["ide_name"] = nativeCfg.IDEName
-	settings["product"] = nativeCfg.Product
-	settings["product_version"] = nativeCfg.ProductVersion
-	settings["client_product"] = nativeCfg.ClientProduct
-	settings["client_version"] = nativeCfg.ClientVersion
-	settings["env_id"] = nativeCfg.EnvID
-	settings["qimei36"] = nativeCfg.Qimei36
-	settings["click_id"] = nativeCfg.ClickID
-	settings["media_code"] = nativeCfg.MediaCode
-	settings["device_name"] = nativeCfg.DeviceName
-	settings["fallback_ip"] = nativeCfg.FallbackIP
-	settings["turing_channel_id"] = nativeCfg.TuringChannelID
-	settings["turing_oversea_channel_id"] = nativeCfg.TuringOverseaChannelID
-	settings["turing_server_url"] = nativeCfg.TuringServerURL
-	settings["httpdns_bootstrap_ips"] = strings.Join(nativeCfg.HTTPDNSBootstrapIPs, ",")
-	// HTTPDNS 令牌只写不读：只暴露是否已设置。
-	settings["httpdns_token"] = ""
-	settings["httpdns_token_set"] = nativeCfg.HTTPDNSToken != ""
 	settings["enterprise_skip_device_token"] = enterpriseSkipDeviceToken(nativeCfg)
-	settings["device_wait_scenario"] = nativeCfg.DeviceWaitScenario.Seconds()
-	settings["device_wait_default"] = nativeCfg.DeviceWaitDefault.Seconds()
-	settings["device_init_wait"] = nativeCfg.DeviceInitWait.Seconds()
-	settings["device_total_wait"] = nativeCfg.DeviceTotalWait.Seconds()
-	coefs := p.estimateCoefficients(ctx)
-	settings["estimate_coef_a"] = coefs["a"]
-	settings["estimate_coef_b"] = coefs["b"]
-	settings["estimate_coef_c"] = coefs["c"]
 	return settings
 }
 
 // buddySettingsWritableKeys 是 /buddy/settings 允许写入的键；白名单外的键返回 400，与 Trae 一致。
 var buddySettingsWritableKeys = map[string]bool{
 	"checkin_auto": true, "checkin_auto_time": true, "checkin_ungrouped": true,
-	"credit_refresh_times": true, "credits_refresh_times": true, "token_refresh_times": true,
+	"credit_refresh_times": true, "token_refresh_times": true,
 	"token_refresh_enabled": true, "schedule_jitter_minutes": true, "account_stagger_seconds": true,
 	"account_jitter_seconds": true, "prefer_expiring": true, "default_concurrency": true,
 	"min_account_credits": true, "session_credit_share": true,
 	"endpoint": true, "prefix_path": true, "platform": true, "user_agent": true, "ide_version": true,
-	"account_min_interval": true, "endpoints": true, "auth_type": true, "ide_type": true, "ide_name": true,
-	"product": true, "product_version": true, "client_product": true, "client_version": true, "env_id": true,
-	"qimei36": true, "click_id": true, "media_code": true, "device_name": true, "fallback_ip": true,
-	"turing_channel_id": true, "turing_oversea_channel_id": true, "turing_server_url": true,
-	"httpdns_bootstrap_ips": true, "httpdns_token": true, "enterprise_skip_device_token": true,
-	"device_wait_scenario": true, "device_wait_default": true, "device_init_wait": true, "device_total_wait": true,
-	"estimate_coef_a": true, "estimate_coef_b": true, "estimate_coef_c": true,
+	"account_min_interval": true, "endpoints": true, "enterprise_skip_device_token": true,
 }
 
 // handleSettingsUpdate 保存签到、刷新与原生上游设置。请求体形如 {"values":{"checkin_auto":true}}；
@@ -188,13 +153,6 @@ func (p *Provider) handleSettingsUpdate(w http.ResponseWriter, r *http.Request) 
 	refresh := p.loadRefreshSettings(r.Context())
 	refreshChanged := false
 	if raw, ok := body.Values["credit_refresh_times"]; ok {
-		value, err := refreshSettingTimes(raw)
-		if err != nil {
-			adminapi.WriteError(w, http.StatusBadRequest, "积分刷新时刻需写成 HH:MM，多个用逗号隔开；留空表示关闭")
-			return
-		}
-		refresh.CreditRefreshTimes, refreshChanged = value, true
-	} else if raw, ok := body.Values["credits_refresh_times"]; ok {
 		value, err := refreshSettingTimes(raw)
 		if err != nil {
 			adminapi.WriteError(w, http.StatusBadRequest, "积分刷新时刻需写成 HH:MM，多个用逗号隔开；留空表示关闭")
@@ -349,58 +307,6 @@ func (p *Provider) handleSettingsUpdate(w http.ResponseWriter, r *http.Request) 
 		}
 		nativeChanged = true
 	}
-	for _, item := range []struct {
-		key    string
-		target **string
-		label  string
-	}{
-		{"auth_type", &native.AuthType, "认证类型"},
-		{"ide_type", &native.IDEType, "IDE 类型"},
-		{"ide_name", &native.IDEName, "IDE 名称"},
-		{"product", &native.Product, "产品标识"},
-		{"product_version", &native.ProductVersion, "产品版本"},
-		{"client_product", &native.ClientProduct, "客户端产品"},
-		{"client_version", &native.ClientVersion, "客户端版本"},
-		{"env_id", &native.EnvID, "环境标识"},
-		{"qimei36", &native.Qimei36, "Qimei36"},
-		{"click_id", &native.ClickID, "Click ID"},
-		{"media_code", &native.MediaCode, "媒体渠道"},
-		{"device_name", &native.DeviceName, "设备名"},
-		{"fallback_ip", &native.FallbackIP, "兜底 IP"},
-		{"turing_channel_id", &native.TuringChannelID, "Turing 渠道号"},
-		{"turing_oversea_channel_id", &native.TuringOverseaChannelID, "Turing 海外渠道号"},
-		{"turing_server_url", &native.TuringServerURL, "Turing 服务地址"},
-	} {
-		raw, ok := body.Values[item.key]
-		if !ok {
-			continue
-		}
-		value, err := refreshSettingString(raw)
-		if err != nil {
-			adminapi.WriteError(w, http.StatusBadRequest, item.label+"必须是字符串")
-			return
-		}
-		*item.target, nativeChanged = stringPtr(strings.TrimSpace(value)), true
-	}
-	if raw, ok := body.Values["httpdns_bootstrap_ips"]; ok {
-		value, err := refreshSettingString(raw)
-		if err != nil {
-			adminapi.WriteError(w, http.StatusBadRequest, "HTTPDNS 引导 IP 必须是字符串")
-			return
-		}
-		native.HTTPDNSBootstrapIPs, nativeChanged = stringPtr(strings.Join(splitListText(value), ",")), true
-	}
-	if raw, ok := body.Values["httpdns_token"]; ok {
-		value, err := refreshSettingString(raw)
-		if err != nil {
-			adminapi.WriteError(w, http.StatusBadRequest, "HTTPDNS 令牌必须是字符串")
-			return
-		}
-		// 只写不读：非空才覆盖，空串保留原值。
-		if value = strings.TrimSpace(value); value != "" {
-			native.HTTPDNSToken, nativeChanged = stringPtr(value), true
-		}
-	}
 	if raw, ok := body.Values["enterprise_skip_device_token"]; ok {
 		value, err := checkinSettingBool(raw)
 		if err != nil {
@@ -408,44 +314,6 @@ func (p *Provider) handleSettingsUpdate(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 		native.EnterpriseSkipDeviceToken, nativeChanged = &value, true
-	}
-	for _, item := range []struct {
-		key    string
-		target **float64
-		label  string
-	}{
-		{"device_wait_scenario", &native.DeviceWaitScenario, "场景等待预算"},
-		{"device_wait_default", &native.DeviceWaitDefault, "默认等待预算"},
-		{"device_init_wait", &native.DeviceInitWait, "初始化等待预算"},
-		{"device_total_wait", &native.DeviceTotalWait, "总等待预算"},
-	} {
-		raw, ok := body.Values[item.key]
-		if !ok {
-			continue
-		}
-		value, err := refreshSettingFloat(raw, 0, 3600)
-		if err != nil {
-			adminapi.WriteError(w, http.StatusBadRequest, item.label+"需在 0 到 3600 秒之间")
-			return
-		}
-		*item.target, nativeChanged = &value, true
-	}
-	coefs := p.estimateCoefficients(r.Context())
-	coefsChanged := false
-	for _, item := range []struct{ key, name string }{
-		{"estimate_coef_a", "a"}, {"estimate_coef_b", "b"}, {"estimate_coef_c", "c"},
-	} {
-		raw, ok := body.Values[item.key]
-		if !ok {
-			continue
-		}
-		value, err := refreshSettingFloat(raw, 0, 1000000)
-		if err != nil {
-			adminapi.WriteError(w, http.StatusBadRequest, "积分估算系数需在 0 到 1000000 之间")
-			return
-		}
-		coefs[item.name] = value
-		coefsChanged = true
 	}
 	if changed {
 		if err := p.saveCheckinSettings(r.Context(), settings); err != nil {
@@ -463,17 +331,6 @@ func (p *Provider) handleSettingsUpdate(w http.ResponseWriter, r *http.Request) 
 		p.applyRefreshSpacing(r.Context())
 		p.startCreditsLoop()
 	}
-	if coefsChanged {
-		raw, err := json.Marshal(coefs)
-		if err != nil || p.db == nil || p.db.Write() == nil {
-			adminapi.WriteError(w, http.StatusInternalServerError, "failed to save settings")
-			return
-		}
-		if err := p.db.SetSetting(r.Context(), buddyBillingCoefKey, string(raw)); err != nil {
-			adminapi.WriteError(w, http.StatusInternalServerError, "failed to save settings")
-			return
-		}
-	}
 	if nativeChanged {
 		if err := p.saveNativeSettings(r.Context(), native); err != nil {
 			adminapi.WriteError(w, http.StatusInternalServerError, "failed to save settings")
@@ -483,7 +340,7 @@ func (p *Provider) handleSettingsUpdate(w http.ResponseWriter, r *http.Request) 
 	}
 	payload := p.settingsPayload(r.Context())
 	adminapi.WriteJSON(w, http.StatusOK, map[string]any{
-		"ok": true, "settings": payload, "raw": payload, "native": p.nativeUpstreamPayload(),
+		"ok": true, "settings": payload, "raw": payload,
 	})
 }
 

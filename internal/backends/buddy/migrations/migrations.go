@@ -54,6 +54,7 @@ var statements = []string{
     status TEXT NOT NULL DEFAULT 'pending',
     account_id TEXT NOT NULL DEFAULT '',
     error TEXT NOT NULL DEFAULT '',
+    pool_id TEXT NOT NULL DEFAULT '',
     created_at INTEGER NOT NULL DEFAULT 0,
     expires_at INTEGER NOT NULL DEFAULT 0,
     updated_at INTEGER NOT NULL DEFAULT 0
@@ -109,6 +110,11 @@ var accountColumns = []struct{ name, decl string }{
 	{"pool_sort_order", "INTEGER NOT NULL DEFAULT 0"},
 }
 
+// sessionColumns 是建表之后新增的登录会话表字段，旧库在这里补齐。
+var sessionColumns = []struct{ name, decl string }{
+	{"pool_id", "TEXT NOT NULL DEFAULT ''"},
+}
+
 // Apply 建表/升级 buddy 账号池表；数据库不可用时返回错误。
 func Apply(ctx context.Context, db *store.DB) error {
 	if db == nil || db.Write() == nil {
@@ -119,12 +125,15 @@ func Apply(ctx context.Context, db *store.DB) error {
 			return fmt.Errorf("buddy: migrate: %w", err)
 		}
 	}
-	return ensureAccountColumns(ctx, db)
+	if err := ensureColumns(ctx, db, "buddy_accounts", accountColumns); err != nil {
+		return err
+	}
+	return ensureColumns(ctx, db, "buddy_login_sessions", sessionColumns)
 }
 
-// ensureAccountColumns 给已有的 buddy_accounts 补上缺少的字段，可重复调用。
-func ensureAccountColumns(ctx context.Context, db *store.DB) error {
-	rows, err := db.Read().QueryContext(ctx, "PRAGMA table_info(buddy_accounts)")
+// ensureColumns 给已有表补上缺少的字段，可重复调用。
+func ensureColumns(ctx context.Context, db *store.DB, table string, columns []struct{ name, decl string }) error {
+	rows, err := db.Read().QueryContext(ctx, "PRAGMA table_info("+table+")")
 	if err != nil {
 		return fmt.Errorf("buddy: migrate: %w", err)
 	}
@@ -140,11 +149,11 @@ func ensureAccountColumns(ctx context.Context, db *store.DB) error {
 		present[name] = true
 	}
 	rows.Close()
-	for _, col := range accountColumns {
+	for _, col := range columns {
 		if present[col.name] {
 			continue
 		}
-		if _, err := db.Write().ExecContext(ctx, "ALTER TABLE buddy_accounts ADD COLUMN "+col.name+" "+col.decl); err != nil {
+		if _, err := db.Write().ExecContext(ctx, "ALTER TABLE "+table+" ADD COLUMN "+col.name+" "+col.decl); err != nil {
 			return fmt.Errorf("buddy: migrate: %w", err)
 		}
 	}

@@ -8,6 +8,10 @@ export function asNumber(value: unknown, fallback = 0): number {
 const numberFormatter = new Intl.NumberFormat("zh-CN", {
   maximumFractionDigits: 2,
 });
+const multiplierFormatter = new Intl.NumberFormat("zh-CN", {
+  minimumFractionDigits: 2,
+  maximumFractionDigits: 2,
+});
 const plainNumberFormatter = new Intl.NumberFormat("zh-CN");
 const dateTimeFormatter = new Intl.DateTimeFormat("zh-CN", {
   hour12: false,
@@ -24,6 +28,11 @@ const dateTimeFormatter = new Intl.DateTimeFormat("zh-CN", {
 // 末尾统一定为最多两位小数：上游账单和估算都会给出更多位。
 export function formatNumber(value: unknown): string {
   return numberFormatter.format(asNumber(value));
+}
+
+/** 模型倍率固定两位小数：免费模型显示 0.00。 */
+export function formatMultiplier(value: unknown): string {
+  return multiplierFormatter.format(asNumber(value));
 }
 
 /** 字节数展示：KB / MB / GB，与图片视频统计口径一致。 */

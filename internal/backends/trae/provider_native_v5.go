@@ -294,7 +294,7 @@ func (p *Provider) openNativeV5ChatWith(ctx context.Context, req *model.ChatRequ
 		return nil, false
 	}
 	var sessions []*upstream.NativeSession
-	if list, err := p.nativeSessions.List(ctx, convKey); err == nil {
+	if list, err := p.nativeSessions.ListMeta(ctx, convKey); err == nil {
 		for _, item := range list {
 			if item == nil || item.Protocol != "v5" {
 				continue
@@ -320,14 +320,18 @@ func (p *Provider) openNativeV5ChatWith(ctx context.Context, req *model.ChatRequ
 	if session == nil && len(sessions) > 0 {
 		session = sessions[0]
 	}
-	if session != nil && len(matched) == 0 && !v5HistoryMatchesPayload(session, req.Messages) {
-		for _, candidate := range sessions {
-			if candidate == session {
-				continue
-			}
-			if candidate.AccountID == acct.ID && candidate.ContextID != "" && len(candidate.HistoryIDs) > 0 && v5HistoryMatchesPayload(candidate, req.Messages) {
-				session = candidate
-				break
+	if session != nil {
+		_ = p.nativeSessions.EnsureHistories(ctx, session)
+		if len(matched) == 0 && !v5HistoryMatchesPayload(session, req.Messages) {
+			for _, candidate := range sessions {
+				if candidate == session || candidate.AccountID != acct.ID || candidate.ContextID == "" || len(candidate.HistoryIDs) == 0 {
+					continue
+				}
+				_ = p.nativeSessions.EnsureHistories(ctx, candidate)
+				if v5HistoryMatchesPayload(candidate, req.Messages) {
+					session = candidate
+					break
+				}
 			}
 		}
 	}
@@ -474,7 +478,7 @@ func (p *Provider) openNativeV5ChatWith(ctx context.Context, req *model.ChatRequ
 			}
 		} else {
 			var carryTail []model.Message
-			if p.cfg.NativeV5CarryHistory && !rebuild && replayReason != "builtin_subagent" {
+			if !rebuild && replayReason != "builtin_subagent" {
 				var sources []*upstream.NativeSession
 				seen := map[string]bool{}
 				for _, item := range sessions {
@@ -491,7 +495,7 @@ func (p *Provider) openNativeV5ChatWith(ctx context.Context, req *model.ChatRequ
 				if familyKey == "" {
 					familyKey = convKey
 				}
-				if siblings, listErr := p.nativeSessions.ListFamily(ctx, familyKey); listErr == nil {
+				if siblings, listErr := p.nativeSessions.ListFamilyMeta(ctx, familyKey); listErr == nil {
 					for _, item := range siblings {
 						if item == nil || item.Protocol != "v5" || item.AccountID != acct.ID || !upstream.StateIsFresh(item, int64(p.cfg.NativeHistoryTTL)) {
 							continue
@@ -503,7 +507,10 @@ func (p *Provider) openNativeV5ChatWith(ctx context.Context, req *model.ChatRequ
 						}
 					}
 				}
-				carrySource, carryTail = v5CarryPlan(acct.ID, sources, req.Messages)
+				loadHistories := func(item *upstream.NativeSession) {
+					_ = p.nativeSessions.EnsureHistories(ctx, item)
+				}
+				carrySource, carryTail = v5CarryPlan(acct.ID, sources, req.Messages, loadHistories)
 				if carrySource != nil && len(carryTail) == 0 {
 					carrySource, carryTail = nil, nil
 				}
@@ -603,7 +610,7 @@ func (p *Provider) openNativeV5ChatWith(ctx context.Context, req *model.ChatRequ
 		Tools: req.Tools, ToolsExpected: toolsExpected, ToolSchemas: upstream.ToolSchemaMap(req.Tools),
 		ToolsRequired:      toolsExpected && choice != nil && choice.Mode == "required",
 		ReasoningAsContent: p.cfg.ReasoningAsContent, StrictToolArgs: p.cfg.StrictToolArgs,
-		StreamToolArgs: p.cfg.NativeV5StreamArgs,
+		StreamToolArgs: true,
 	}
 	go func() {
 		defer close(s.out)

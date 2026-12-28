@@ -101,17 +101,18 @@ func TestDeviceTokenPerAccountSource(t *testing.T) {
 		t.Fatalf("write account token file: %v", err)
 	}
 	src := newDeviceTokenSource("", file)
-	if got := src.getFor("acct-a"); got != "token-acct-a" {
+	bucket := func(id string) DeviceBucket { return DeviceBucket{Key: "acct:" + id} }
+	if got := src.getFor("acct-a", bucket("acct-a")); got != "token-acct-a" {
 		t.Fatalf("account-specific token file must win, got %q", got)
 	}
-	b1, b2 := src.getFor("acct-b"), src.getFor("acct-b")
+	b1, b2 := src.getFor("acct-b", bucket("acct-b")), src.getFor("acct-b", bucket("acct-b"))
 	if b1 == "" || b1 == "base-token" || b1 != b2 {
 		t.Fatalf("account token must be derived and stable: %q / %q", b1, b2)
 	}
-	if c := src.getFor("acct-c"); c == "" || c == b1 || c == "base-token" {
+	if c := src.getFor("acct-c", bucket("acct-c")); c == "" || c == b1 || c == "base-token" {
 		t.Fatalf("different accounts must not share device tokens: %q / %q", b1, c)
 	}
-	if got := src.getFor(""); got != "base-token" {
+	if got := src.getFor("", DeviceBucket{Key: "install"}); got != "base-token" {
 		t.Fatalf("anonymous flow must keep base token, got %q", got)
 	}
 }

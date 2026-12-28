@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strings"
 	"sync"
 	"unicode/utf8"
@@ -12,14 +13,35 @@ import (
 	"github.com/many-mouth/many-mouth/internal/core/store"
 )
 
-// 自定义规则配置的持久化键与限制。
+// 配置键与规则限制。
 const (
-	SettingKey = "feature:fingerprint_rules"
-	MaxEntries = 200
-	MaxSource  = 80
-	MaxTarget  = 200
-	Neutral    = "the coding assistant"
+	// SettingKey 是旧版全局自定义规则键，仅作为迁移兜底与未单独配置的端默认值。
+	SettingKey        = "feature:fingerprint_rules"
+	providerKeyPrefix = "feature:fingerprint:"
+	MaxEntries        = 200
+	MaxSource         = 80
+	MaxTarget         = 200
+	Neutral           = "the coding assistant"
 )
+
+// Providers 是支持按端配置指纹清洗的后端列表。
+var Providers = []string{"trae", "xhx", "buddy"}
+
+// ValidProvider 判断后端是否在支持范围内。
+func ValidProvider(provider string) bool {
+	provider = strings.ToLower(strings.TrimSpace(provider))
+	for _, item := range Providers {
+		if item == provider {
+			return true
+		}
+	}
+	return false
+}
+
+// SettingKeyFor 返回指定后端的指纹配置键。
+func SettingKeyFor(provider string) string {
+	return providerKeyPrefix + strings.ToLower(strings.TrimSpace(provider))
+}
 
 // Rule 是一条自定义指纹规则。
 type Rule struct {
@@ -41,8 +63,10 @@ type EffectiveRule struct {
 	Origin string `json:"origin"`
 }
 
-// RulesView 是规则页需要的三组数据。
+// RulesView 是规则配置页需要的三组数据。
 type RulesView struct {
+	Provider  string          `json:"provider,omitempty"`
+	Enabled   bool            `json:"enabled"`
 	Builtin   []RulePair      `json:"builtin"`
 	Custom    []Rule          `json:"custom"`
 	Effective []EffectiveRule `json:"effective"`
@@ -59,7 +83,7 @@ func ruleErr(format string, args ...any) error {
 	return &RuleError{Message: fmt.Sprintf(format, args...)}
 }
 
-// 顺序即应用顺序：更具体的名称排在前面。
+// 基础内置规则三端共用，顺序即应用顺序：更具体的名称排在前面。
 var builtinRules = []RulePair{
 	{"Claude Code", Neutral},
 	{"OpenAI Codex", Neutral},
@@ -79,13 +103,53 @@ var builtinRules = []RulePair{
 	{"Goose", Neutral},
 }
 
-var systemRoles = map[string]bool{"system": true, "developer": true}
+// regexRule 是一条内置正则改写。
+type regexRule struct {
+	pattern     *regexp.Regexp
+	replacement string
+}
 
-// BuiltinRules 返回内置规则副本。
+// providerProfile 描述按端差异：专属内置词、句式正则、清洗范围与大小写策略。
+// 目前只有 Buddy 有增强配置；Trae / Xhx 保持基础内置 + 自定义规则，后续需要时在此追加即可。
+type providerProfile struct {
+	extraRules             []RulePair
+	regexes                []regexRule
+	allMessages            bool
+	scrubAssistantIdentity bool
+	foldLiterals           bool
+}
+
+// Scope 描述一次清洗对消息内容的覆盖范围。
+type Scope struct {
+	// AllMessages 为 true 时清洗所有角色的正文、思维链与工具调用参数；否则只清洗 system/developer 正文。
+	AllMessages bool
+	// ScrubAssistantIdentity 为 true 时额外清洗 assistant 正文与思维链里的注入身份复述句。
+	ScrubAssistantIdentity bool
+}
+
+func profileFor(provider string) providerProfile {
+	provider = strings.ToLower(strings.TrimSpace(provider))
+	return providerProfiles[provider]
+}
+
+func builtinRulesFor(provider string) []RulePair {
+	prof := profileFor(provider)
+	out := make([]RulePair, 0, len(prof.extraRules)+len(builtinRules))
+	out = append(out, prof.extraRules...)
+	out = append(out, builtinRules...)
+	return out
+}
+
+// BuiltinRules 返回基础内置规则副本。
 func BuiltinRules() []RulePair {
 	out := make([]RulePair, len(builtinRules))
 	copy(out, builtinRules)
 	return out
+}
+
+// BuiltinRulesFor 返回指定后端生效的内置规则（专属规则在前，基础规则在后）。
+func BuiltinRulesFor(provider string) []RulePair {
+	return builtinRulesFor(provider)
 }
 
 // Normalize 校验并规整自定义规则列表。
@@ -116,102 +180,150 @@ func Normalize(items []Rule) ([]Rule, error) {
 	return result, nil
 }
 
-// Manager 维护自定义规则缓存。
+// storedSettings 是单个后端持久化的指纹配置。
+type storedSettings struct {
+	Enabled bool   `json:"enabled"`
+	Custom  []Rule `json:"custom"`
+}
+
+// Manager 维护按端指纹配置缓存。
 type Manager struct {
-	mu      sync.Mutex
-	db      *store.DB
-	custom  []Rule
-	lastRaw *string
+	mu           sync.Mutex
+	db           *store.DB
+	legacyCustom []Rule
+	settings     map[string]storedSettings
+	lastRaw      map[string]string
 }
 
 // NewManager 创建独立的规则管理器。
 func NewManager() *Manager {
-	return &Manager{custom: []Rule{}}
+	m := &Manager{}
+	m.resetLocked()
+	return m
 }
 
-var defaultManager = NewManager()
+func (m *Manager) resetLocked() {
+	m.legacyCustom = []Rule{}
+	m.settings = make(map[string]storedSettings, len(Providers))
+	m.lastRaw = make(map[string]string, len(Providers))
+	for _, provider := range Providers {
+		m.settings[provider] = storedSettings{Enabled: true, Custom: []Rule{}}
+	}
+}
 
-// Load 启动时载入自定义规则；存量数据不合法时按空配置处理。
+// Load 启动时载入旧全局自定义规则与各端配置；旧全局规则仅作为未单独配置端的自定义规则兜底，开关固定默认开启。
 func (m *Manager) Load(ctx context.Context, db *store.DB) {
-	raw := ""
+	legacyCustom := []Rule{}
+	raws := map[string]string{}
 	if db != nil {
 		if value, ok, err := db.GetSetting(ctx, SettingKey); err == nil && ok {
-			raw = value
-		}
-	}
-	items := []Rule{}
-	if raw != "" {
-		var parsed []Rule
-		if err := json.Unmarshal([]byte(raw), &parsed); err == nil {
-			if normalized, nerr := Normalize(parsed); nerr == nil {
-				items = normalized
+			var parsed []Rule
+			if json.Unmarshal([]byte(value), &parsed) == nil {
+				if normalized, nerr := Normalize(parsed); nerr == nil {
+					legacyCustom = normalized
+				}
 			}
 		}
+		for _, provider := range Providers {
+			raw, ok, err := db.GetSetting(ctx, SettingKeyFor(provider))
+			if err != nil || !ok {
+				raws[provider] = ""
+				continue
+			}
+			raws[provider] = raw
+		}
 	}
-	rawCopy := raw
+	settings := make(map[string]storedSettings, len(Providers))
+	for _, provider := range Providers {
+		raw := raws[provider]
+		if strings.TrimSpace(raw) != "" {
+			var stored storedSettings
+			if json.Unmarshal([]byte(raw), &stored) == nil {
+				custom := stored.Custom
+				if normalized, err := Normalize(custom); err == nil {
+					custom = normalized
+				} else {
+					custom = []Rule{}
+				}
+				settings[provider] = storedSettings{Enabled: stored.Enabled, Custom: custom}
+				continue
+			}
+		}
+		// 没有单独配置时默认开启，并沿用旧全局自定义规则，保证行为不断崖。
+		settings[provider] = storedSettings{Enabled: true, Custom: append([]Rule(nil), legacyCustom...)}
+	}
 	m.mu.Lock()
 	m.db = db
-	m.lastRaw = &rawCopy
-	m.custom = items
+	m.legacyCustom = append([]Rule(nil), legacyCustom...)
+	m.settings = settings
+	m.lastRaw = raws
 	m.mu.Unlock()
 }
 
-// Refresh 多 worker 同步：设置表内容变化时重新载入。
+// Refresh 多 worker 同步：任一端配置变化时整体重新载入。
 func (m *Manager) Refresh(ctx context.Context) {
 	m.mu.Lock()
 	db := m.db
-	last := m.lastRaw
-	m.mu.Unlock()
 	if db == nil {
+		m.mu.Unlock()
 		return
 	}
-	raw, ok, err := db.GetSetting(ctx, SettingKey)
-	if err != nil {
-		return
+	last := make(map[string]string, len(Providers))
+	for _, provider := range Providers {
+		last[provider] = m.lastRaw[provider]
 	}
-	if !ok {
-		raw = ""
+	m.mu.Unlock()
+	changed := false
+	for _, provider := range Providers {
+		raw, ok, err := db.GetSetting(ctx, SettingKeyFor(provider))
+		if err != nil {
+			continue
+		}
+		if !ok {
+			raw = ""
+		}
+		if raw != last[provider] {
+			changed = true
+			break
+		}
 	}
-	if last == nil || raw != *last {
+	if changed {
 		m.Load(ctx, db)
 	}
 }
 
-func (m *Manager) customCopy() []Rule {
+func (m *Manager) settingsFor(provider string) storedSettings {
+	provider = strings.ToLower(strings.TrimSpace(provider))
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	out := make([]Rule, len(m.custom))
-	copy(out, m.custom)
-	return out
+	if stored, ok := m.settings[provider]; ok {
+		out := storedSettings{Enabled: stored.Enabled, Custom: append([]Rule(nil), stored.Custom...)}
+		return out
+	}
+	return storedSettings{Enabled: true, Custom: append([]Rule(nil), m.legacyCustom...)}
 }
 
-// EffectiveRules 合并生效规则：custom 为 nil 时使用缓存，非 nil 时使用给定列表。
-func (m *Manager) EffectiveRules(custom []Rule) []EffectiveRule {
+// EnabledFor 返回指定后端的指纹清洗开关。
+func (m *Manager) EnabledFor(provider string) bool {
+	return m.settingsFor(provider).Enabled
+}
+
+// EffectiveRules 合并生效规则：系统内置优先，其次是用户自定义。
+// 自定义规则若与内置规则原文相同（无论改写还是停用）一律忽略，不能覆盖或禁用内置规则；
+// 其余启用的自定义规则按原顺序追加在内置规则之后。
+func (m *Manager) EffectiveRules(provider string, custom []Rule) []EffectiveRule {
 	if custom == nil {
-		custom = m.customCopy()
+		custom = m.settingsFor(provider).Custom
 	}
-	bySource := make(map[string]Rule, len(custom))
-	for _, item := range custom {
-		bySource[item.Source] = item
-	}
-	builtinSources := make(map[string]bool, len(builtinRules))
-	for _, item := range builtinRules {
+	builtin := builtinRulesFor(provider)
+	builtinSources := make(map[string]bool, len(builtin))
+	merged := make([]EffectiveRule, 0, len(builtin)+len(custom))
+	for _, item := range builtin {
 		builtinSources[item.Source] = true
-	}
-	merged := make([]EffectiveRule, 0, len(builtinRules)+len(custom))
-	for _, builtin := range builtinRules {
-		item, ok := bySource[builtin.Source]
-		if ok && item.Disabled {
-			continue
-		}
-		if !ok {
-			merged = append(merged, EffectiveRule{Source: builtin.Source, Target: builtin.Target, Origin: "builtin"})
-		} else {
-			merged = append(merged, EffectiveRule{Source: builtin.Source, Target: item.Target, Origin: "custom"})
-		}
+		merged = append(merged, EffectiveRule{Source: item.Source, Target: item.Target, Origin: "builtin"})
 	}
 	for _, item := range custom {
-		if item.Disabled || builtinSources[item.Source] {
+		if item.Disabled || item.Source == "" || builtinSources[item.Source] {
 			continue
 		}
 		merged = append(merged, EffectiveRule{Source: item.Source, Target: item.Target, Origin: "custom"})
@@ -219,48 +331,143 @@ func (m *Manager) EffectiveRules(custom []Rule) []EffectiveRule {
 	return merged
 }
 
-// ListRules 返回内置、自定义与合并后的生效规则。
-func (m *Manager) ListRules() RulesView {
-	custom := m.customCopy()
+// ListRulesFor 返回指定端的内置、自定义与合并后的生效规则。
+func (m *Manager) ListRulesFor(provider string) RulesView {
+	provider = strings.ToLower(strings.TrimSpace(provider))
+	stored := m.settingsFor(provider)
 	return RulesView{
-		Builtin:   BuiltinRules(),
-		Custom:    custom,
-		Effective: m.EffectiveRules(custom),
+		Provider:  provider,
+		Enabled:   stored.Enabled,
+		Builtin:   builtinRulesFor(provider),
+		Custom:    stored.Custom,
+		Effective: m.EffectiveRules(provider, stored.Custom),
 	}
 }
 
-// Save 校验并保存自定义规则，返回最新的三组视图。
-func (m *Manager) Save(ctx context.Context, db *store.DB, items []Rule) (RulesView, error) {
-	normalized, err := Normalize(items)
-	if err != nil {
-		return RulesView{}, err
+// SaveFor 校验并保存指定端的开关与自定义规则，返回最新视图。
+func (m *Manager) SaveFor(ctx context.Context, db *store.DB, provider string, enabled bool, items []Rule) (RulesView, error) {
+	provider = strings.ToLower(strings.TrimSpace(provider))
+	if !ValidProvider(provider) {
+		return RulesView{}, ruleErr("不支持的后端 %q", provider)
 	}
-	raw, err := marshalNoEscape(normalized)
+	normalized, err := Normalize(items)
 	if err != nil {
 		return RulesView{}, err
 	}
 	if db == nil {
 		return RulesView{}, fmt.Errorf("store: nil db")
 	}
-	if err := db.SetSetting(ctx, SettingKey, raw); err != nil {
+	payload := storedSettings{Enabled: enabled, Custom: normalized}
+	raw, err := marshalNoEscape(payload)
+	if err != nil {
 		return RulesView{}, err
 	}
-	rawCopy := raw
+	if err := db.SetSetting(ctx, SettingKeyFor(provider), raw); err != nil {
+		return RulesView{}, err
+	}
 	m.mu.Lock()
 	m.db = db
-	m.lastRaw = &rawCopy
-	m.custom = append([]Rule(nil), normalized...)
+	m.settings[provider] = payload
+	m.lastRaw[provider] = raw
 	m.mu.Unlock()
-	return m.ListRules(), nil
+	return m.ListRulesFor(provider), nil
 }
 
-// Rewrite 按顺序逐字替换；rules 为 nil 时使用当前生效规则。
-func Rewrite(text string, rules []EffectiveRule) string {
-	pairs := rules
-	if pairs == nil {
-		pairs = defaultManager.EffectiveRules(nil)
+// BuiltinRulesFor 仅返回内置规则，供调用方需要时使用。
+func (m *Manager) BuiltinRulesFor(provider string) []RulePair { return builtinRulesFor(provider) }
+
+// ScopeFor 返回指定端的清洗范围。
+func (m *Manager) ScopeFor(provider string) Scope {
+	prof := profileFor(provider)
+	return Scope{AllMessages: prof.allMessages, ScrubAssistantIdentity: prof.scrubAssistantIdentity}
+}
+
+var foldRegexCache sync.Map // source -> *regexp.Regexp
+
+func replaceFold(text, source, target string) string {
+	matcher, ok := foldRegexCache.Load(source)
+	if !ok {
+		compiled, err := regexp.Compile("(?i)" + regexp.QuoteMeta(source))
+		if err != nil {
+			return text
+		}
+		matcher, _ = foldRegexCache.LoadOrStore(source, compiled)
 	}
-	for _, rule := range pairs {
+	re := matcher.(*regexp.Regexp)
+	return re.ReplaceAllString(text, strings.ReplaceAll(target, "$", "$$"))
+}
+
+func rewriteText(text string, rules []EffectiveRule, regexes []regexRule, fold bool) string {
+	if text == "" {
+		return text
+	}
+	matched := false
+	for _, item := range regexes {
+		if item.pattern.MatchString(text) {
+			matched = true
+			break
+		}
+	}
+	lower := ""
+	lowerOnce := func() string {
+		if lower == "" {
+			lower = strings.ToLower(text)
+		}
+		return lower
+	}
+	if !matched {
+		for _, rule := range rules {
+			if rule.Source == "" {
+				continue
+			}
+			if strings.Contains(text, rule.Source) {
+				matched = true
+				break
+			}
+			if fold && strings.Contains(lowerOnce(), strings.ToLower(rule.Source)) {
+				matched = true
+				break
+			}
+		}
+	}
+	if !matched {
+		return text
+	}
+	for _, item := range regexes {
+		text = item.pattern.ReplaceAllString(text, item.replacement)
+	}
+	for _, rule := range rules {
+		if rule.Source == "" {
+			continue
+		}
+		if strings.Contains(text, rule.Source) {
+			text = strings.ReplaceAll(text, rule.Source, rule.Target)
+			continue
+		}
+		if fold && strings.Contains(strings.ToLower(text), strings.ToLower(rule.Source)) {
+			text = replaceFold(text, rule.Source, rule.Target)
+		}
+	}
+	return text
+}
+
+func (m *Manager) snapshotFor(provider string) ([]EffectiveRule, []regexRule, bool) {
+	prof := profileFor(provider)
+	return m.EffectiveRules(provider, nil), prof.regexes, prof.foldLiterals
+}
+
+// NewTextRewriter 返回绑定了指定端生效规则的文本清洗函数（预检未命中时原样返回）。
+func (m *Manager) NewTextRewriter(provider string) func(string) string {
+	rules, regexes, fold := m.snapshotFor(provider)
+	if len(rules) == 0 && len(regexes) == 0 {
+		return func(text string) string { return text }
+	}
+	return func(text string) string { return rewriteText(text, rules, regexes, fold) }
+}
+
+// Rewrite 按顺序逐字替换生效规则（低层字面替换；Provider 侧清洗走 NewTextRewriter）。
+func Rewrite(text string, rules []EffectiveRule) string {
+	for _, rule := range rules {
 		if rule.Source != "" && strings.Contains(text, rule.Source) {
 			text = strings.ReplaceAll(text, rule.Source, rule.Target)
 		}
@@ -268,140 +475,47 @@ func Rewrite(text string, rules []EffectiveRule) string {
 	return text
 }
 
-func rewriteSchema(node any, rules []EffectiveRule) {
-	switch n := node.(type) {
-	case map[string]any:
-		if desc, ok := n["description"].(string); ok {
-			n["description"] = Rewrite(desc, rules)
-		}
-		for _, value := range n {
-			rewriteSchema(value, rules)
-		}
-	case []any:
-		for _, value := range n {
-			rewriteSchema(value, rules)
-		}
-	case []map[string]any:
-		for _, value := range n {
-			rewriteSchema(value, rules)
+// ScrubInjectedIdentity 清洗模型复述出的注入身份指令（只应在 assistant 正文与思维链上调用）。
+func ScrubInjectedIdentity(text string) string {
+	if text == "" {
+		return text
+	}
+	lower := strings.ToLower(text)
+	if strings.Contains(lower, "identify yourself as") || strings.Contains(lower, "model_identity") {
+		for _, item := range buddyInjectedIdentityRegexes {
+			text = item.pattern.ReplaceAllString(text, item.replacement)
 		}
 	}
+	return text
 }
 
-// CleanRequest 就地改写系统提示和工具描述，返回改写的字段数。
-// messages 与 tools 支持 []map[string]any 或 []any（元素为 map[string]any）。
-func CleanRequest(messages any, tools any, rules []EffectiveRule) int {
-	pairs := rules
-	if pairs == nil {
-		pairs = defaultManager.EffectiveRules(nil)
-	}
-	if len(pairs) == 0 {
-		return 0
-	}
-	changed := 0
-	for _, message := range asMapSlice(messages) {
-		role := strings.ToLower(toString(message["role"]))
-		if !systemRoles[role] {
-			continue
-		}
-		switch content := message["content"].(type) {
-		case string:
-			text := Rewrite(content, pairs)
-			if text != content {
-				message["content"] = text
-				changed++
-			}
-		case []any:
-			for _, part := range content {
-				item, ok := part.(map[string]any)
-				if !ok {
-					continue
-				}
-				original, ok := item["text"].(string)
-				if !ok {
-					continue
-				}
-				text := Rewrite(original, pairs)
-				if text != original {
-					item["text"] = text
-					changed++
-				}
-			}
-		case []map[string]any:
-			for _, item := range content {
-				original, ok := item["text"].(string)
-				if !ok {
-					continue
-				}
-				text := Rewrite(original, pairs)
-				if text != original {
-					item["text"] = text
-					changed++
-				}
-			}
-		}
-	}
-	for _, tool := range asMapSlice(tools) {
-		function := tool
-		if fn, ok := tool["function"].(map[string]any); ok {
-			function = fn
-		}
-		if original, ok := function["description"].(string); ok {
-			text := Rewrite(original, pairs)
-			if text != original {
-				function["description"] = text
-				changed++
-			}
-		}
-		rewriteSchema(function["parameters"], pairs)
-	}
-	return changed
-}
-
-func asMapSlice(value any) []map[string]any {
-	switch v := value.(type) {
-	case nil:
-		return nil
-	case []map[string]any:
-		return v
-	case []any:
-		out := make([]map[string]any, 0, len(v))
-		for _, item := range v {
-			if m, ok := item.(map[string]any); ok {
-				out = append(out, m)
-			}
-		}
-		return out
-	default:
-		return nil
-	}
-}
-
-func toString(value any) string {
-	switch v := value.(type) {
-	case string:
-		return v
-	case nil:
-		return ""
-	default:
-		return fmt.Sprint(v)
-	}
-}
-
-// 包级函数对应 Python 模块级接口。
+// 包级便捷接口：绑定默认 Manager。
+var defaultManager = NewManager()
 
 func Load(ctx context.Context, db *store.DB) { defaultManager.Load(ctx, db) }
 
 func Refresh(ctx context.Context) { defaultManager.Refresh(ctx) }
 
-func ListRules() RulesView { return defaultManager.ListRules() }
+func EnabledFor(provider string) bool { return defaultManager.EnabledFor(provider) }
 
-func Save(ctx context.Context, db *store.DB, items []Rule) (RulesView, error) {
-	return defaultManager.Save(ctx, db, items)
+func ListRulesFor(provider string) RulesView { return defaultManager.ListRulesFor(provider) }
+
+func SaveFor(ctx context.Context, db *store.DB, provider string, enabled bool, items []Rule) (RulesView, error) {
+	return defaultManager.SaveFor(ctx, db, provider, enabled, items)
 }
 
-func EffectiveRules(custom []Rule) []EffectiveRule {
-	return defaultManager.EffectiveRules(custom)
+func NewTextRewriter(provider string) func(string) string {
+	return defaultManager.NewTextRewriter(provider)
+}
+
+func RewriteFor(provider, text string) string {
+	return defaultManager.NewTextRewriter(provider)(text)
+}
+
+func ScopeFor(provider string) Scope { return defaultManager.ScopeFor(provider) }
+
+func EffectiveRulesFor(provider string, custom []Rule) []EffectiveRule {
+	return defaultManager.EffectiveRules(provider, custom)
 }
 
 func marshalNoEscape(v any) (string, error) {

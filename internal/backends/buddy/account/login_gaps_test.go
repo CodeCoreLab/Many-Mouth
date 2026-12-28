@@ -78,7 +78,7 @@ func TestLoginPersistsIdentityProfileFields(t *testing.T) {
 	st := newTestStore(t)
 	svc := newTestService(t, srv, st)
 
-	sess, err := svc.Start(context.Background())
+	sess, err := svc.Start(context.Background(), "")
 	if err != nil {
 		t.Fatalf("start: %v", err)
 	}
@@ -92,5 +92,37 @@ func TestLoginPersistsIdentityProfileFields(t *testing.T) {
 	}
 	if rec.EnterpriseID != "ent-1" || rec.DepartmentFullName != "Engineering" || rec.IDSource != "sso" || rec.AuthMethod != "sso" {
 		t.Fatalf("identity profile fields were not persisted: %+v", rec)
+	}
+}
+
+// TestLoginAssignsSelectedPool 覆盖登录时选定号池：会话记录号池，登录成功后账号进该池。
+func TestLoginAssignsSelectedPool(t *testing.T) {
+	srv, fake := newFakeUpstream(t)
+	fake.set("/v2/plugin/account", http.StatusOK,
+		`{"data":{"uid":"u-pool","uin":"10002","nickname":"pooled"}}`)
+	st := newTestStore(t)
+	svc := newTestService(t, srv, st)
+
+	sess, err := svc.Start(context.Background(), "pool-login-1")
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	if sess.PoolID != "pool-login-1" {
+		t.Fatalf("session pool = %q, want pool-login-1", sess.PoolID)
+	}
+	waitFor(t, func() bool {
+		got, _ := st.Session(context.Background(), sess.State)
+		return got != nil && got.Status == SessionDone
+	})
+	saved, _ := st.Session(context.Background(), sess.State)
+	if saved == nil || saved.PoolID != "pool-login-1" {
+		t.Fatalf("stored session pool = %+v", saved)
+	}
+	rec, err := st.Get(context.Background(), "u-pool")
+	if err != nil || rec == nil {
+		t.Fatalf("get account: %+v err=%v", rec, err)
+	}
+	if rec.PoolID != "pool-login-1" {
+		t.Fatalf("account pool = %q, want pool-login-1", rec.PoolID)
 	}
 }

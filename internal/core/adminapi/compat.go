@@ -95,11 +95,10 @@ func handleRelayCompat(w http.ResponseWriter, r *http.Request, p RelayProvider, 
 }
 
 func handleRelaySettingsCompat(w http.ResponseWriter, r *http.Request, p RelayProvider, deps Deps) {
-	cfg := p.ConfigSnapshot()
 	settings := map[string]any{
 		"version": "0.1", "reasoning_as_content": true, "strict_tool_args": false,
-		"native_early_tool_header": false, "global_ide": false, "prewarm_catalogs": false,
-		"fingerprint_clean": true, "dialog_egress_sanitize": true, "native_tools": false, "native_v5": false,
+		"global_ide": false, "prewarm_catalogs": false,
+		"native_tools": false, "native_v5": false,
 		"prefer_expiring_credits": false, "refresh_device_info": false, "token_refresh_enabled": false,
 		"models_list_ide": true, "models_list_solo": true, "models_list_remote": false, "models_list_work": false,
 		"max_concurrency": 0, "billing_scan_seconds": 0, "model_catalog_ttl": 0, "refresh_interval": 0,
@@ -113,7 +112,7 @@ func handleRelaySettingsCompat(w http.ResponseWriter, r *http.Request, p RelayPr
 		WriteError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	WriteJSON(w, http.StatusOK, map[string]any{"ok": true, "settings": settings, "raw": settings, "provider": p.ID(), "config": map[string]any{"base_url": cfg.BaseURL}})
+	WriteJSON(w, http.StatusOK, map[string]any{"ok": true, "settings": settings, "raw": settings, "provider": p.ID()})
 }
 
 // relayMetricsRange 解析 /metrics 的 range（7d / 14d / 30d），缺省或无法识别时按 14 天。

@@ -156,8 +156,8 @@ func TestAdminHandlerConfigAndModels(t *testing.T) {
 	if len(list.Models) != 1 || list.Models[0]["name"] != "m1" || list.Models[0]["vision"] != true {
 		t.Fatalf("unexpected models payload: %+v", list)
 	}
-	if list.Models[0]["id"] != "xhx/m1" || list.Models[0]["raw_id"] != "m1" {
-		t.Fatalf("admin models id should be prefixed with xhx/: %+v", list.Models[0])
+	if list.Models[0]["id"] != "xhx-m1" || list.Models[0]["raw_id"] != "m1" {
+		t.Fatalf("admin models id should be prefixed with xhx-: %+v", list.Models[0])
 	}
 	if list.Models[0]["prompt_max_tokens"] != float64(91808) || list.Models[0]["usage_cost"] != float64(1.5) || list.Models[0]["max_mode"] != false {
 		t.Fatalf("model derived fields = prompt_max=%v usage_cost=%v max_mode=%v", list.Models[0]["prompt_max_tokens"], list.Models[0]["usage_cost"], list.Models[0]["max_mode"])

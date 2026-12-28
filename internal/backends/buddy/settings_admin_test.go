@@ -16,12 +16,12 @@ func TestSettingsDefaultsMatchRelayCompat(t *testing.T) {
 		t.Fatalf("GET /settings: code=%d body=%v", code, body)
 	}
 	cfg := p.acctClient.Config()
-	// 只读字段与中转后端的 /settings 兜底一致，三个签到设置取默认值（未分组账号默认参与自动签到）；
-	// 原生上游地址与客户端标识、账号调用间隔与积分估算系数一并返回设置页。
+	// 只读字段与通用 /settings 兜底一致，三个签到设置取默认值（未分组账号默认参与自动签到）；
+	// 原生上游仅返回设置页仍需维护的地址、平台与调用节奏。
 	want := map[string]any{
 		"version": "0.1", "reasoning_as_content": true, "strict_tool_args": false,
-		"native_early_tool_header": false, "global_ide": false, "prewarm_catalogs": false,
-		"fingerprint_clean": true, "dialog_egress_sanitize": true, "native_tools": false, "native_v5": false,
+		"global_ide": false, "prewarm_catalogs": false,
+		"native_tools": false, "native_v5": false,
 		"prefer_expiring_credits": false, "prefer_expiring": false, "default_concurrency": float64(3), "refresh_device_info": false, "token_refresh_enabled": true,
 		"min_account_credits": float64(0), "session_credit_share": float64(0),
 		"models_list_ide": true, "models_list_solo": true, "models_list_remote": false, "models_list_work": false,
@@ -31,23 +31,9 @@ func TestSettingsDefaultsMatchRelayCompat(t *testing.T) {
 		"schedule_jitter_minutes": float64(60), "account_stagger_seconds": float64(30), "account_jitter_seconds": float64(90),
 		"endpoint": cfg.Endpoint, "prefix_path": cfg.PrefixPath, "platform": cfg.Platform,
 		"user_agent": cfg.UserAgent, "ide_version": cfg.IDEVersion,
-		"account_min_interval": float64(1), "estimate_coef_a": float64(570),
-		"estimate_coef_b": float64(14), "estimate_coef_c": float64(1600),
-		"endpoints": strings.Join(cfg.Endpoints, ","),
-		"auth_type": cfg.AuthType, "ide_type": cfg.IDEType, "ide_name": cfg.IDEName,
-		"product": cfg.Product, "product_version": cfg.ProductVersion,
-		"client_product": cfg.ClientProduct, "client_version": cfg.ClientVersion,
-		"env_id": cfg.EnvID, "qimei36": cfg.Qimei36, "click_id": cfg.ClickID,
-		"media_code": cfg.MediaCode, "device_name": cfg.DeviceName, "fallback_ip": cfg.FallbackIP,
-		"turing_channel_id": cfg.TuringChannelID, "turing_oversea_channel_id": cfg.TuringOverseaChannelID,
-		"turing_server_url":     cfg.TuringServerURL,
-		"httpdns_bootstrap_ips": strings.Join(cfg.HTTPDNSBootstrapIPs, ","),
-		"httpdns_token":         "", "httpdns_token_set": false,
+		"account_min_interval":         float64(1),
+		"endpoints":                    strings.Join(cfg.Endpoints, ","),
 		"enterprise_skip_device_token": false,
-		"device_wait_scenario":         cfg.DeviceWaitScenario.Seconds(),
-		"device_wait_default":          cfg.DeviceWaitDefault.Seconds(),
-		"device_init_wait":             cfg.DeviceInitWait.Seconds(),
-		"device_total_wait":            cfg.DeviceTotalWait.Seconds(),
 	}
 	settings, _ := body["settings"].(map[string]any)
 	if len(settings) != len(want) {
@@ -185,10 +171,9 @@ func TestSettingsPatchCheckin(t *testing.T) {
 			t.Fatalf("PATCH %s should be 400, got %d (%v)", patch, code, body)
 		}
 	}
-	// 旧键 credits_refresh_times 仍可写入，统一落到 credit_refresh_times。
-	if code, body := adminJSON(t, h, "PATCH", "/settings", `{"values":{"credits_refresh_times":"07:30"}}`); code != 200 ||
-		body["settings"].(map[string]any)["credit_refresh_times"] != "07:30" {
-		t.Fatalf("legacy key patch: code=%d body=%v", code, body)
+	// 旧键 credits_refresh_times 已移除，不再接受写入。
+	if code, body := adminJSON(t, h, "PATCH", "/settings", `{"values":{"credits_refresh_times":"07:30"}}`); code != 400 {
+		t.Fatalf("legacy key patch should be 400, got %d (%v)", code, body)
 	}
 }
 
@@ -200,34 +185,21 @@ func TestSettingsPatchNativeUpstream(t *testing.T) {
 	if code != 200 {
 		t.Fatalf("GET /settings: %d %v", code, body)
 	}
-	native, _ := body["native"].(map[string]any)
-	if native["endpoint"] == nil || native["prefix_path"] != "/plugin" || native["platform"] != "workbuddy" {
-		t.Fatalf("native payload = %v", native)
-	}
-	if _, ok := native["endpoints"].([]any); !ok {
-		t.Fatalf("native endpoints = %v", native["endpoints"])
-	}
 
 	code, body = adminJSON(t, h, "PATCH", "/settings", `{"values":{`+
 		`"endpoint":"https://mirror.example.invalid/","prefix_path":"custom","platform":"cli",`+
-		`"user_agent":"WorkBuddy/test","ide_version":"9.9.9","account_min_interval":1.5,`+
-		`"estimate_coef_a":600,"estimate_coef_b":20,"estimate_coef_c":1800}}`)
+		`"user_agent":"WorkBuddy/test","ide_version":"9.9.9","account_min_interval":1.5}}`)
 	if code != 200 {
 		t.Fatalf("PATCH native settings: %d %v", code, body)
 	}
 	settings := body["settings"].(map[string]any)
 	if settings["endpoint"] != "https://mirror.example.invalid" || settings["prefix_path"] != "/custom" ||
 		settings["platform"] != "cli" || settings["user_agent"] != "WorkBuddy/test" ||
-		settings["ide_version"] != "9.9.9" || settings["account_min_interval"] != 1.5 ||
-		settings["estimate_coef_a"] != float64(600) || settings["estimate_coef_b"] != float64(20) ||
-		settings["estimate_coef_c"] != float64(1800) {
+		settings["ide_version"] != "9.9.9" || settings["account_min_interval"] != 1.5 {
 		t.Fatalf("settings after native patch = %v", settings)
 	}
 	if got := p.acctClient.AccountMinInterval(); got != 1500*time.Millisecond {
 		t.Fatalf("account min interval = %v, want 1.5s", got)
-	}
-	if got := p.estimateCoefficients(context.Background()); got["a"] != 600 || got["b"] != 20 || got["c"] != 1800 {
-		t.Fatalf("estimate coefficients = %v", got)
 	}
 
 	// 非法值整次拒绝，已保存值保持不变。
@@ -237,17 +209,11 @@ func TestSettingsPatchNativeUpstream(t *testing.T) {
 		`{"values":{"account_min_interval":3.5}}`,
 		`{"values":{"account_min_interval":-0.1}}`,
 		`{"values":{"account_min_interval":"1"}}`,
-		`{"values":{"estimate_coef_a":-1}}`,
-		`{"values":{"estimate_coef_b":1000001}}`,
-		`{"values":{"estimate_coef_c":"10"}}`,
 		`{"values":{"prefix_path":1}}`,
 	} {
 		if code, body := adminJSON(t, h, "PATCH", "/settings", patch); code != 400 {
 			t.Fatalf("PATCH %s should be 400, got %d (%v)", patch, code, body)
 		}
-	}
-	if got := p.estimateCoefficients(context.Background()); got["a"] != 600 {
-		t.Fatalf("rejected patches changed coefficients: %v", got)
 	}
 
 	// 重启后（重新构造 Provider）地址与客户端标识按保存值生效，且自定义地址单独使用。

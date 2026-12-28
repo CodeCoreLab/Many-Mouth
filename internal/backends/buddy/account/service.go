@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"strings"
 	"sync"
 	"time"
 
@@ -60,12 +61,18 @@ func (s *Service) SetOnReady(fn func(accountID string)) {
 }
 
 // Start 建态并落库，随后在后台按固定间隔轮询；不打开浏览器，由调用方把 auth_url 交给用户。
-func (s *Service) Start(ctx context.Context) (LoginSession, error) {
+// poolID 非空时，登录建态与后续轮询经该号池绑定的出口发出，登录成功后账号进该池。
+func (s *Service) Start(ctx context.Context, poolID string) (LoginSession, error) {
 	if !s.Available() {
 		return LoginSession{}, errors.New("buddy: login service unavailable")
 	}
+	poolID = strings.TrimSpace(poolID)
+	loginCtx := ctx
+	if poolID != "" {
+		loginCtx = egress.WithPool(ctx, ProviderID, poolID)
+	}
 	// 登录建态尚无上游账号身份：为本次登录绑定独立设备账号键，避免多个账号共用安装级设备标识。
-	state, err := s.client.CreateState(withDeviceAccount(ctx, "login-"+newUUID()))
+	state, err := s.client.CreateState(withDeviceAccount(loginCtx, "login-"+newUUID()))
 	if err != nil {
 		return LoginSession{}, err
 	}
@@ -78,6 +85,7 @@ func (s *Service) Start(ctx context.Context) (LoginSession, error) {
 		AuthURL:   state.AuthURL,
 		Endpoint:  s.client.Config().Endpoint,
 		Status:    SessionPending,
+		PoolID:    poolID,
 		CreatedAt: now,
 		ExpiresAt: now + int64(s.timeout.Seconds()),
 	}
@@ -112,6 +120,10 @@ func (s *Service) PollOnce(ctx context.Context, state string) (*LoginSession, er
 	if sess.Status != SessionPending {
 		return sess, nil
 	}
+	// 登录会话记录了选定的号池：轮询与拉账号也经该池绑定的出口发出，与建态保持同一出口。
+	if strings.TrimSpace(sess.PoolID) != "" {
+		ctx = egress.WithPool(ctx, ProviderID, sess.PoolID)
+	}
 	if sess.ExpiresAt > 0 && sess.ExpiresAt <= time.Now().Unix() {
 		if err := s.store.UpdateSession(ctx, state, SessionExpired, "", "login session expired"); err != nil {
 			return nil, err
@@ -141,6 +153,11 @@ func (s *Service) PollOnce(ctx context.Context, state string) (*LoginSession, er
 	accountID, err := s.persist(ctx, tokens, acct)
 	if err != nil {
 		return nil, err
+	}
+	if poolID := strings.TrimSpace(sess.PoolID); poolID != "" {
+		if err := s.store.SetPool(ctx, accountID, poolID); err != nil {
+			return nil, err
+		}
 	}
 	s.dropTokens(state)
 	if err := s.store.UpdateSession(ctx, state, SessionDone, accountID, ""); err != nil {

@@ -1734,6 +1734,9 @@ type NativeSession struct {
 	AfterCompaction bool
 	Family          string
 	Model           string
+
+	// historiesLoaded 标记 Histories 是否已从库里加载，避免重复查询与重复解码。
+	historiesLoaded bool
 }
 
 // NativeSessionStore 管理 native_sessions 表。
@@ -1757,6 +1760,7 @@ func scanNativeSession(rows *sql.Rows) (*NativeSession, error) {
 	_ = json.Unmarshal([]byte(histories), &s.Histories)
 	_ = json.Unmarshal([]byte(autoResults), &s.AutoResults)
 	s.AfterCompaction = after != 0
+	s.historiesLoaded = true
 	return s, nil
 }
 
@@ -1823,6 +1827,100 @@ func (s *NativeSessionStore) ListFamily(ctx context.Context, family string) ([]*
 		out = append(out, sess)
 	}
 	return out, rows.Err()
+}
+
+const nativeSessionMetaCols = "conversation_key, conversation_id, task_id, agent_run_id, account_id, request_seq, pending, updated_at, protocol, context_id, user_message_id, history_ids, auto_results, after_compaction, family, model"
+
+// scanNativeSessionMeta 扫描不含 histories 的会话元数据，避免列表查询把大体积历史全部解码进内存。
+func scanNativeSessionMeta(rows *sql.Rows) (*NativeSession, error) {
+	s := &NativeSession{}
+	var pending, historyIDs, autoResults string
+	var after int
+	if err := rows.Scan(&s.ConversationKey, &s.ConversationID, &s.TaskID, &s.AgentRunID, &s.AccountID,
+		&s.RequestSeq, &pending, &s.UpdatedAt, &s.Protocol, &s.ContextID, &s.UserMessageID,
+		&historyIDs, &autoResults, &after, &s.Family, &s.Model); err != nil {
+		return nil, err
+	}
+	_ = json.Unmarshal([]byte(pending), &s.Pending)
+	_ = json.Unmarshal([]byte(historyIDs), &s.HistoryIDs)
+	_ = json.Unmarshal([]byte(autoResults), &s.AutoResults)
+	s.AfterCompaction = after != 0
+	return s, nil
+}
+
+// ListMeta 与 List 相同但跳过 histories 列；调用方按需用 EnsureHistories 补载。
+func (s *NativeSessionStore) ListMeta(ctx context.Context, key string) ([]*NativeSession, error) {
+	if s == nil || s.db == nil || key == "" {
+		return nil, nil
+	}
+	rows, err := s.db.Read().QueryContext(ctx, "SELECT "+nativeSessionMetaCols+" FROM native_sessions WHERE conversation_key = ? ORDER BY updated_at DESC, rowid DESC", key)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*NativeSession
+	for rows.Next() {
+		sess, err := scanNativeSessionMeta(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, sess)
+	}
+	return out, rows.Err()
+}
+
+// ListFamilyMeta 与 ListFamily 相同但跳过 histories 列。
+func (s *NativeSessionStore) ListFamilyMeta(ctx context.Context, family string) ([]*NativeSession, error) {
+	if s == nil || s.db == nil || family == "" {
+		return nil, nil
+	}
+	rows, err := s.db.Read().QueryContext(ctx, "SELECT "+nativeSessionMetaCols+" FROM native_sessions WHERE family = ? ORDER BY updated_at DESC, rowid DESC", family)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*NativeSession
+	for rows.Next() {
+		sess, err := scanNativeSessionMeta(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, sess)
+	}
+	return out, rows.Err()
+}
+
+// EnsureHistories 按需为会话加载 histories；已加载的会话直接返回。
+func (s *NativeSessionStore) EnsureHistories(ctx context.Context, sess *NativeSession) error {
+	if s == nil || s.db == nil || sess == nil {
+		return nil
+	}
+	if sess.historiesLoaded || len(sess.Histories) > 0 {
+		sess.historiesLoaded = true
+		return nil
+	}
+	if sess.ConversationKey == "" || sess.ConversationID == "" {
+		sess.historiesLoaded = true
+		return nil
+	}
+	var raw string
+	err := s.db.Read().QueryRowContext(ctx,
+		"SELECT histories FROM native_sessions WHERE conversation_key = ? AND conversation_id = ?",
+		sess.ConversationKey, sess.ConversationID).Scan(&raw)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			sess.historiesLoaded = true
+			return nil
+		}
+		return err
+	}
+	var histories []map[string]any
+	if raw != "" {
+		_ = json.Unmarshal([]byte(raw), &histories)
+	}
+	sess.Histories = histories
+	sess.historiesLoaded = true
+	return nil
 }
 
 func (s *NativeSessionStore) Save(ctx context.Context, sess *NativeSession) error {

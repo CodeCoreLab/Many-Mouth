@@ -285,7 +285,7 @@ func (p *Provider) clearNativeSessions(ctx context.Context, convKey, accountID, 
 	if p == nil || p.nativeSessions == nil {
 		return
 	}
-	list, err := p.nativeSessions.List(ctx, convKey)
+	list, err := p.nativeSessions.ListMeta(ctx, convKey)
 	if err != nil {
 		return
 	}

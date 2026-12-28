@@ -68,6 +68,8 @@ type LoginSession struct {
 	Status    string
 	AccountID string
 	Error     string
+	// PoolID 是本次登录建态时选定的号池：登录请求经该池绑定的出口发出，登录成功后账号进该池。
+	PoolID    string
 	CreatedAt int64
 	ExpiresAt int64
 	UpdatedAt int64
@@ -780,13 +782,14 @@ func (s *Store) CreateSession(ctx context.Context, sess LoginSession) error {
 	}
 	sess.UpdatedAt = now
 	_, err := s.db.Write().ExecContext(ctx, `
-INSERT INTO buddy_login_sessions(state, auth_url, endpoint, status, account_id, error, created_at, expires_at, updated_at)
-VALUES(?,?,?,?,?,?,?,?,?)
+INSERT INTO buddy_login_sessions(state, auth_url, endpoint, status, account_id, error, pool_id, created_at, expires_at, updated_at)
+VALUES(?,?,?,?,?,?,?,?,?,?)
 ON CONFLICT(state) DO UPDATE SET
   auth_url=excluded.auth_url, endpoint=excluded.endpoint, status=excluded.status,
-  account_id=excluded.account_id, error=excluded.error, expires_at=excluded.expires_at, updated_at=excluded.updated_at`,
+  account_id=excluded.account_id, error=excluded.error, pool_id=excluded.pool_id,
+  expires_at=excluded.expires_at, updated_at=excluded.updated_at`,
 		sess.State, sess.AuthURL, sess.Endpoint, sess.Status, sess.AccountID, truncate(sess.Error, 500),
-		sess.CreatedAt, sess.ExpiresAt, sess.UpdatedAt)
+		strings.TrimSpace(sess.PoolID), sess.CreatedAt, sess.ExpiresAt, sess.UpdatedAt)
 	if err != nil {
 		return fmt.Errorf("buddy: create login session: %w", err)
 	}
@@ -800,9 +803,9 @@ func (s *Store) Session(ctx context.Context, state string) (*LoginSession, error
 	}
 	var sess LoginSession
 	err := s.db.Read().QueryRowContext(ctx, `
-SELECT state, auth_url, endpoint, status, account_id, error, created_at, expires_at, updated_at
+SELECT state, auth_url, endpoint, status, account_id, error, pool_id, created_at, expires_at, updated_at
 FROM buddy_login_sessions WHERE state = ?`, state).Scan(
-		&sess.State, &sess.AuthURL, &sess.Endpoint, &sess.Status, &sess.AccountID, &sess.Error,
+		&sess.State, &sess.AuthURL, &sess.Endpoint, &sess.Status, &sess.AccountID, &sess.Error, &sess.PoolID,
 		&sess.CreatedAt, &sess.ExpiresAt, &sess.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil

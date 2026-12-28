@@ -49,11 +49,9 @@ const (
 	V5RejectedCallMark = "[Tool calls rejected]"
 )
 
-func V5SkipCompaction(cfg *config.Config) bool {
-	if cfg == nil {
-		return true
-	}
-	return cfg.NativeV5SkipCompaction
+// V5SkipCompaction 返回是否跳过 V5 自动压缩：固定开启。
+func V5SkipCompaction(_ *config.Config) bool {
+	return true
 }
 
 func V5RetryRule(rejectedTools []string) string {

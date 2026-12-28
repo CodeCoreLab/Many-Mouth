@@ -25,7 +25,7 @@ import (
 func testConfig() *config.Config {
 	return &config.Config{
 		APIKey: "sk-static", MasterKey: make([]byte, 32), FirstTokenTimeout: 5,
-		StreamHeartbeat: 1, AccountFailoverLimit: 2, MaxRequestBytes: 1 << 20,
+		StreamHeartbeat: 1, StreamHeartbeatFailover: true, AccountFailoverLimit: 2, MaxRequestBytes: 1 << 20,
 		ModelsListIDE: true, ModelsListSolo: true, GlobalIDE: true,
 	}
 }
@@ -230,6 +230,79 @@ func TestChatFailoverAndHeaders(t *testing.T) {
 	}
 	if len(mp.failures) != 1 || mp.failures[0] != "a1" {
 		t.Fatalf("expected failure reported for a1: %+v", mp.failures)
+	}
+}
+
+func TestChatStreamFailoverHeartbeat(t *testing.T) {
+	cfg := testConfig()
+	db := newTestDB(t)
+	reg := provider.NewRegistry()
+	mp := &mockProvider{id: "mock", order: []string{"a1", "a2"}}
+	mp.open = func(req *model.ChatRequest, acct *model.AccountRef) (model.ChatStream, error) {
+		if acct.ID == "a1" {
+			return nil, model.NewAPIError(http.StatusServiceUnavailable, "busy", "busy")
+		}
+		return &mockStream{events: []model.ChatEvent{
+			{Type: model.EventTextDelta, Text: "hello"},
+			{Type: model.EventFinish, FinishReason: "stop"},
+		}}, nil
+	}
+	if err := reg.Register(mp); err != nil {
+		t.Fatal(err)
+	}
+	g := New(cfg, db, reg, nil)
+	mux := http.NewServeMux()
+	g.Routes(mux)
+	body := `{"model":"mock/test","stream":true,"messages":[{"role":"user","content":"hi"}]}`
+	req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer sk-static")
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if !strings.HasPrefix(rec.Body.String(), ": ping\n\n") {
+		t.Fatalf("expected failover heartbeat first, body=%q", rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "hello") {
+		t.Fatalf("missing stream payload after failover, body=%q", rec.Body.String())
+	}
+}
+
+func TestChatStreamFailoverHeartbeatDisabled(t *testing.T) {
+	cfg := testConfig()
+	cfg.StreamHeartbeatFailover = false
+	db := newTestDB(t)
+	reg := provider.NewRegistry()
+	mp := &mockProvider{id: "mock", order: []string{"a1", "a2"}}
+	mp.open = func(req *model.ChatRequest, acct *model.AccountRef) (model.ChatStream, error) {
+		if acct.ID == "a1" {
+			return nil, model.NewAPIError(http.StatusServiceUnavailable, "busy", "busy")
+		}
+		return &mockStream{events: []model.ChatEvent{
+			{Type: model.EventTextDelta, Text: "hello"},
+			{Type: model.EventFinish, FinishReason: "stop"},
+		}}, nil
+	}
+	if err := reg.Register(mp); err != nil {
+		t.Fatal(err)
+	}
+	g := New(cfg, db, reg, nil)
+	mux := http.NewServeMux()
+	g.Routes(mux)
+	body := `{"model":"mock/test","stream":true,"messages":[{"role":"user","content":"hi"}]}`
+	req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer sk-static")
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if strings.HasPrefix(rec.Body.String(), ": ping\n\n") {
+		t.Fatalf("heartbeat must be off when disabled, body=%q", rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "hello") {
+		t.Fatalf("missing stream payload after failover, body=%q", rec.Body.String())
 	}
 }
 

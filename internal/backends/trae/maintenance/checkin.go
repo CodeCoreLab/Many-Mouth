@@ -277,19 +277,10 @@ func (s *CheckinService) Run(ctx context.Context, record *account.AccountRecord)
 		identity = record.ID
 	}
 	opts := s.activityOptions()
-	opts.AccountID = record.ID
-	if s.Config != nil {
-		opts.DialogEgressSanitize = s.Config.DialogEgressSanitize
-	}
 	generation := base.Generation
 	var device *account.DeviceProfile
 	if d, dErr := s.Accounts.Device(ctx, record.ID); dErr == nil {
 		device = d
-	}
-	// 对话出站脱敏开启时签到路径也按账号隔离设备标识，避免导入共享设备复用原始 device.DeviceID。
-	if opts.DialogEgressSanitize && device != nil {
-		isolated := account.IsolateDevice(record.ID, *device)
-		device = &isolated
 	}
 	query := func() map[string]any {
 		res := upstream.CheckinStatus(ctx, s.HTTPClient, opts, secrets.Token, identity, generation, device)

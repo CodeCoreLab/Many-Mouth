@@ -37,7 +37,7 @@ func runV3NativePumpCollect(t *testing.T, extraSSE string, promptTokens int) (in
 	db := newTestDB(t)
 	p := newTestProvider(t, &config.Config{
 		ModelGateway: server.URL, UsageAPIHost: server.URL, NativeTools: true, NativeV5: false,
-		NativeV5SkipCompaction: false, NativeRetries: 0,
+		NativeRetries: 0,
 	}, db)
 	p.billing = nil
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

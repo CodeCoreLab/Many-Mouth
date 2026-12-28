@@ -5,6 +5,7 @@ import {
   useState,
   type ChangeEvent,
   type FormEvent,
+  type ReactNode,
 } from "react";
 import {
   FileJson,
@@ -16,7 +17,9 @@ import {
   QrCode,
 } from "lucide-react";
 import { toast } from "sonner";
-import { ApiError, apiDelete, apiGet, apiPost, errorMessage } from "../../lib/api";
+import { ApiError, apiDelete, apiGet, apiPost, errorMessage, queryString } from "../../lib/api";
+import type { AccountPool } from "../../lib/types";
+import { PoolPicker } from "../../components/patterns";
 import {
   ALIYUN_CAPTCHA_PREFIX,
   ALIYUN_CAPTCHA_SCENE,
@@ -124,14 +127,23 @@ export function XhxAddAccountDialog({
   open,
   onOpenChange,
   onAdded,
+  pools,
+  poolId,
+  onPoolChange,
   onExport,
   exportOpen,
+  exportDialog,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onAdded: () => void;
+  pools: AccountPool[];
+  /** 新账号加入的号池；空字符串表示未分组 */
+  poolId: string;
+  onPoolChange: (poolId: string) => void;
   onExport: () => void;
   exportOpen: boolean;
+  exportDialog?: ReactNode;
 }) {
   const [mode, setMode] = useState<Mode | null>(null);
 
@@ -187,6 +199,8 @@ export function XhxAddAccountDialog({
           </Button>
         </div>
         <DialogFooter>
+          <span className="mr-auto text-xs text-muted">新账号加入</span>
+          <PoolPicker pools={pools} value={poolId} onChange={onPoolChange} />
           <DialogClose asChild>
             <Button variant="outline">关闭</Button>
           </DialogClose>
@@ -204,22 +218,23 @@ export function XhxAddAccountDialog({
               <DialogDescription>{secondary?.description ?? ""}</DialogDescription>
             </DialogHeader>
             {mode === "password" ? (
-              <PasswordPanel onDone={finish} />
+              <PasswordPanel onDone={finish} poolId={poolId} />
             ) : mode === "sms" ? (
-              <SmsPanel onDone={finish} />
+              <SmsPanel onDone={finish} poolId={poolId} />
             ) : mode === "qr" ? (
-              <QrPanel onDone={finish} />
+              <QrPanel onDone={finish} poolId={poolId} />
             ) : mode === "import" ? (
-              <ImportPanel onDone={finish} />
+              <ImportPanel onDone={finish} poolId={poolId} />
             ) : null}
           </DialogContent>
         </Dialog>
+        {exportDialog}
       </DialogContent>
     </Dialog>
   );
 }
 
-function PasswordPanel({ onDone }: { onDone: () => void }) {
+function PasswordPanel({ onDone, poolId }: { onDone: () => void; poolId: string }) {
   const [phone, setPhone] = useState("");
   const [password, setPassword] = useState("");
   const [nation, setNation] = useState("86");
@@ -239,6 +254,7 @@ function PasswordPanel({ onDone }: { onDone: () => void }) {
         password,
         nation_code: nation.trim() || "86",
         remember,
+        pool_id: poolId || undefined,
       });
       toast.success("已加入号池");
       onDone();
@@ -309,7 +325,7 @@ function PasswordPanel({ onDone }: { onDone: () => void }) {
   );
 }
 
-function SmsPanel({ onDone }: { onDone: () => void }) {
+function SmsPanel({ onDone, poolId }: { onDone: () => void; poolId: string }) {
   const [phone, setPhone] = useState("");
   const [nation, setNation] = useState("86");
   const [code, setCode] = useState("");
@@ -421,6 +437,7 @@ function SmsPanel({ onDone }: { onDone: () => void }) {
         phone: targetPhone,
         nation_code: nation.trim() || "86",
         code: smsCode,
+        pool_id: poolId || undefined,
       });
       toast.success("已加入号池");
       onDone();
@@ -528,7 +545,7 @@ type QrSession = {
   polling: boolean;
 };
 
-function QrPanel({ onDone }: { onDone: () => void }) {
+function QrPanel({ onDone, poolId }: { onDone: () => void; poolId: string }) {
   const [active, setActive] = useState(false);
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState("点击「生成二维码」开始。");
@@ -574,7 +591,7 @@ function QrPanel({ onDone }: { onDone: () => void }) {
         status?: string;
         account?: Record<string, unknown>;
         expired_at?: number;
-      }>(`/login/qr/${encodeURIComponent(code)}`);
+      }>(`/login/qr/${encodeURIComponent(code)}${queryString({ pool_id: poolId })}`);
       if (sessionRef.current !== session) return;
       const expiredAt = Number(res.expired_at);
       if (Number.isFinite(expiredAt) && expiredAt > 0) {
@@ -641,7 +658,7 @@ function QrPanel({ onDone }: { onDone: () => void }) {
         url: string;
         expires_in?: number;
         poll_interval?: number;
-      }>("/login/qr");
+      }>(`/login/qr${queryString({ pool_id: poolId })}`);
       const ttl = Number(res.expires_in) > 0 ? Number(res.expires_in) : 300;
       const interval = Math.max(
         2,
@@ -758,7 +775,7 @@ function QrPanel({ onDone }: { onDone: () => void }) {
   );
 }
 
-function ImportPanel({ onDone }: { onDone: () => void }) {
+function ImportPanel({ onDone, poolId }: { onDone: () => void; poolId: string }) {
   const [payload, setPayload] = useState("");
   const [pending, setPending] = useState(false);
   const [accounts, setAccounts] = useState<Record<string, unknown>[] | null>(null);
@@ -776,7 +793,7 @@ function ImportPanel({ onDone }: { onDone: () => void }) {
     }
     setPending(true);
     try {
-      await apiPost("/login/import", { payload: text });
+      await apiPost("/login/import", { payload: text, pool_id: poolId || undefined });
       setPayload("");
       toast.success("已加入号池");
       onDone();
@@ -863,7 +880,7 @@ function ImportPanel({ onDone }: { onDone: () => void }) {
         created: number;
         updated: number;
         failed: { index: number; error: string }[];
-      }>("/accounts/import/json", { accounts });
+      }>("/accounts/import/json", { accounts, pool_id: poolId || undefined });
       const failed = data.failed ?? [];
       if (failed.length) {
         toast.warning(

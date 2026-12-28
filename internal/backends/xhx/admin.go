@@ -14,6 +14,7 @@ import (
 
 	"github.com/many-mouth/many-mouth/internal/core/adminapi"
 	"github.com/many-mouth/many-mouth/internal/core/config"
+	"github.com/many-mouth/many-mouth/internal/core/egress"
 	reasoningmap "github.com/many-mouth/many-mouth/internal/core/reasoning"
 )
 
@@ -669,17 +670,60 @@ func (p *Provider) handleAdminLoginPassword(w http.ResponseWriter, r *http.Reque
 		Password   string `json:"password"`
 		NationCode string `json:"nation_code"`
 		Remember   bool   `json:"remember"`
+		PoolID     string `json:"pool_id"`
 	}
 	if err := decodeAdminJSON(r, &body); err != nil || strings.TrimSpace(body.Phone) == "" || body.Password == "" {
 		writeAdminError(w, http.StatusBadRequest, "phone 与 password 必填")
 		return
 	}
-	acc, err := p.loginPassword(r.Context(), body.Phone, body.Password, body.NationCode, body.Remember)
+	poolID, ok := p.loginPoolID(w, body.PoolID)
+	if !ok {
+		return
+	}
+	ctx := withLoginPool(r.Context(), poolID)
+	acc, err := p.loginPassword(ctx, body.Phone, body.Password, body.NationCode, body.Remember)
 	if err != nil {
 		writeAdminError(w, http.StatusBadGateway, err.Error())
 		return
 	}
+	if !p.assignLoginPool(w, r, acc, poolID) {
+		return
+	}
 	adminapi.WriteJSON(w, http.StatusOK, map[string]any{"ok": true, "account": p.accountView(acc), "password_saved": acc.Password != ""})
+}
+
+// loginPoolID 校验登录时选定的号池：空串表示未分组；号池不存在时直接写 404 并返回 ok=false。
+func (p *Provider) loginPoolID(w http.ResponseWriter, raw string) (string, bool) {
+	poolID := strings.TrimSpace(raw)
+	if poolID == "" {
+		return "", true
+	}
+	if p.queryPoolRow(poolID) == nil {
+		writeAdminError(w, http.StatusNotFound, "账号池不存在")
+		return "", false
+	}
+	return poolID, true
+}
+
+// withLoginPool 把登录请求标记为该号池所属，上游请求经该池绑定的网络出口发出。
+func withLoginPool(ctx context.Context, poolID string) context.Context {
+	if poolID == "" {
+		return ctx
+	}
+	return egress.WithPool(ctx, providerID, poolID)
+}
+
+// assignLoginPool 把新登录/导入的账号写入选定的号池；失败时写 500 并返回 false。
+func (p *Provider) assignLoginPool(w http.ResponseWriter, r *http.Request, acc *Account, poolID string) bool {
+	if poolID == "" || acc == nil {
+		return true
+	}
+	if err := p.store.setPoolID(r.Context(), acc.AccountID, poolID); err != nil {
+		writeAdminError(w, http.StatusInternalServerError, err.Error())
+		return false
+	}
+	acc.PoolID = poolID
+	return true
 }
 
 func (p *Provider) handleAdminLoginSMSSend(w http.ResponseWriter, r *http.Request) {
@@ -720,14 +764,23 @@ func (p *Provider) handleAdminLoginSMS(w http.ResponseWriter, r *http.Request) {
 		Inviter     string         `json:"inviter_user_id"`
 		UTMSource   string         `json:"utm_source"`
 		Attribution map[string]any `json:"registration_attribution"`
+		PoolID      string         `json:"pool_id"`
 	}
 	if err := decodeAdminJSON(r, &body); err != nil || strings.TrimSpace(body.Phone) == "" || strings.TrimSpace(body.Code) == "" {
 		writeAdminError(w, http.StatusBadRequest, "phone 与 code 必填")
 		return
 	}
-	acc, err := p.loginSMS(r.Context(), body.Phone, body.Code, body.NationCode, body.Inviter, body.UTMSource, body.Attribution)
+	poolID, ok := p.loginPoolID(w, body.PoolID)
+	if !ok {
+		return
+	}
+	ctx := withLoginPool(r.Context(), poolID)
+	acc, err := p.loginSMS(ctx, body.Phone, body.Code, body.NationCode, body.Inviter, body.UTMSource, body.Attribution)
 	if err != nil {
 		writeAdminError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	if !p.assignLoginPool(w, r, acc, poolID) {
 		return
 	}
 	adminapi.WriteJSON(w, http.StatusOK, map[string]any{"ok": true, "account": p.accountView(acc)})
@@ -738,7 +791,12 @@ func (p *Provider) handleAdminLoginQR(w http.ResponseWriter, r *http.Request) {
 		writeAdminError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	result, err := p.createLoginQR(r.Context())
+	poolID, ok := p.loginPoolID(w, r.URL.Query().Get("pool_id"))
+	if !ok {
+		return
+	}
+	ctx := withLoginPool(r.Context(), poolID)
+	result, err := p.createLoginQR(ctx)
 	if err != nil {
 		writeAdminError(w, http.StatusBadGateway, err.Error())
 		return
@@ -749,7 +807,12 @@ func (p *Provider) handleAdminLoginQR(w http.ResponseWriter, r *http.Request) {
 func (p *Provider) handleAdminLoginQRCode(w http.ResponseWriter, r *http.Request, code string) {
 	switch r.Method {
 	case http.MethodGet:
-		result, err := p.pollLoginQR(r.Context(), code)
+		poolID, ok := p.loginPoolID(w, r.URL.Query().Get("pool_id"))
+		if !ok {
+			return
+		}
+		ctx := withLoginPool(r.Context(), poolID)
+		result, err := p.pollLoginQR(ctx, code, poolID)
 		if err != nil {
 			writeAdminError(w, http.StatusBadGateway, err.Error())
 			return
@@ -790,9 +853,17 @@ func (p *Provider) handleAdminLoginImport(w http.ResponseWriter, r *http.Request
 		writeAdminError(w, http.StatusBadRequest, "payload 不能为空（JSON / 裸 token / 授权回跳链接）")
 		return
 	}
-	acc, err := p.importAccount(r.Context(), payload)
+	poolID, ok := p.loginPoolID(w, asStringValue(body["pool_id"]))
+	if !ok {
+		return
+	}
+	ctx := withLoginPool(r.Context(), poolID)
+	acc, err := p.importAccount(ctx, payload)
 	if err != nil {
 		writeAdminError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	if !p.assignLoginPool(w, r, acc, poolID) {
 		return
 	}
 	adminapi.WriteJSON(w, http.StatusOK, map[string]any{"ok": true, "account": p.accountView(acc)})
@@ -1263,7 +1334,7 @@ func (p *Provider) handleAdminLogs(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			var credits any
-			turnKey := xhxTurnIDFor(accountID, requestID, true)
+			turnKey := xhxTurnIDFor(accountID, requestID)
 			if turnKey == "" {
 				turnKey = requestID
 			}

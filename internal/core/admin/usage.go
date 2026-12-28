@@ -13,6 +13,195 @@ import (
 	"github.com/many-mouth/many-mouth/internal/core/gateway"
 )
 
+// handleUsageLive 只返回用量页顶部实时指标，供前端高频轮询而不重新拉取明细。
+func (a *Admin) handleUsageLive(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeAdminError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	period := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("period")))
+	if period != "month" && period != "year" {
+		period = "day"
+	}
+	providerFilter := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("provider")))
+	if providerFilter == "all" || providerFilter == "default" {
+		providerFilter = ""
+	}
+	adminapi.WriteJSON(w, http.StatusOK, map[string]any{
+		"ok":   true,
+		"live": a.usageLivePayload(r.Context(), period, providerFilter),
+	})
+}
+
+// usageLivePayload 计算并发占用、Token 速率与请求速率，不扫描 usage_events 明细。
+func (a *Admin) usageLivePayload(ctx context.Context, period, providerFilter string) map[string]any {
+	now := time.Now()
+	today := now.Format("2006-01-02")
+	dayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+	start := dayStart
+	switch period {
+	case "month":
+		start = time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, now.Location())
+	case "year":
+		start = time.Date(now.Year(), 1, 1, 0, 0, 0, 0, now.Location())
+	}
+	until := now.Unix()
+	perMinute := make([]int, 24)
+	todayAvg, todayPeak, maxPeak, minPeak := 0.0, 0, 0, 0
+	avgTokenPerSecond := 0.0
+	if a.db != nil && a.db.Read() != nil {
+		db := a.db.Read()
+		genQuery := "SELECT COALESCE(SUM(generation_tokens),0) AS generation_tokens, COALESCE(SUM(generation_ms),0) AS generation_ms " +
+			"FROM usage_daily WHERE day >= ? AND day <= ?"
+		genArgs := []any{start.Format("2006-01-02"), today}
+		if providerFilter != "" {
+			genQuery += " AND provider = ?"
+			genArgs = append(genArgs, providerFilter)
+		}
+		if row, err := queryRowMap(db, genQuery, genArgs...); err == nil {
+			if genMs := asInt64(row["generation_ms"]); genMs > 0 {
+				avgTokenPerSecond = round1(float64(asInt64(row["generation_tokens"])) * 1000 / float64(genMs))
+			}
+		}
+
+		// 最近 24 分钟（含当前分钟）每分钟请求数（读 usage_minutes 预聚合表）
+		minuteNow := now.Unix() / 60
+		firstMinute := minuteNow - 23
+		if rows, err := queryRowsMap(db,
+			"SELECT minute, requests FROM usage_minutes WHERE minute >= ? AND minute <= ?", firstMinute, minuteNow); err == nil {
+			for _, row := range rows {
+				idx := int(asInt64(row["minute"]) - firstMinute)
+				if idx >= 0 && idx < len(perMinute) {
+					perMinute[idx] = int(asInt64(row["requests"]))
+				}
+			}
+		}
+
+		// 今日每分钟请求数，用于今日峰值与今日均值（读 usage_minutes）
+		todayStartMinute := dayStart.Unix() / 60
+		todayTotal := 0
+		if rows, err := queryRowsMap(db,
+			"SELECT minute, requests FROM usage_minutes WHERE minute >= ? AND minute <= ?", todayStartMinute, minuteNow); err == nil {
+			for _, row := range rows {
+				count := int(asInt64(row["requests"]))
+				if count <= 0 {
+					continue
+				}
+				todayTotal += count
+				if count > todayPeak {
+					todayPeak = count
+				}
+				if minPeak == 0 || count < minPeak {
+					minPeak = count
+				}
+			}
+		}
+		elapsedMinutes := float64(now.Unix()-todayStartMinute*60)/60.0 + 1
+		if elapsedMinutes < 1 {
+			elapsedMinutes = 1
+		}
+		todayAvg = round1(float64(todayTotal) / elapsedMinutes)
+		if row, err := queryRowMap(db, "SELECT COALESCE(MAX(requests),0) AS n FROM usage_minutes"); err == nil {
+			maxPeak = int(asInt64(row["n"]))
+		}
+		if maxPeak < todayPeak {
+			maxPeak = todayPeak
+		}
+	}
+
+	// 并发占用
+	type providerLive struct {
+		active, limit, accounts, models int
+		avgTokensPerSecond              float64
+	}
+	liveByProvider := map[string]*providerLive{
+		"trae": {}, "xhx": {}, "buddy": {},
+	}
+	activeConcurrency, concurrencyLimit, activeAccounts := 0, 0, 0
+	inflight := a.inflightCounts(ctx)
+	var providerInflight inflightProvider
+	if a.trae != nil {
+		if p, ok := any(a.trae).(inflightProvider); ok {
+			providerInflight = p
+		}
+		traeLive := liveByProvider["trae"]
+		if records, err := a.trae.ListAccounts(ctx); err == nil {
+			for _, rec := range records {
+				if rec.Status == account.StatusDisabled || rec.Status == account.StatusInvalid || rec.Status == account.StatusRelogin {
+					continue
+				}
+				current := inflight[rec.ID]
+				if providerInflight != nil {
+					current = providerInflight.Inflight(rec.ID)
+				}
+				traeLive.active += current
+				if current > 0 {
+					traeLive.accounts++
+				}
+				if rec.ConcurrencyLimit > 0 {
+					traeLive.limit += rec.ConcurrencyLimit
+				}
+			}
+		}
+		activeConcurrency += traeLive.active
+		concurrencyLimit += traeLive.limit
+		activeAccounts += traeLive.accounts
+	}
+	// 汇总其他后端的在途并发与容量（Xhx / Buddy）。
+	if a.reg != nil {
+		for _, prov := range a.reg.List() {
+			if prov == nil || prov.ID() == "trae" {
+				continue
+			}
+			if stats, ok := prov.(interface{ InflightStats() (int, int, int) }); ok {
+				active, accounts, limit := stats.InflightStats()
+				entry := liveByProvider[prov.ID()]
+				if entry == nil {
+					entry = &providerLive{}
+					liveByProvider[prov.ID()] = entry
+				}
+				entry.active, entry.accounts, entry.limit = active, accounts, limit
+				activeConcurrency += active
+				activeAccounts += accounts
+				concurrencyLimit += limit
+			}
+		}
+	}
+	_, inflightModels, inflightByProvider := gateway.InflightSnapshot()
+	for pid, item := range inflightByProvider {
+		entry := liveByProvider[pid]
+		if entry == nil {
+			entry = &providerLive{}
+			liveByProvider[pid] = entry
+		}
+		entry.models = item.Models
+	}
+	if a.db != nil && a.db.Read() != nil {
+		for pid, entry := range liveByProvider {
+			entry.avgTokensPerSecond = usageProviderTokenRate(a.db.Read(), pid, dayStart.Unix(), until)
+		}
+	}
+	byProvider := make(map[string]any, len(liveByProvider))
+	for pid, entry := range liveByProvider {
+		byProvider[pid] = map[string]any{
+			"active": entry.active, "limit": entry.limit, "accounts": entry.accounts,
+			"models": entry.models, "avg_tokens_per_second": entry.avgTokensPerSecond,
+		}
+	}
+	return map[string]any{
+		"concurrency": map[string]any{
+			"active": activeConcurrency, "limit": concurrencyLimit,
+			"accounts": activeAccounts, "models": inflightModels,
+		},
+		"avg_tokens_per_second": avgTokenPerSecond,
+		"by_provider":           byProvider,
+		"request_rate": map[string]any{
+			"per_minute": perMinute, "today_avg": todayAvg,
+			"today_peak": todayPeak, "max_peak": maxPeak, "min_peak": minPeak,
+		},
+	}
+}
+
 // handleUsageOverview 提供用量页所需的汇总、实时速率与按 Key/模型/账号的占比。
 func (a *Admin) handleUsageOverview(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
@@ -52,23 +241,8 @@ func (a *Admin) handleUsageOverview(w http.ResponseWriter, r *http.Request) {
 	}
 	monthTokens, monthCredits := int64(0), 0.0
 	monthModels := int64(0)
-	perMinute := make([]int, 24)
-	todayAvg, todayPeak, maxPeak, minPeak := 0.0, 0, 0, 0
-	avgTokenPerSecond := 0.0
 	if a.db != nil && a.db.Read() != nil {
 		db := a.db.Read()
-		genQuery := "SELECT COALESCE(SUM(generation_tokens),0) AS generation_tokens, COALESCE(SUM(generation_ms),0) AS generation_ms " +
-			"FROM usage_daily WHERE day >= ? AND day <= ?"
-		genArgs := []any{start.Format("2006-01-02"), today}
-		if providerFilter != "" {
-			genQuery += " AND provider = ?"
-			genArgs = append(genArgs, providerFilter)
-		}
-		if row, err := queryRowMap(db, genQuery, genArgs...); err == nil {
-			if genMs := asInt64(row["generation_ms"]); genMs > 0 {
-				avgTokenPerSecond = round1(float64(asInt64(row["generation_tokens"])) * 1000 / float64(genMs))
-			}
-		}
 		if providerFilter == "" {
 			if row, err := queryRowMap(db,
 				"SELECT COALESCE(SUM(requests),0) AS requests, COALESCE(SUM(errors),0) AS errors, "+
@@ -128,123 +302,6 @@ func (a *Admin) handleUsageOverview(w http.ResponseWriter, r *http.Request) {
 		}
 		if row, err := queryRowMap(db, monthModelsQuery, monthModelsArgs...); err == nil {
 			monthModels = asInt64(row["n"])
-		}
-
-		// 最近 24 分钟（含当前分钟）每分钟请求数（读 usage_minutes 预聚合表）
-		minuteNow := now.Unix() / 60
-		firstMinute := minuteNow - 23
-		if rows, err := queryRowsMap(db,
-			"SELECT minute, requests FROM usage_minutes WHERE minute >= ? AND minute <= ?", firstMinute, minuteNow); err == nil {
-			for _, row := range rows {
-				idx := int(asInt64(row["minute"]) - firstMinute)
-				if idx >= 0 && idx < len(perMinute) {
-					perMinute[idx] = int(asInt64(row["requests"]))
-				}
-			}
-		}
-
-		// 今日每分钟请求数，用于今日峰值与今日均值（读 usage_minutes）
-		todayStartMinute := dayStart.Unix() / 60
-		todayTotal := 0
-		if rows, err := queryRowsMap(db,
-			"SELECT minute, requests FROM usage_minutes WHERE minute >= ? AND minute <= ?", todayStartMinute, minuteNow); err == nil {
-			for _, row := range rows {
-				count := int(asInt64(row["requests"]))
-				if count <= 0 {
-					continue
-				}
-				todayTotal += count
-				if count > todayPeak {
-					todayPeak = count
-				}
-				if minPeak == 0 || count < minPeak {
-					minPeak = count
-				}
-			}
-		}
-		elapsedMinutes := float64(now.Unix()-todayStartMinute*60)/60.0 + 1
-		if elapsedMinutes < 1 {
-			elapsedMinutes = 1
-		}
-		todayAvg = round1(float64(todayTotal) / elapsedMinutes)
-		if row, err := queryRowMap(db, "SELECT COALESCE(MAX(requests),0) AS n FROM usage_minutes"); err == nil {
-			maxPeak = int(asInt64(row["n"]))
-		}
-		if maxPeak < todayPeak {
-			maxPeak = todayPeak
-		}
-	}
-
-	// 并发占用
-	type providerLive struct {
-		active, limit, accounts, models int
-		avgTokensPerSecond              float64
-	}
-	liveByProvider := map[string]*providerLive{
-		"trae": {}, "xhx": {}, "buddy": {},
-	}
-	activeConcurrency, concurrencyLimit, activeAccounts := 0, 0, 0
-	inflight := a.inflightCounts(r.Context())
-	var providerInflight inflightProvider
-	if a.trae != nil {
-		if p, ok := any(a.trae).(inflightProvider); ok {
-			providerInflight = p
-		}
-		traeLive := liveByProvider["trae"]
-		if records, err := a.trae.ListAccounts(r.Context()); err == nil {
-			for _, rec := range records {
-				if rec.Status == account.StatusDisabled || rec.Status == account.StatusInvalid || rec.Status == account.StatusRelogin {
-					continue
-				}
-				current := inflight[rec.ID]
-				if providerInflight != nil {
-					current = providerInflight.Inflight(rec.ID)
-				}
-				traeLive.active += current
-				if current > 0 {
-					traeLive.accounts++
-				}
-				if rec.ConcurrencyLimit > 0 {
-					traeLive.limit += rec.ConcurrencyLimit
-				}
-			}
-		}
-		activeConcurrency += traeLive.active
-		concurrencyLimit += traeLive.limit
-		activeAccounts += traeLive.accounts
-	}
-	// 汇总其他后端的在途并发与容量（Xhx / Buddy）。
-	if a.reg != nil {
-		for _, prov := range a.reg.List() {
-			if prov == nil || prov.ID() == "trae" {
-				continue
-			}
-			if stats, ok := prov.(interface{ InflightStats() (int, int, int) }); ok {
-				active, accounts, limit := stats.InflightStats()
-				entry := liveByProvider[prov.ID()]
-				if entry == nil {
-					entry = &providerLive{}
-					liveByProvider[prov.ID()] = entry
-				}
-				entry.active, entry.accounts, entry.limit = active, accounts, limit
-				activeConcurrency += active
-				activeAccounts += accounts
-				concurrencyLimit += limit
-			}
-		}
-	}
-	_, inflightModels, inflightByProvider := gateway.InflightSnapshot()
-	for pid, item := range inflightByProvider {
-		entry := liveByProvider[pid]
-		if entry == nil {
-			entry = &providerLive{}
-			liveByProvider[pid] = entry
-		}
-		entry.models = item.Models
-	}
-	if a.db != nil && a.db.Read() != nil {
-		for pid, entry := range liveByProvider {
-			entry.avgTokensPerSecond = usageProviderTokenRate(a.db.Read(), pid, dayStart.Unix(), until)
 		}
 	}
 
@@ -368,28 +425,8 @@ func (a *Admin) handleUsageOverview(w http.ResponseWriter, r *http.Request) {
 
 	adminapi.WriteJSON(w, http.StatusOK, map[string]any{
 		"ok": true, "period": period, "generated_at": now.Unix(),
-		"range": map[string]any{"start": since, "end": until, "start_day": start.Format("2006-01-02"), "end_day": today},
-		"live": map[string]any{
-			"concurrency": map[string]any{
-				"active": activeConcurrency, "limit": concurrencyLimit,
-				"accounts": activeAccounts, "models": inflightModels,
-			},
-			"avg_tokens_per_second": avgTokenPerSecond,
-			"by_provider": func() map[string]any {
-				out := make(map[string]any, len(liveByProvider))
-				for pid, entry := range liveByProvider {
-					out[pid] = map[string]any{
-						"active": entry.active, "limit": entry.limit, "accounts": entry.accounts,
-						"models": entry.models, "avg_tokens_per_second": entry.avgTokensPerSecond,
-					}
-				}
-				return out
-			}(),
-			"request_rate": map[string]any{
-				"per_minute": perMinute, "today_avg": todayAvg,
-				"today_peak": todayPeak, "max_peak": maxPeak, "min_peak": minPeak,
-			},
-		},
+		"range":           map[string]any{"start": since, "end": until, "start_day": start.Format("2006-01-02"), "end_day": today},
+		"live":            a.usageLivePayload(r.Context(), period, providerFilter),
 		"month":           map[string]any{"tokens": monthTokens, "credits": monthCredits, "models": monthModels},
 		"summary":         summary,
 		"breakdown_range": breakdownRange,

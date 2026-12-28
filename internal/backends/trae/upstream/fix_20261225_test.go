@@ -212,36 +212,24 @@ func TestActivityHeadersBrandSanitizeAndTimeout(t *testing.T) {
 	}
 }
 
-// TestActivityHeadersIsolateDevicePerAccount 覆盖活动/签到/模式信息头在脱敏开启时按账号隔离设备标识，
-// 不再直接发送导入共享设备的原始 device.DeviceID；关闭时保持原值。
-func TestActivityHeadersIsolateDevicePerAccount(t *testing.T) {
+// TestActivityHeadersKeepRegisteredDevice 覆盖活动/签到/模式信息头直接使用账号已注册设备号，
+// 不再按账号派生替换 device_id/machine_id，避免发送未注册设备号触发 4011。
+func TestActivityHeadersKeepRegisteredDevice(t *testing.T) {
 	t.Setenv("TRAE_ACTIVITY_RUST_TIMEOUT", "")
 	device := &account.DeviceProfile{
 		DeviceID: "8612345678901234", MachineID: strings.Repeat("c", 64), WebID: "shared-web",
 		DeviceName: "SHARED-PC", DeviceModel: "83DG", OSName: "windows", AppVersion: "3.4.42",
 	}
-	off := activityHeaders(ActivityOptions{IDEVersion: "3.4.42"}, "tok", device)
-	if off["x-device-id"] != device.DeviceID {
-		t.Fatalf("dialog egress off must keep raw device id, got %q", off["x-device-id"])
+	opts := ActivityOptions{IDEVersion: "3.4.42"}
+	h := activityHeaders(opts, "tok", device)
+	if h["x-device-id"] != device.DeviceID {
+		t.Fatalf("activity headers must keep registered device id, got %q", h["x-device-id"])
 	}
-	optsA := ActivityOptions{IDEVersion: "3.4.42", AccountID: "acct-a", DialogEgressSanitize: true}
-	optsB := ActivityOptions{IDEVersion: "3.4.42", AccountID: "acct-b", DialogEgressSanitize: true}
-	hA := activityHeaders(optsA, "tok", device)
-	hA2 := activityHeaders(optsA, "tok", device)
-	hB := activityHeaders(optsB, "tok", device)
-	isolatedA := account.IsolateDevice("acct-a", *device)
-	isolatedB := account.IsolateDevice("acct-b", *device)
-	if hA["x-device-id"] != isolatedA.DeviceID || hA["x-device-id"] == device.DeviceID {
-		t.Fatalf("activity device id not isolated: %q", hA["x-device-id"])
+	mode := modeInfoHeaders(opts, "tok", device)
+	if mode["x-device-id"] != device.DeviceID || mode["x-machine-id"] != device.MachineID {
+		t.Fatalf("mode info headers must keep registered device ids: %#v", mode)
 	}
-	if hA["x-device-id"] != hA2["x-device-id"] || hA["x-device-id"] == hB["x-device-id"] || hB["x-device-id"] != isolatedB.DeviceID {
-		t.Fatalf("activity device id must be stable per account and isolated: %q / %q / %q", hA["x-device-id"], hA2["x-device-id"], hB["x-device-id"])
-	}
-	modeA := modeInfoHeaders(optsA, "tok", device)
-	if modeA["x-device-id"] != isolatedA.DeviceID || modeA["x-machine-id"] != isolatedA.MachineID || modeA["x-machine-id"] == device.MachineID {
-		t.Fatalf("mode info device headers not isolated: %#v", modeA)
-	}
-	checkin := checkinHeaders(optsA, "tok", "checkin-device", device)
+	checkin := checkinHeaders(opts, "tok", "checkin-device", device)
 	if checkin["x-device-id"] != "checkin-device" {
 		t.Fatalf("checkin device id must stay per-account derived, got %q", checkin["x-device-id"])
 	}

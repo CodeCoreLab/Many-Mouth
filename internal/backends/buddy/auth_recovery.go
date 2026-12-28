@@ -68,6 +68,15 @@ func (p *Provider) applyCheckinFailureStatus(ctx context.Context, rec account.Re
 			reason = fmt.Sprintf("code=%d: %s", code, reason)
 		}
 	}
+	if account.IsCreditsExhausted(code, message) {
+		if p.db != nil {
+			_ = credit.SetZero(ctx, p.db, credit.ProviderBuddy, rec.ID)
+		}
+		p.saveZeroBilling(ctx, rec.ID)
+		_ = p.accounts.LogEvent(ctx, rec.ID, "credit_exhausted", reason)
+		_ = p.accounts.SetStatus(ctx, rec.ID, account.StatusCooldown, reason, time.Now().Unix()+p.creditExhaustedCooldownSeconds())
+		return
+	}
 	switch kind {
 	case account.FailureRevoked, account.FailureAuthExpired, account.FailureAuthForbidden:
 		_ = p.accounts.SetStatus(ctx, rec.ID, account.StatusRelogin, reason, 0)
@@ -80,7 +89,7 @@ func (p *Provider) applyCheckinFailureStatus(ctx context.Context, rec account.Re
 		}
 		p.saveZeroBilling(ctx, rec.ID)
 		_ = p.accounts.LogEvent(ctx, rec.ID, "credit_exhausted", reason)
-		_ = p.accounts.SetStatus(ctx, rec.ID, account.StatusCooldown, reason, time.Now().Unix()+creditsCooldownSeconds)
+		_ = p.accounts.SetStatus(ctx, rec.ID, account.StatusCooldown, reason, time.Now().Unix()+p.creditExhaustedCooldownSeconds())
 	}
 }
 

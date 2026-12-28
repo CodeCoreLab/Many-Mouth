@@ -141,8 +141,8 @@ go build -o many-mouth ./cmd/gateway
 
 - 未安装过走 Install；检测到已安装（卸载注册表项或默认目录里的 `ManyMouth.exe`）自动走 Update；运行 `ManyMouth-Setup.exe --uninstall`（或 `/uninstall`）走 Uninstall。界面标题与按钮为 Install / Update / Uninstall。
 - 默认安装到 `%LOCALAPPDATA%\Programs\ManyMouth`，写入 `ManyMouth.exe`（内嵌管理台前端）、`VERSION`、`install_mode`、`ManyMouth.ico`、`ManyMouth-Setup.exe` 与 `data/`；按选项写开机自启（`HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 的 `ManyMouth` 值）、桌面与开始菜单快捷方式（带 `-root <目录> -open`），并注册卸载项 `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\ManyMouth`。
-- 安装完成后启动网关（默认 `127.0.0.1:18792`），托盘图标只在网关运行时显示；网关启动时会拉起 `ManyMouth-Setup.exe --tray` 作为纯托盘宿主。托盘菜单：启动网关 / 检查更新 / 开机启动（勾选）/ 重启网关 / 关闭网关。
-- 安装版网关启动时识别 `install_mode`，管理台「设置 → 版本更新」会提示由安装程序管理并禁用网页端的自动/在线更新；更新走托盘菜单「检查更新」（读取 GitHub `releases/latest`，有新版本时打开浏览器下载新版 `ManyMouth-Setup.exe`，再运行安装包走 Update 模式，沿用原安装目录且保留 `data/`）。
+- 安装完成后启动网关（默认 `127.0.0.1:18792`），托盘图标只在网关运行时显示；网关启动时会拉起 `ManyMouth-Setup.exe --tray` 作为纯托盘宿主。托盘右键是自绘卡片菜单（开机启动用绿色/红色对勾图标表示开关状态）：启动网关 / 检查更新 / 开机启动 / 重启网关 / 关闭网关。
+- 安装版网关启动时识别 `install_mode`，管理台「设置 → 版本更新」会提示由安装程序管理并禁用网页端的自动/在线更新；更新走托盘：启动 5 秒后自动检查一次、之后每小时一次，发现新版本弹 Windows 系统通知；点通知或托盘「检查更新 / 下载更新」都会打开 GitHub Release 页面，下载新版 `ManyMouth-Setup.exe` 后运行安装包走 Update 模式，沿用原安装目录且保留 `data/`。
 - 卸载会停网关、按选项把三端账号导出成桌面 zip（调用内嵌网关 `-export-accounts`，没有账号时不生成文件）、删除注册表项、快捷方式与安装目录。
 - 配置文件与数据都在安装目录：可放 `<安装目录>\.env` 或在面板设置里调整监听地址、主密钥等；数据默认在 `<安装目录>\data\`，升级不覆盖。
 
@@ -192,5 +192,5 @@ ghcr.io/taylorpelisse/many-mouth
 - **流式响应卡住或一次性返回**：Nginx 需关闭 `proxy_buffering` 并延长读写超时（见 `deploy/nginx.conf`）。
 - **容器重启后数据丢失**：确认挂载了 `/app/data` 卷，且 `TRAE_MOUTH_DATA_DIR=/app/data`。
 - **容器重建后回到镜像版本**：容器内在线更新写入容器层，`docker restart` 保留；重新 `docker compose up --pull` 重建容器会回到镜像版本（镜像已发布新版本时同样完成升级）。
-- **Windows 安装版面板里不能自动更新**：安装器写入 `install_mode` 后网页端自更新会被禁用，请用托盘菜单「检查更新」下载新版安装包，再运行安装包走 Update 模式覆盖安装，数据目录保持不变。
+- **Windows 安装版面板里不能自动更新**：安装器写入 `install_mode` 后网页端自更新会被禁用，请用托盘菜单「检查更新」打开 Release 页面下载新版安装包，再运行安装包走 Update 模式覆盖安装，数据目录保持不变。
 - **登录助手下载 404**：确认根目录存在 `user tool/login_helper.py`（Docker 镜像已内置）。

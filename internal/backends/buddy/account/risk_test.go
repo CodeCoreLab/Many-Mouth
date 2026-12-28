@@ -150,7 +150,7 @@ func TestLoginPollingCodes(t *testing.T) {
 		st := newTestStore(t)
 		svc := newTestService(t, srv, st)
 
-		sess, err := svc.Start(context.Background())
+		sess, err := svc.Start(context.Background(), "")
 		if err != nil {
 			t.Fatalf("start: %v", err)
 		}
@@ -178,7 +178,7 @@ func TestLoginPollingCodes(t *testing.T) {
 			st := newTestStore(t)
 			svc := newTestService(t, srv, st)
 
-			sess, err := svc.Start(context.Background())
+			sess, err := svc.Start(context.Background(), "")
 			if err != nil {
 				t.Fatalf("start: %v", err)
 			}

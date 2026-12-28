@@ -28,14 +28,17 @@ func TestChatHeadersFollowOfficialOrder(t *testing.T) {
 	headers := c.ChatHeaders(ChatHeadersInput{
 		AccessToken: "AT-fake", UID: "u-1", UIN: "10001", EnterpriseID: "ent-1", Domain: "www.workbuddy.cn",
 		DepartmentFullName: "Engineering", IDSource: "uid", AuthMethod: "password",
-		Model: "deepseek-fake", ConversationID: "conv-1", MessageID: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+		Model: "deepseek-fake", ConversationID: "conv-1",
 	})
 
 	if len(headers) < 10 || headers[0].Name != "Content-Type" || headers[1].Name != "Accept" || headers[2].Name != "User-Agent" {
 		t.Fatalf("unexpected leading headers: %+v", headers)
 	}
 	got := headerMap(headers)
-	messageID := "aaaaaaaabbbb4ccc8dddeeeeeeeeeeee"
+	messageID := got["X-Conversation-Message-ID"]
+	if !compactUUIDShape.MatchString(messageID) {
+		t.Fatalf("X-Conversation-Message-ID=%q, want 32 hex chars", messageID)
+	}
 	want := map[string]string{
 		"Content-Type": "application/json", "Accept": "application/json", "User-Agent": DefaultUserAgent,
 		"X-IDE-Type": DefaultIDEType, "X-IDE-Name": DefaultIDEName, "X-IDE-Version": DefaultIDEVersion,
@@ -47,7 +50,7 @@ func TestChatHeadersFollowOfficialOrder(t *testing.T) {
 		"X-User-Id":     "u-1", "X-Enterprise-Id": "ent-1", "X-Tenant-Id": "ent-1",
 		"X-Department-Info": "Engineering", "X-Domain": "www.workbuddy.cn",
 		"X-Auth-Method":             "password",
-		"X-Conversation-ID":         ConversationHeaderID("conv-1"),
+		"X-Conversation-ID":         "conv-1",
 		"X-Conversation-Message-ID": messageID,
 		"X-Request-ID":              messageID,
 		"X-Feature-Module":          DefaultFeatureModule, "X-Private-Data": DefaultPrivateData,
@@ -190,32 +193,6 @@ func TestChatHeadersOmitEmptyValues(t *testing.T) {
 	}
 }
 
-// TestConversationAndMessageIDs 覆盖会话标识的稳定性与请求标识的唯一性。
-func TestConversationAndMessageIDs(t *testing.T) {
-	if ConversationHeaderID("conv-1") != ConversationHeaderID(" conv-1 ") {
-		t.Fatal("the same conversation must map to the same id")
-	}
-	if ConversationHeaderID("conv-1") == ConversationHeaderID("conv-2") || strings.Contains(ConversationHeaderID("conv-1"), "conv-1") {
-		t.Fatal("conversation ids must be derived, not passed through")
-	}
-	if !uuidShape.MatchString(ConversationHeaderID("conv-1")) {
-		t.Fatal("conversation ids must be UUID shaped")
-	}
-	if ConversationHeaderID("") == ConversationHeaderID("") {
-		t.Fatal("a request without a conversation must get a fresh id")
-	}
-	first, second := MessageHeaderID(""), MessageHeaderID("")
-	if first == second || !compactUUIDShape.MatchString(first) {
-		t.Fatalf("message ids must be unique dash-less UUIDs: %q %q", first, second)
-	}
-	if got := MessageHeaderID("AAAAAAAA-BBBB-CCCC-DDDD-EEEEFFFF0000"); got != "AAAAAAAABBBBCCCCDDDDEEEEFFFF0000" {
-		t.Fatalf("caller-provided ids keep their content without dashes, got %q", got)
-	}
-	if got := MessageHeaderID("unsafe id\r\n"); !compactUUIDShape.MatchString(got) {
-		t.Fatalf("unsafe ids must be replaced by a generated UUID, got %q", got)
-	}
-}
-
 // TestChatExchangeCarriesHeadersAndToken 覆盖对话请求经统一通道发出：请求头与构造结果一致，设备令牌只来自配置。
 func TestChatExchangeCarriesHeadersAndToken(t *testing.T) {
 	var header http.Header
@@ -246,5 +223,19 @@ func TestChatExchangeCarriesHeadersAndToken(t *testing.T) {
 	}
 	if _, _, err := c.Exchange(context.Background(), EndpointID("nope"), http.MethodPost, srv.URL+"/x", nil, nil); err == nil {
 		t.Fatal("an unknown endpoint must fail before sending")
+	}
+}
+
+// TestChatHeadersClientPlatformDefaultsToWindows 覆盖出站自报的平台：
+// 默认固定 windows（本客户端模拟 Windows 桌面端 5.13.2 且带设备令牌），
+// 配置 ClientPlatform 时以配置为准；Linux 宿主上也不能按 GOOS 报 linux。
+func TestChatHeadersClientPlatformDefaultsToWindows(t *testing.T) {
+	def := NewClient(Config{Endpoint: "https://www.example.invalid"}, nil)
+	if got := headerMap(def.ChatHeaders(ChatHeadersInput{AccessToken: "AT", UID: "u-1", ConversationID: "conv-1"}))["X-Client-Platform"]; got != "windows" {
+		t.Fatalf("default X-Client-Platform=%q, want windows", got)
+	}
+	over := NewClient(Config{Endpoint: "https://www.example.invalid", ClientPlatform: "macos"}, nil)
+	if got := headerMap(over.ChatHeaders(ChatHeadersInput{AccessToken: "AT", UID: "u-1", ConversationID: "conv-1"}))["X-Client-Platform"]; got != "macos" {
+		t.Fatalf("override X-Client-Platform=%q, want macos", got)
 	}
 }

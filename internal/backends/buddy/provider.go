@@ -1,4 +1,4 @@
-// Package buddy 实现 buddy 后端：OpenAI 兼容中转，以及 WorkBuddy 原生账号池
+// Package buddy 实现 buddy 后端：WorkBuddy 原生账号池
 // （官方登录、令牌续期、账号页与管理接口、积分快照，以及按账号池选号直接请求官方对话接口）。
 package buddy
 
@@ -16,7 +16,6 @@ import (
 
 	"github.com/many-mouth/many-mouth/internal/backends/buddy/account"
 	"github.com/many-mouth/many-mouth/internal/backends/buddy/migrations"
-	"github.com/many-mouth/many-mouth/internal/core/adminapi"
 	"github.com/many-mouth/many-mouth/internal/core/config"
 	"github.com/many-mouth/many-mouth/internal/core/egress"
 	"github.com/many-mouth/many-mouth/internal/core/model"
@@ -32,22 +31,18 @@ const (
 	envPrefix   = "BUDDY_"
 )
 
-// Provider 是 buddy 后端实现：中转模式请求 OpenAI 兼容上游，原生账号模式按账号池选号请求官方接口。
+// Provider 是 buddy 后端实现：按账号池选号，用账号令牌直接请求官方对话接口。
 type Provider struct {
 	mu          sync.RWMutex
 	cfg         *config.Config
 	db          *store.DB
 	id          string
 	displayName string
-	baseURL     string
-	apiKey      string
-	modelPrefix string
-	models      []model.Model
 	caps        model.ProviderCapabilities
 	client      *http.Client
 	inflight    atomic.Int64
 
-	// accounts、auth 与 refresher 是原生账号池；数据库不可用时保持为空，中转模式不受影响。
+	// accounts、auth 与 refresher 是原生账号池；数据库不可用时保持为空。
 	accounts  *account.Store
 	auth      *account.Service
 	refresher *account.Refresher
@@ -102,17 +97,6 @@ func (p *Provider) InflightStats() (active, accounts, limit int) {
 
 // New 读取 BUDDY_* 环境变量并构造 buddy Provider。
 func New(cfg *config.Config, db *store.DB) provider.Provider {
-	baseURL := strings.TrimSpace(os.Getenv(envPrefix + "BASE_URL"))
-	apiKey := strings.TrimSpace(os.Getenv(envPrefix + "API_KEY"))
-	modelPrefix := strings.TrimSpace(os.Getenv(envPrefix + "MODEL_PREFIX"))
-	modelIDs := parseList(os.Getenv(envPrefix + "MODELS"))
-	if persisted, ok := adminapi.LoadRelayConfig(context.Background(), db, providerID, adminapi.RelayBoxFromConfig(cfg)); ok {
-		baseURL = persisted.BaseURL
-		apiKey = persisted.APIKey
-		modelPrefix = persisted.ModelPrefix
-		modelIDs = append([]string(nil), persisted.Models...)
-	}
-
 	nativeDefault := false
 	if cfg != nil {
 		nativeDefault = cfg.NativeTools
@@ -127,26 +111,11 @@ func New(cfg *config.Config, db *store.DB) provider.Provider {
 		Maintenance: config.EnvBool(envPrefix+"MAINTENANCE", false),
 	}
 
-	models := make([]model.Model, 0, len(modelIDs))
-	for _, id := range modelIDs {
-		models = append(models, model.Model{
-			ID:             id,
-			Name:           id,
-			Provider:       providerID,
-			ToolsSupported: caps.Tools,
-			Multimodal:     caps.Multimodal,
-		})
-	}
-
 	p := &Provider{
 		cfg:         cfg,
 		db:          db,
 		id:          providerID,
 		displayName: displayName,
-		baseURL:     baseURL,
-		apiKey:      apiKey,
-		modelPrefix: modelPrefix,
-		models:      models,
 		caps:        caps,
 		client:      egress.WrapClient(newHTTPClient(), providerID, egress.CachedPoolResolver(buddyPoolResolver(db))),
 	}
@@ -155,7 +124,7 @@ func New(cfg *config.Config, db *store.DB) provider.Provider {
 }
 
 // initAccountPool 初始化原生账号池：建表、凭据加解密与登录服务。
-// 迁移失败时只记录日志，中转模式继续可用。
+// 迁移失败时只记录日志，管理端其余接口继续可用。
 func (p *Provider) initAccountPool(cfg *config.Config, db *store.DB) {
 	if db == nil {
 		return
@@ -176,8 +145,10 @@ func (p *Provider) initAccountPool(cfg *config.Config, db *store.DB) {
 		// 安装标识读不到机器码时会生成并持久化，默认放在数据目录下。
 		clientCfg.DeviceIDFile = filepath.Join(cfg.DataDir, "buddy-device-id")
 	}
+	if resolver := buddyDeviceBucketResolver(db, buddyDeviceBucketShards()); resolver != nil {
+		clientCfg.DeviceBucketOf = resolver
+	}
 	client := account.NewClient(clientCfg, egress.WrapClient(newHTTPClient(), providerID, egress.CachedPoolResolver(buddyPoolResolver(db))))
-	client.SetDialogEgressSanitize(cfg != nil && cfg.DialogEgressSanitize)
 	p.accounts = st
 	p.auth = account.NewService(st, client,
 		envDuration(envPrefix+"LOGIN_POLL_INTERVAL", account.DefaultPollInterval),
@@ -200,44 +171,24 @@ func (p *Provider) initAccountPool(cfg *config.Config, db *store.DB) {
 // accountConfigFromEnv 读取原生账号鉴权的上游参数；留空时使用官方默认值。
 // 平台选择：BUDDY_PLATFORM 缺省为 WorkBuddy；设为 codebuddy/ide 等切换到 CodeBuddy CN。
 func accountConfigFromEnv() account.Config {
-	qimei := strings.TrimSpace(os.Getenv(envPrefix + "QIMEI36"))
-	if qimei == "" {
-		qimei = strings.TrimSpace(os.Getenv("CODEBUDDY_QIMEI36"))
-	}
 	return account.Config{
 		Endpoint:                  os.Getenv(envPrefix + "ENDPOINT"),
 		Endpoints:                 endpointsFromEnv(),
 		PrefixPath:                os.Getenv(envPrefix + "PREFIX_PATH"),
 		Platform:                  os.Getenv(envPrefix + "PLATFORM"),
-		AuthType:                  os.Getenv(envPrefix + "AUTH_TYPE"),
 		UserAgent:                 os.Getenv(envPrefix + "UA"),
 		IDEVersion:                os.Getenv(envPrefix + "IDE_VERSION"),
-		IDEType:                   os.Getenv(envPrefix + "IDE_TYPE"),
-		IDEName:                   os.Getenv(envPrefix + "IDE_NAME"),
-		Product:                   os.Getenv(envPrefix + "PRODUCT"),
-		ProductVersion:            os.Getenv(envPrefix + "PRODUCT_VERSION"),
-		ClientProduct:             os.Getenv(envPrefix + "CLIENT_PRODUCT"),
-		ClientVersion:             os.Getenv(envPrefix + "CLIENT_VERSION"),
-		EnvID:                     os.Getenv(envPrefix + "ENV_ID"),
+		ClientPlatform:            os.Getenv(envPrefix + "CLIENT_PLATFORM"),
 		DeviceToken:               os.Getenv(envPrefix + "DEVICE_TOKEN"),
 		DeviceTokenFile:           os.Getenv(envPrefix + "DEVICE_TOKEN_FILE"),
 		DeviceTokenUnavailable:    os.Getenv(envPrefix + "DEVICE_TOKEN_UNAVAILABLE"),
 		DeviceID:                  os.Getenv(envPrefix + "DEVICE_ID"),
 		DeviceIDFile:              os.Getenv(envPrefix + "DEVICE_ID_FILE"),
-		Qimei36:                   qimei,
-		ClickID:                   os.Getenv(envPrefix + "CLICK_ID"),
-		MediaCode:                 os.Getenv(envPrefix + "MEDIA_CODE"),
-		DeviceName:                os.Getenv(envPrefix + "DEVICE_NAME"),
-		FallbackIP:                os.Getenv(envPrefix + "FALLBACK_IP"),
-		HTTPDNSToken:              os.Getenv(envPrefix + "HTTPDNS_TOKEN"),
-		HTTPDNSBootstrapIPs:       parseList(os.Getenv(envPrefix + "HTTPDNS_BOOTSTRAP_IPS")),
-		TuringChannelID:           os.Getenv(envPrefix + "TURING_CHANNEL_ID"),
-		TuringOverseaChannelID:    os.Getenv(envPrefix + "TURING_OVERSEA_CHANNEL_ID"),
-		TuringServerURL:           os.Getenv(envPrefix + "TURING_SERVER_URL"),
-		DeviceWaitScenario:        envDuration(envPrefix+"DEVICE_WAIT_SCENARIO", 0),
-		DeviceWaitDefault:         envDuration(envPrefix+"DEVICE_WAIT_DEFAULT", 0),
-		DeviceInitWait:            envDuration(envPrefix+"DEVICE_INIT_WAIT", 0),
-		DeviceTotalWait:           envDuration(envPrefix+"DEVICE_TOTAL_WAIT", 0),
+		TuringSDKDir:              os.Getenv(envPrefix + "TURING_SDK_DIR"),
+		TuringNode:                os.Getenv(envPrefix + "TURING_NODE"),
+		TuringProductVersion:      os.Getenv(envPrefix + "TURING_PRODUCT_VERSION"),
+		TuringEngine:              os.Getenv(envPrefix + "TURING_ENGINE"),
+		TuringDeviceToken:         config.EnvBool(envPrefix+"TURING_TOKEN", true),
 		EnterpriseSkipDeviceToken: config.EnvBool(envPrefix+"ENTERPRISE_SKIP_DEVICE_TOKEN", false),
 		AccountMinInterval:        envAccountInterval(),
 	}
@@ -257,16 +208,6 @@ func endpointsFromEnv() []string {
 		return account.DefaultCodeBuddyEndpoints
 	}
 	return account.DefaultEndpoints
-}
-
-// dialogEgressSanitizeEnabled 返回对话出站脱敏开关是否开启。
-func (p *Provider) dialogEgressSanitizeEnabled() bool {
-	if p == nil {
-		return false
-	}
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	return p.cfg != nil && p.cfg.DialogEgressSanitize
 }
 
 // platformKind 返回当前 Provider 选择的平台类型（默认 WorkBuddy）。
@@ -309,23 +250,19 @@ func (p *Provider) ModelIDSeparator() string { return "-" }
 
 func (p *Provider) Capabilities() model.ProviderCapabilities { return p.caps }
 
-// Models 返回内置的 WorkBuddy 对话模型目录，并追加管理后台手填且不在目录里的模型。
-// 内置目录来自官方客户端的产品配置，只在原生账号池里有账号或配置了中转时展示；
-// 两者都没有时只返回手填模型（通常为空），不凭空列出无法调用的模型。
+// Models 返回内置的 WorkBuddy 对话模型目录。
+// 内置目录来自官方客户端的产品配置，只在原生账号池里有账号时展示；
+// 没有账号时不凭空列出无法调用的模型。
 func (p *Provider) Models(ctx context.Context) ([]model.Model, error) {
-	p.mu.RLock()
-	configured := append([]model.Model(nil), p.models...)
-	relayConfigured := strings.TrimSpace(p.baseURL) != ""
-	p.mu.RUnlock()
 	if p.platformKind() == account.PlatformCodeBuddy {
-		// CodeBuddy CN 目录为 36 个模型，官方静态表未随项目提供：只返回后台手填模型，不编造列表；
+		// CodeBuddy CN 目录为 36 个模型，官方静态表未随项目提供：不编造列表；
 		// 平台能力配置（36 模型/47 工具/24 agent）由 PlatformCapabilities 提供。
-		return configured, nil
+		return []model.Model{}, nil
 	}
-	if !relayConfigured && !p.hasNativeAccounts(ctx) {
-		return configured, nil
+	if !p.hasNativeAccounts(ctx) {
+		return []model.Model{}, nil
 	}
-	return mergeCatalog(configured), nil
+	return mergeCatalog(nil), nil
 }
 
 // hasNativeAccounts 判断原生账号池里是否已有账号；账号池未就绪时视为没有。
@@ -340,38 +277,12 @@ func (p *Provider) hasNativeAccounts(ctx context.Context) bool {
 	return len(records) > 0
 }
 
-// PickAccount 选号：密钥绑定了账号池时在池内的原生账号里选；
-// 未绑定池时默认走中转虚拟账号，但中转未配置且原生账号池里有账号时自动回退到原生账号。
+// PickAccount 选号：密钥绑定了账号池时在池内的原生账号里选，未绑定时在整个原生账号池里选。
 func (p *Provider) PickAccount(ctx context.Context, req *model.ChatRequest, policy model.PickPolicy) (*model.AccountRef, error) {
-	if strings.TrimSpace(policy.PoolID) != "" {
-		if !p.nativeReady() {
-			return nil, model.NewAPIError(http.StatusServiceUnavailable, providerID+"_pool_unavailable", "buddy account pool unavailable")
-		}
-		return p.pickNativeAccount(ctx, policy)
+	if !p.nativeReady() {
+		return nil, model.NewAPIError(http.StatusServiceUnavailable, providerID+"_pool_unavailable", "buddy account pool unavailable")
 	}
-	if p.preferNativeAccounts(ctx) {
-		return p.pickNativeAccount(ctx, policy)
-	}
-	return &model.AccountRef{
-		ID:                   relayAccountID,
-		Provider:             p.id,
-		Label:                "Relay",
-		Status:               "active",
-		ModelRequestsEnabled: true,
-	}, nil
-}
-
-// preferNativeAccounts 判断未绑定账号池的密钥是否应改走原生账号池：
-// 中转地址未配置且账号池里已有账号时，不再落到未配置的 relay 虚拟账号。
-func (p *Provider) preferNativeAccounts(ctx context.Context) bool {
-	p.mu.RLock()
-	baseURL := strings.TrimSpace(p.baseURL)
-	p.mu.RUnlock()
-	if baseURL != "" || !p.nativeReady() {
-		return false
-	}
-	records, err := p.accounts.List(ctx)
-	return err == nil && len(records) > 0
+	return p.pickNativeAccount(ctx, policy)
 }
 
 func (p *Provider) ReleaseAccount(accountID string) {
@@ -384,6 +295,39 @@ func (p *Provider) ReportFailure(accountID string, err error) {
 		log.Printf("[%s] account %s failure: %v", p.id, accountID, err)
 	}
 	p.reportNativeFailure(context.Background(), accountID, err)
+}
+
+// buddyDeviceBucketResolver 把账号映射到设备桶（虚拟机器）：
+// 账号在号池里时以号池为作用域，否则用默认作用域；再按账号哈希在作用域内分片，
+// 让同一出口/号池下的账号不必共用同一台机器。号池绑定的网络出口同时用于签发设备令牌。
+func buddyDeviceBucketResolver(db *store.DB, shards int) func(string) account.DeviceBucket {
+	poolOf := buddyPoolResolver(db)
+	if poolOf == nil {
+		return nil
+	}
+	return func(accountID string) account.DeviceBucket {
+		poolID := strings.TrimSpace(poolOf(accountID))
+		return account.DeviceBucket{
+			Key:    account.DeviceBucketKey(poolID, accountID, shards),
+			PoolID: poolID,
+		}
+	}
+}
+
+// buddyDeviceBucketShards 读取设备桶在作用域内的分片数：默认 32，约每 6 个账号一台虚拟机器。
+func buddyDeviceBucketShards() int {
+	raw := strings.TrimSpace(os.Getenv(envPrefix + "DEVICE_BUCKET_SHARDS"))
+	if raw == "" {
+		return 32
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 1 {
+		return 32
+	}
+	if n > 1024 {
+		n = 1024
+	}
+	return n
 }
 
 // buddyPoolResolver 查询账号所属账号池，供网络出口路由使用。

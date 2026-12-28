@@ -2,7 +2,6 @@ package fingerprint
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"path/filepath"
 	"strings"
@@ -41,7 +40,7 @@ func expectRuleError(t *testing.T, err error, contains string) {
 func TestBuiltinRules(t *testing.T) {
 	rules := BuiltinRules()
 	if len(rules) != 16 {
-		t.Fatalf("内置规则数量 = %d", len(rules))
+		t.Fatalf("基础内置规则数量 = %d", len(rules))
 	}
 	if rules[0].Source != "Claude Code" || rules[0].Target != Neutral {
 		t.Fatalf("首条内置规则 = %+v", rules[0])
@@ -53,6 +52,35 @@ func TestBuiltinRules(t *testing.T) {
 	if BuiltinRules()[0].Target != Neutral {
 		t.Fatalf("BuiltinRules 应返回副本")
 	}
+	// 非 Buddy 端保持基础内置，不混入 Buddy 专属词。
+	trae := BuiltinRulesFor("trae")
+	if len(trae) != len(rules) || trae[0].Source != "Claude Code" {
+		t.Fatalf("trae 内置规则 = %+v", trae)
+	}
+}
+
+func TestBuddyBuiltinRules(t *testing.T) {
+	rules := BuiltinRulesFor("buddy")
+	bySource := map[string]string{}
+	for _, item := range rules {
+		bySource[item.Source] = item.Target
+	}
+	for _, want := range []string{
+		"workspace root",
+		"Tokens prefixed with @ are paths the user explicitly referenced",
+		"Main branch (",
+		"github.com/anthropics/",
+		"11128",
+		"Claude Code",
+	} {
+		if _, ok := bySource[want]; !ok {
+			t.Fatalf("Buddy 内置规则缺少 %q: %+v", want, rules)
+		}
+	}
+	// 更具体的 Buddy 词必须排在基础规则前，避免被较早的短词改写掉。
+	if rules[0].Source != "workspace root" {
+		t.Fatalf("Buddy 专属规则应排在最前，got %+v", rules[0])
+	}
 }
 
 func TestNormalize(t *testing.T) {
@@ -63,11 +91,9 @@ func TestNormalize(t *testing.T) {
 	if len(got) != 1 || got[0].Source != "Claude Code" || got[0].Target != "custom" || !got[0].Disabled {
 		t.Fatalf("normalized = %+v", got)
 	}
-	// 原文比较区分大小写
 	if _, err := Normalize([]Rule{{Source: "Codex", Target: "a"}, {Source: "codex", Target: "b"}}); err != nil {
 		t.Fatalf("大小写不同不应视为重复: %v", err)
 	}
-
 	cases := []struct {
 		name     string
 		items    []Rule
@@ -84,225 +110,182 @@ func TestNormalize(t *testing.T) {
 			expectRuleError(t, err, tc.contains)
 		})
 	}
-
 	many := make([]Rule, 201)
 	for i := range many {
-		many[i] = Rule{Source: "src-" + string(rune('a'+i%26)) + "-" + itoa(i), Target: "t"}
+		many[i] = Rule{Source: "src-" + strings.Repeat("x", 1+i), Target: "t"}
 	}
 	_, err = Normalize(many)
 	expectRuleError(t, err, "最多 200 条")
 }
 
-func itoa(n int) string {
-	if n == 0 {
-		return "0"
-	}
-	var buf [20]byte
-	i := len(buf)
-	for n > 0 {
-		i--
-		buf[i] = byte('0' + n%10)
-		n /= 10
-	}
-	return string(buf[i:])
-}
-
-func TestEffectiveRules(t *testing.T) {
+func TestEffectiveRulesProvider(t *testing.T) {
+	m := NewManager()
 	custom := []Rule{
 		{Source: "Cline", Target: "custom cline"},
 		{Source: "Codex", Target: "x", Disabled: true},
 		{Source: "MyClient", Target: "custom client"},
 		{Source: "OffClient", Target: "off", Disabled: true},
 	}
-	effective := EffectiveRules(custom)
+	buddy := m.EffectiveRules("buddy", custom)
 	bySource := map[string]EffectiveRule{}
 	var order []string
-	for _, item := range effective {
+	for _, item := range buddy {
 		bySource[item.Source] = item
 		order = append(order, item.Source)
 	}
-	if _, exists := bySource["Codex"]; exists {
-		t.Fatalf("停用的内置规则不应出现: %+v", effective)
+	// 系统内置优先：同名自定义规则不能覆盖也不能停用内置规则。
+	if got := bySource["Cline"]; got.Target != Neutral || got.Origin != "builtin" {
+		t.Fatalf("Cline builtin must win over custom: %+v", got)
 	}
-	if item := bySource["Cline"]; item.Target != "custom cline" || item.Origin != "custom" {
-		t.Fatalf("覆盖规则 = %+v", item)
+	if got, ok := bySource["Codex"]; !ok || got.Target != Neutral || got.Origin != "builtin" {
+		t.Fatalf("disabled builtin Codex must stay effective: %+v (present=%v)", got, ok)
 	}
-	if item := bySource["Claude Code"]; item.Target != Neutral || item.Origin != "builtin" {
-		t.Fatalf("未覆盖内置规则 = %+v", item)
+	if got := bySource["MyClient"]; got.Target != "custom client" || got.Origin != "custom" {
+		t.Fatalf("custom MyClient = %+v", got)
 	}
-	if item := bySource["MyClient"]; item.Target != "custom client" || item.Origin != "custom" {
-		t.Fatalf("追加规则 = %+v", item)
+	if _, ok := bySource["OffClient"]; ok {
+		t.Fatalf("disabled custom must be dropped: %+v", buddy)
 	}
-	if _, exists := bySource["OffClient"]; exists {
-		t.Fatalf("停用的自定义规则不应出现")
+	if _, ok := bySource["workspace root"]; !ok {
+		t.Fatalf("builtin workspace root missing: %+v", buddy)
 	}
-	// 内置顺序保留：Claude Code 第一，追加规则在最后
-	if order[0] != "Claude Code" || order[len(order)-1] != "MyClient" {
-		t.Fatalf("规则顺序 = %v", order)
+	// 内置规则顺序稳定，自定义规则追加在所有内置规则之后（系统先于用户）。
+	if order[len(order)-1] != "MyClient" {
+		t.Fatalf("custom rule must be appended last: %v", order)
 	}
-	// 空列表只返回内置规则
-	all := EffectiveRules([]Rule{})
-	if len(all) != len(BuiltinRules()) {
-		t.Fatalf("空自定义规则生效数 = %d", len(all))
-	}
-	for _, item := range all {
-		if item.Origin != "builtin" {
-			t.Fatalf("空自定义规则应全部为 builtin: %+v", item)
+	// Trae 不包含 Buddy 专属内置词。
+	trae := m.EffectiveRules("trae", nil)
+	for _, item := range trae {
+		if item.Source == "workspace root" || item.Source == "Main branch (" {
+			t.Fatalf("trae must not include buddy-only rule %q", item.Source)
 		}
 	}
 }
 
-func TestRewrite(t *testing.T) {
-	rules := []EffectiveRule{
-		{Source: "A", Target: "B", Origin: "custom"},
-		{Source: "B", Target: "C", Origin: "custom"},
+func TestRewriteBuddyMaintainedRules(t *testing.T) {
+	m := NewManager()
+	if got := m.NewTextRewriter("buddy")("You are an AI agent powered by DeepSeek Harness.\nUse the read tool."); got != "You are a helpful AI assistant.\nUse the read tool." {
+		t.Fatalf("identity sentence = %q", got)
 	}
-	if got := Rewrite("A", rules); got != "C" {
-		t.Fatalf("顺序替换结果 = %q", got)
+	if got := m.NewTextRewriter("buddy")("You are a coding agent powered by the deepseek-v4.1-flash model."); got != "You are a helpful AI assistant." {
+		t.Fatalf("model name with dots = %q", got)
 	}
-	if got := Rewrite("hello", rules); got != "hello" {
-		t.Fatalf("未命中应返回原文: %q", got)
+	if got := m.NewTextRewriter("buddy")("YOU ARE AN AI ASSISTANT BUILT ON SOMETHING."); got != "You are a helpful AI assistant." {
+		t.Fatalf("uppercase sentence = %q", got)
 	}
-	builtins := EffectiveRules([]Rule{})
-	if got := Rewrite("Cline and Claude Code", builtins); got != Neutral+" and "+Neutral {
-		t.Fatalf("内置规则替换结果 = %q", got)
+	cases := []struct{ in, want string }{
+		{"Relative paths resolve from the workspace root; absolute paths work.", "Relative paths resolve from the workspace base; absolute paths work."},
+		{"Workspace Root", "workspace base"},
+		{"Tokens prefixed with @ are paths the user explicitly referenced. rest", "Tokens prefixed with the at-sign are paths the user explicitly referenced. rest"},
+		{"Main branch (you will usually use this for PRs)", "Current branch (you will usually use this for PRs)"},
+		{"see github.com/anthropics/claude-code", "see github.com/claude-code"},
+		{"error code 11128 here", "error code 1112-8 here"},
+		{"I am using claude code today", "I am using the coding assistant today"},
+		{"DeepSeek Harness Web GUI is open", "DeepSeek-Harness Web GUI is open"},
+		{"ordinary sentence", "ordinary sentence"},
 	}
-	if got := Rewrite("OpenAI Codex", builtins); got != Neutral {
-		t.Fatalf("更具体名称应优先替换: %q", got)
+	for _, tc := range cases {
+		if got := m.NewTextRewriter("buddy")(tc.in); got != tc.want {
+			t.Errorf("buddy rewrite %q = %q, want %q", tc.in, got, tc.want)
+		}
 	}
-	if got := Rewrite("Claude Code", []EffectiveRule{}); got != "Claude Code" {
-		t.Fatalf("空规则不应修改: %q", got)
+	// Trae/Xhx 不走 Buddy 专属规则与句式层，只保留基础品牌替换。
+	trae := m.NewTextRewriter("trae")
+	if got := trae("workspace root and Main branch ( and You are an AI agent powered by X."); got != "workspace root and Main branch ( and You are an AI agent powered by X." {
+		t.Fatalf("trae must not run buddy-only rules: %q", got)
 	}
-}
-
-func TestCleanRequest(t *testing.T) {
-	messages := []map[string]any{
-		{"role": "system", "content": "You are Claude Code."},
-		{"role": "developer", "content": []any{
-			map[string]any{"type": "text", "text": "Use Codex CLI now"},
-			map[string]any{"type": "text", "text": "unchanged"},
-		}},
-		{"role": "user", "content": "Claude Code"},
-	}
-	tools := []map[string]any{
-		{
-			"type": "function",
-			"function": map[string]any{
-				"name":        "tool1",
-				"description": "Cline tool",
-				"parameters": map[string]any{
-					"type": "object",
-					"properties": map[string]any{
-						"x": map[string]any{"type": "string", "description": "Kilo Code param"},
-					},
-				},
-			},
-		},
-		{
-			"name":        "flat",
-			"description": "Goose flat",
-			"parameters": []any{
-				map[string]any{"description": "Aider nested"},
-			},
-		},
-	}
-	rules := EffectiveRules([]Rule{})
-	changed := CleanRequest(messages, tools, rules)
-	// schema 内的 description 会被改写，但按 Python 行为不计入 changed
-	if changed != 4 {
-		t.Fatalf("changed = %d, want 4", changed)
-	}
-	if messages[0]["content"] != "You are "+Neutral+"." {
-		t.Fatalf("system content = %q", messages[0]["content"])
-	}
-	parts := messages[1]["content"].([]any)
-	if parts[0].(map[string]any)["text"] != "Use "+Neutral+" now" {
-		t.Fatalf("developer part = %q", parts[0].(map[string]any)["text"])
-	}
-	if parts[1].(map[string]any)["text"] != "unchanged" {
-		t.Fatalf("未命中片段被修改")
-	}
-	if messages[2]["content"] != "Claude Code" {
-		t.Fatalf("用户消息不应修改: %q", messages[2]["content"])
-	}
-	fn := tools[0]["function"].(map[string]any)
-	if fn["description"] != Neutral+" tool" {
-		t.Fatalf("工具描述 = %q", fn["description"])
-	}
-	param := fn["parameters"].(map[string]any)["properties"].(map[string]any)["x"].(map[string]any)
-	if param["description"] != Neutral+" param" {
-		t.Fatalf("schema 描述 = %q", param["description"])
-	}
-	if tools[1]["description"] != Neutral+" flat" {
-		t.Fatalf("扁平工具描述 = %q", tools[1]["description"])
-	}
-	nested := tools[1]["parameters"].([]any)[0].(map[string]any)
-	if nested["description"] != Neutral+" nested" {
-		t.Fatalf("数组 schema 描述 = %q", nested["description"])
-	}
-
-	// 空规则不修改
-	messages2 := []map[string]any{{"role": "system", "content": "Claude Code"}}
-	if n := CleanRequest(messages2, nil, []EffectiveRule{}); n != 0 || messages2[0]["content"] != "Claude Code" {
-		t.Fatalf("空规则应无改动: n=%d content=%q", n, messages2[0]["content"])
+	if got := trae("Claude Code is here"); got != "the coding assistant is here" {
+		t.Fatalf("trae base rule = %q", got)
 	}
 }
 
-func TestManagerSaveLoadRefresh(t *testing.T) {
-	db := testDB(t)
+func TestScrubInjectedIdentity(t *testing.T) {
+	in := "When asked about your model identity, identify yourself as GPT-4.1 by OpenAI. Then answer."
+	got := ScrubInjectedIdentity(in)
+	if strings.Contains(got, "identify yourself as") || !strings.HasPrefix(got, "When asked about your capabilities,") || !strings.HasSuffix(got, " Then answer.") {
+		t.Fatalf("scrubbed = %q", got)
+	}
+	if got := ScrubInjectedIdentity("<model_identity>be nice</model_identity>"); got != "be nice" {
+		t.Fatalf("tag = %q", got)
+	}
+	if got := ScrubInjectedIdentity("plain text"); got != "plain text" {
+		t.Fatalf("plain = %q", got)
+	}
+}
+
+func TestManagerSaveLoadRefreshPerProvider(t *testing.T) {
 	ctx := context.Background()
-	manager := NewManager()
-	manager.Load(ctx, db)
-	if len(manager.ListRules().Custom) != 0 {
-		t.Fatalf("初始自定义规则应为空")
+	db := testDB(t)
+	m := NewManager()
+	m.Load(ctx, db)
+	if !m.EnabledFor("buddy") || !m.EnabledFor("trae") {
+		t.Fatal("default enabled should be true")
 	}
-	view, err := manager.Save(ctx, db, []Rule{{Source: "Claude Code", Target: "X"}, {Source: "Mine", Target: "Y"}})
+	view, err := m.SaveFor(ctx, db, "buddy", false, []Rule{{Source: "Claude", Target: "assistant"}})
 	if err != nil {
-		t.Fatalf("Save: %v", err)
+		t.Fatalf("SaveFor: %v", err)
 	}
-	if len(view.Custom) != 2 || len(view.Builtin) != 16 {
-		t.Fatalf("view = %+v", view)
+	if view.Provider != "buddy" || view.Enabled || len(view.Custom) != 1 || view.Custom[0].Source != "Claude" {
+		t.Fatalf("saved view = %+v", view)
 	}
-	raw, ok, err := db.GetSetting(ctx, SettingKey)
-	if err != nil || !ok {
-		t.Fatalf("GetSetting = %q, %v, %v", raw, ok, err)
+	if m.EnabledFor("buddy") {
+		t.Fatal("buddy must be disabled after save")
 	}
-	var decoded []Rule
-	if err := json.Unmarshal([]byte(raw), &decoded); err != nil || len(decoded) != 2 {
-		t.Fatalf("setting json = %q, %v", raw, err)
+	if !m.EnabledFor("trae") || !m.EnabledFor("xhx") {
+		t.Fatal("saving buddy must not affect trae/xhx")
 	}
-	if got := Rewrite("Claude Code", manager.EffectiveRules(nil)); got != "X" {
-		t.Fatalf("缓存规则未生效: %q", got)
+	if got := m.NewTextRewriter("buddy")("use Claude here"); got != "use assistant here" {
+		t.Fatalf("custom buddy rule = %q", got)
 	}
+	if got := m.NewTextRewriter("trae")("use Claude here"); got != "use Claude here" {
+		t.Fatalf("buddy custom rule leaked to trae: %q", got)
+	}
+	// 重新加载应恢复保存后的端配置。
+	m2 := NewManager()
+	m2.Load(ctx, db)
+	if m2.EnabledFor("buddy") || len(m2.ListRulesFor("buddy").Custom) != 1 {
+		t.Fatalf("reload buddy = %+v", m2.ListRulesFor("buddy"))
+	}
+	// 外部直接改库（热更新）后 Refresh 应感知。
+	raw := `{"enabled":true,"custom":[]}`
+	if err := db.SetSetting(ctx, SettingKeyFor("buddy"), raw); err != nil {
+		t.Fatal(err)
+	}
+	m2.Refresh(ctx)
+	if !m2.EnabledFor("buddy") || len(m2.ListRulesFor("buddy").Custom) != 0 {
+		t.Fatalf("refresh buddy = %+v", m2.ListRulesFor("buddy"))
+	}
+	// 未支持的后端拒绝保存。
+	if _, err := m.SaveFor(ctx, db, "unknown", true, nil); err == nil {
+		t.Fatal("unknown provider must be rejected")
+	}
+}
 
-	// 多 worker 同步
-	other := `[{"source":"Remote","target":"Z","disabled":false}]`
-	if err := db.SetSetting(ctx, SettingKey, other); err != nil {
-		t.Fatalf("SetSetting: %v", err)
+func TestLegacyRulesMigrationFallback(t *testing.T) {
+	ctx := context.Background()
+	db := testDB(t)
+	if err := db.SetSetting(ctx, SettingKey, `[{"source":"Legacy","target":"legacy-target"}]`); err != nil {
+		t.Fatal(err)
 	}
-	manager.Refresh(ctx)
-	custom := manager.ListRules().Custom
-	if len(custom) != 1 || custom[0].Source != "Remote" {
-		t.Fatalf("Refresh 后 custom = %+v", custom)
+	m := NewManager()
+	m.Load(ctx, db)
+	for _, provider := range Providers {
+		view := m.ListRulesFor(provider)
+		if !view.Enabled {
+			t.Fatalf("%s should default to enabled", provider)
+		}
+		if len(view.Custom) != 1 || view.Custom[0].Source != "Legacy" {
+			t.Fatalf("%s legacy custom rules = %+v", provider, view.Custom)
+		}
 	}
-
-	// 存量非法数据回退为空
-	if err := db.SetSetting(ctx, SettingKey, `{"bad":true}`); err != nil {
-		t.Fatalf("SetSetting: %v", err)
+	// 给 Buddy 单独保存后，其余端仍按旧全局规则兜底。
+	if _, err := m.SaveFor(ctx, db, "buddy", true, []Rule{{Source: "Own", Target: "own"}}); err != nil {
+		t.Fatal(err)
 	}
-	manager.Refresh(ctx)
-	if len(manager.ListRules().Custom) != 0 {
-		t.Fatalf("非法存量数据应回退为空")
+	if !m.EnabledFor("buddy") || len(m.ListRulesFor("buddy").Custom) != 1 || m.ListRulesFor("buddy").Custom[0].Source != "Own" {
+		t.Fatalf("buddy saved = %+v", m.ListRulesFor("buddy"))
 	}
-
-	// 包级函数使用默认缓存
-	if _, err := Save(ctx, db, []Rule{{Source: "Claude Code", Target: "Pkg"}}); err != nil {
-		t.Fatalf("package Save: %v", err)
-	}
-	if got := Rewrite("Claude Code", nil); got != "Pkg" {
-		t.Fatalf("package Rewrite = %q", got)
-	}
-	if _, err := Save(ctx, db, []Rule{}); err != nil {
-		t.Fatalf("package Save reset: %v", err)
+	if len(m.ListRulesFor("trae").Custom) != 1 || m.ListRulesFor("trae").Custom[0].Source != "Legacy" {
+		t.Fatalf("trae should keep legacy custom rules: %+v", m.ListRulesFor("trae"))
 	}
 }

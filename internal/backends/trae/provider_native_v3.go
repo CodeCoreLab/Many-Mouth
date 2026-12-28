@@ -83,7 +83,7 @@ func (p *Provider) openNativeV3ChatWith(ctx context.Context, req *model.ChatRequ
 	}
 	var sessions []*upstream.NativeSession
 	if !rebuild {
-		if list, err := p.nativeSessions.List(ctx, convKey); err == nil {
+		if list, err := p.nativeSessions.ListMeta(ctx, convKey); err == nil {
 			for _, item := range list {
 				if item == nil || item.Protocol == "v5" {
 					continue
@@ -271,7 +271,7 @@ func (p *Provider) startNativeV3Stream(ctx context.Context, req *model.ChatReque
 		ToolsRequired:      toolsExpected && req.ToolChoice != nil && req.ToolChoice.Mode == "required" && !hasToolResult,
 		ReasoningAsContent: p.cfg == nil || p.cfg.ReasoningAsContent,
 		StrictToolArgs:     p.cfg == nil || p.cfg.StrictToolArgs,
-		StreamToolArgs:     p.cfg == nil || p.cfg.NativeV5StreamArgs,
+		StreamToolArgs:     true,
 	}
 	if isCommit {
 		retries = 0
@@ -371,7 +371,7 @@ func (p *Provider) startNativeV3Stream(ctx context.Context, req *model.ChatReque
 				s.emit(model.ChatEvent{Type: model.EventError, Err: nativeAccountFault(model.NewAPIError(status, "native_failed", err.Error()), status == http.StatusUnauthorized || status == http.StatusForbidden || status == http.StatusTooManyRequests || status >= http.StatusInternalServerError)})
 				return
 			}
-			adapted := upstream.NativeAdapt(streamCtx, events, currentTurn, backMap, upstream.NativeAdaptOptions{EarlyHeader: p.cfg != nil && p.cfg.NativeEarlyToolHeader, Subagent: subagent})
+			adapted := upstream.NativeAdapt(streamCtx, events, currentTurn, backMap, upstream.NativeAdaptOptions{Subagent: subagent})
 			var tail []map[string]any
 			hadPayload := false
 			for ev := range adapted {

@@ -141,53 +141,6 @@ func BuildDevice(appVersion, ideVersion, ideVersionCode, webID, brand string) De
 	}
 }
 
-// IsolateDevice 按账号确定性派生设备类标识（DeviceID/MachineID/WebID/DeviceName），
-// 避免多个账号共用同一设备档案（例如从同一客户端导入的账号）时被上游关联；
-// 非标识类硬件属性保持不变，账号为空时原样返回。
-func IsolateDevice(accountID string, device DeviceProfile) DeviceProfile {
-	accountID = strings.TrimSpace(accountID)
-	if accountID == "" {
-		return device
-	}
-	if device.DeviceID != "" {
-		device.DeviceID = deriveIsolatedDeviceID(accountID, device.DeviceID)
-	}
-	if device.MachineID != "" {
-		device.MachineID = deriveIsolatedHex("trae-dialog-egress-machine\x00"+accountID+"\x00"+device.MachineID, 64)
-	}
-	if device.WebID != "" {
-		device.WebID = deriveIsolatedHex("trae-dialog-egress-web\x00"+accountID+"\x00"+device.WebID, 32)
-	}
-	if device.DeviceName != "" {
-		device.DeviceName = "DESKTOP-" + strings.ToUpper(deriveIsolatedHex("trae-dialog-egress-name\x00"+accountID+"\x00"+device.DeviceName, 8))
-	}
-	return device
-}
-
-// deriveIsolatedDeviceID 按账号派生 16 位数字设备号，与官方模拟设备号的数字形态一致。
-func deriveIsolatedDeviceID(accountID, original string) string {
-	sum := sha256.Sum256([]byte("trae-dialog-egress-device\x00" + accountID + "\x00" + original))
-	out := make([]byte, 16)
-	for i := 0; i < 16; i++ {
-		out[i] = '0' + byte(sum[i]%10)
-	}
-	if out[0] == '0' {
-		out[0] = '1'
-	}
-	return string(out)
-}
-
-func deriveIsolatedHex(seed string, n int) string {
-	out := ""
-	current := seed
-	for len(out) < n {
-		sum := sha256.Sum256([]byte(current))
-		out += hex.EncodeToString(sum[:])
-		current = out
-	}
-	return out[:n]
-}
-
 // NormalizeDevice 补全缺失字段，参考 models.py normalize_device。
 func NormalizeDevice(d *DeviceProfile, appVersion, ideVersion, ideVersionCode string) DeviceProfile {
 	def := config.DefaultTraeProfile()

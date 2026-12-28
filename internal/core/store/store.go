@@ -509,6 +509,25 @@ func migrateUsageDailyProvider(ctx context.Context, db *sql.DB) error {
 	return tx.Commit()
 }
 
+// AccountPoolSize 返回三端账号池（Trae / Xhx / Buddy）的账号总数。
+func (d *DB) AccountPoolSize(ctx context.Context) int {
+	if d == nil || d.Read() == nil {
+		return 0
+	}
+	total := 0
+	for _, query := range []string{
+		"SELECT COUNT(*) FROM accounts",
+		"SELECT COUNT(*) FROM xhx_accounts",
+		"SELECT COUNT(*) FROM buddy_accounts",
+	} {
+		var n int
+		if err := d.Read().QueryRowContext(ctx, query).Scan(&n); err == nil {
+			total += n
+		}
+	}
+	return total
+}
+
 func (d *DB) Read() *sql.DB {
 	if d == nil {
 		return nil

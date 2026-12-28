@@ -354,7 +354,7 @@ func TestV5AdaptCleansRequestIDRegistry(t *testing.T) {
 		_, _ = w.Write([]byte("event: request_completion\ndata: {\"status\":\"completed\",\"finish_reason\":\"stop\"}\n\n"))
 	}))
 	defer server.Close()
-	cfg := &config.Config{ModelGateway: server.URL, UsageAPIHost: server.URL, NativeV5SkipCompaction: true}
+	cfg := &config.Config{ModelGateway: server.URL, UsageAPIHost: server.URL}
 	ep := Endpoints{ModelGateway: server.URL}
 	turn := &NativeTurn{ConversationID: "conv-clean", Protocol: "v5", UserMessageID: "m1", RequestSeq: 1}
 	body := map[string]any{"input": map[string]any{"user_message": map[string]any{"messages": []any{}}}}

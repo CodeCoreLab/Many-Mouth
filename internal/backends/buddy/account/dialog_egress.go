@@ -19,18 +19,6 @@ const (
 	DialogEgressHarnessVersion = "2.185.0"
 )
 
-// SetDialogEgressSanitize 热更新对话出站脱敏开关。
-func (c *Client) SetDialogEgressSanitize(enabled bool) {
-	if c != nil {
-		c.dialogEgress.Store(enabled)
-	}
-}
-
-// dialogEgressEnabled 返回当前是否开启对话出站脱敏。
-func (c *Client) dialogEgressEnabled() bool {
-	return c != nil && c.dialogEgress.Load()
-}
-
 // DialogEgressSessionID 按账号与会话键派生稳定的会话标识：同一账号同一会话保持不变，
 // 保证同会话 prompt cache 命中；不同账号互不相同，而切号本身没有缓存命中，因此跨账号隔离不损失缓存。
 func DialogEgressSessionID(accountID, conversationKey string) string {

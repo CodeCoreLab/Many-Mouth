@@ -130,7 +130,7 @@ func (p *Provider) scheduleRequestSettlement(requestID, accountID, modelName str
 		requestID: requestID,
 		accountID: accountID,
 		model:     strings.TrimSpace(modelName),
-		turnID:    xhxTurnIDFor(accountID, requestID, p.dialogEgressSanitizeEnabled()),
+		turnID:    xhxTurnIDFor(accountID, requestID),
 		deadline:  now.Add(window),
 		nextPoll:  now.Add(scan),
 	}
@@ -284,8 +284,8 @@ func (p *Provider) reconcileUsageBills(ctx context.Context, accountID string, bi
 	}
 	for _, row := range rows {
 		requestID := asStringValue(row["request_id"])
-		// 兼容对话出站脱敏开关切换：同时匹配按账号派生的 turn_id 与旧版 turn_id。
-		bill, ok := index[xhxTurnIDFor(accountID, requestID, true)]
+		// 兼容历史数据：同时匹配按账号派生的 turn_id 与旧版 turn_id。
+		bill, ok := index[xhxTurnIDFor(accountID, requestID)]
 		if !ok {
 			bill, ok = index[xhxTurnID(requestID)]
 		}

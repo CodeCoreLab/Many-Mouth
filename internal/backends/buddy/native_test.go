@@ -93,10 +93,10 @@ func TestPickNativeAccount(t *testing.T) {
 	}
 	req := &model.ChatRequest{Model: "deepseek-v4.1-flash"}
 
-	// 没有绑定账号池且中转未配置时，自动回退到原生账号池（任意可用账号）。
+	// 没有绑定账号池时按全池选号（任意可用账号）。
 	acct, err := p.PickAccount(ctx, req, model.PickPolicy{})
-	if err != nil || acct.ID == relayAccountID || acct.Provider != providerID {
-		t.Fatalf("want native account without pool when relay is unconfigured, got %+v (%v)", acct, err)
+	if err != nil || acct.ID == "" || acct.Provider != providerID {
+		t.Fatalf("want native account without pool, got %+v (%v)", acct, err)
 	}
 	p.ReleaseAccount(acct.ID)
 	// 绑定账号池后只在池内选号，池外的账号不会被选中。
@@ -330,8 +330,6 @@ func TestNativeChatErrors(t *testing.T) {
 	if rec, _ := p.accounts.Get(ctx, "u-native"); rec == nil || rec.Status != account.StatusRisk {
 		t.Fatalf("risk rejection should mark the account: %+v", rec)
 	}
-	// 中转模式的虚拟账号不受影响。
-	p.ReportFailure(relayAccountID, model.NewAPIError(http.StatusUnauthorized, "401", "unauthorized"))
 }
 
 func TestNativeStreamSurfacesErrorEnvelope(t *testing.T) {
@@ -364,6 +362,39 @@ func TestNativeStreamSurfacesErrorEnvelope(t *testing.T) {
 		}
 	}
 	t.Fatalf("stream should surface the upstream error envelope")
+}
+
+// TestNativeStreamSurfacesNestedErrorEnvelope 覆盖 SSE 错误帧把业务码包在 error.data 里的情况。
+func TestNativeStreamSurfacesNestedErrorEnvelope(t *testing.T) {
+	t.Setenv("BUDDY_ACCOUNT_MIN_INTERVAL", "1ms")
+	srv, _ := newNativeUpstream(t, func(w http.ResponseWriter, r *http.Request) bool {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, `data: {"error":{"data":{"code":14018,"msg":"额度已用尽"}}}`+"\n\n")
+		return true
+	})
+	p, _, _ := newAuthTestProvider(t, srv.URL)
+	seedAccount(t, p, "u-native-nested", srv.URL)
+
+	stream, err := p.OpenChat(context.Background(), &model.ChatRequest{Model: "m",
+		Messages: []model.Message{{Role: model.RoleUser, Content: []model.ContentPart{{Type: "text", Text: "hi"}}}}, Stream: true},
+		&model.AccountRef{ID: "u-native-nested", Provider: providerID})
+	if err != nil {
+		t.Fatalf("OpenChat error: %v", err)
+	}
+	for {
+		ev, err := stream.Next(context.Background())
+		if err != nil {
+			break
+		}
+		if ev.Type == model.EventError {
+			if ev.Err == nil || ev.Err.Code != "14018" || ev.Err.Message != "额度已用尽" {
+				t.Fatalf("unexpected stream error: %v", ev.Err)
+			}
+			_ = stream.Close()
+			return
+		}
+	}
+	t.Fatalf("stream should surface the nested upstream error envelope")
 }
 
 func apiStatus(err error) int {
@@ -548,9 +579,9 @@ func TestNativeChatQuotaFailuresCoolDown(t *testing.T) {
 			}
 			remaining := rec.CooldownUntil - time.Now().Unix()
 			if tc.daily {
-				// 积分/额度耗尽固定冷却一天。
-				if remaining < 24*3600-5 || remaining > 24*3600+5 {
-					t.Fatalf("cooldown_remaining=%ds, want 86400", remaining)
+				// 积分/额度耗尽固定冷却 7 天。
+				if remaining < 7*24*3600-5 || remaining > 7*24*3600+5 {
+					t.Fatalf("cooldown_remaining=%ds, want 604800", remaining)
 				}
 				return
 			}

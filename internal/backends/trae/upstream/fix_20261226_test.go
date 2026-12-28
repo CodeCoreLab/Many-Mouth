@@ -3,6 +3,7 @@ package upstream
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/many-mouth/many-mouth/internal/backends/trae/account"
 	"github.com/many-mouth/many-mouth/internal/core/config"
+	"github.com/many-mouth/many-mouth/internal/core/model"
 )
 
 var (
@@ -234,5 +236,43 @@ func TestModeInfoAndUserPayStatusRequests(t *testing.T) {
 	}
 	if credit.body["require_usage"] != true || credit.body["req_source"] != float64(1) {
 		t.Fatalf("CreditUsage body = %#v", credit.body)
+	}
+}
+
+// TestStreamRawRequestCancelledReturns499 覆盖请求还没拿到响应头时下游取消：
+// 上游请求被取消应归 499 client_disconnected，而不是 502 upstream_error。
+func TestStreamRawRequestCancelledReturns499(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	defer func() {
+		close(release)
+		srv.Close()
+	}()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		<-started
+		cancel()
+	}()
+
+	ep := DefaultEndpoints()
+	ep.ModelGateway = srv.URL
+	resolved := &model.ResolvedModel{RawChatFunction: "chat_v3"}
+	_, err := StreamRawWithTranslatorOptions(ctx, srv.Client(), ep, "tok", "uid", account.DeviceProfile{},
+		resolved, map[string]any{"session_id": "s"}, nil, "", nil, TranslatorOptions{})
+	var ue *UpstreamError
+	if !errors.As(err, &ue) {
+		t.Fatalf("want *UpstreamError, got %T: %v", err, err)
+	}
+	if ue.Status != model.StatusClientClosedRequest || ue.ErrorCode() != "client_disconnected" {
+		t.Fatalf("status=%d code=%q message=%q, want 499 client_disconnected", ue.Status, ue.ErrorCode(), ue.Message)
 	}
 }

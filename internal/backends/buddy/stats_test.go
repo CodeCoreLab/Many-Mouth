@@ -25,8 +25,6 @@ var (
 // 测试全程只读写内存数据库，不访问上游。
 func newStatsTestProvider(t *testing.T) (*Provider, *store.DB) {
 	t.Helper()
-	t.Setenv("BUDDY_BASE_URL", "")
-	t.Setenv("BUDDY_MODELS", "")
 	t.Setenv("BUDDY_CREDITS_REFRESH", "0")
 	// 上游地址指向本机一个无人监听的端口：即使有遗漏的请求路径，也到不了真实上游。
 	t.Setenv("BUDDY_ENDPOINT", "http://127.0.0.1:9")

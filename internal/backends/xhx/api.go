@@ -1050,6 +1050,20 @@ func (m catalogModel) PriceMultiplier() float64 {
 	return m.Multiplier
 }
 
+// UsageCost 返回管理台展示的模型倍率：限免/免费模型为 0，目录完全缺少计费信息时返回 nil。
+func (m catalogModel) UsageCost() *float64 {
+	if cost := m.PriceMultiplier(); cost > 0 {
+		return &cost
+	}
+	if strings.Contains(strings.ToLower(strings.TrimSpace(m.BillingStatus)), "free") ||
+		len(m.FreePricing) > 0 ||
+		m.Multiplier > 0 || m.PointsMultiplier > 0 || m.BillingMultiplier > 0 || m.BillingEffectiveMultiplier > 0 {
+		zero := 0.0
+		return &zero
+	}
+	return nil
+}
+
 func parseThinkingCap(raw any) *thinkingCap {
 	m, ok := raw.(map[string]any)
 	if !ok || m == nil {

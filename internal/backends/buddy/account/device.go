@@ -14,11 +14,12 @@ import (
 	"github.com/many-mouth/many-mouth/internal/core/egress"
 )
 
-// deviceTokenSource 提供设备令牌：配置里有固定值时用它，否则读文件，文件内容变化时重新读取。
-// 令牌由官方客户端的闭源 SDK 签发，这里只能使用外部提供的值；任何路径都不记录令牌。
+// deviceTokenSource 提供设备令牌：账号专属文件 > 手工固定值/文件 > 运行时 turing-sdk 动态签发。
+// 令牌由官方客户端的闭源 SDK 签发；任何路径都不记录令牌值。
 type deviceTokenSource struct {
-	fixed string
-	file  string
+	fixed  string
+	file   string
+	turing *turingTokenSource // 运行时通过官方 turing-sdk 动态签发的真实设备令牌来源（可选）
 
 	mu      sync.Mutex
 	cached  string // 从文件里读到的令牌
@@ -47,9 +48,11 @@ func (s *deviceTokenSource) hasSourceFor(accountID string) bool {
 	return key != "" && s.file != "" && readDeviceTokenFile(s.file+"."+key) != ""
 }
 
-// getFor 返回按账号隔离的设备令牌：账号专属文件 <file>.<accountID> 存在时优先使用（外部按账号签发的令牌）；
-// 否则把全局来源的当前令牌按账号确定性派生，禁止不同账号发送同一个值；账号为空（登录前匿名请求）沿用全局来源。
-func (s *deviceTokenSource) getFor(accountID string) string {
+// getFor 返回设备令牌：账号专属文件 <file>.<accountID> 存在时优先使用（外部按账号签发的令牌）；
+// 否则依次取手工来源与运行时动态签发（按设备桶共享，桶内账号用同一张令牌）；
+// 上游签发的真实令牌（v3:）按原值发送，不再按账号派生（派生会破坏签名）；
+// 其余手工来源仍按账号确定性派生，避免多账号共用同一值。
+func (s *deviceTokenSource) getFor(accountID string, bucket DeviceBucket) string {
 	if s == nil {
 		return ""
 	}
@@ -60,7 +63,13 @@ func (s *deviceTokenSource) getFor(accountID string) string {
 		}
 	}
 	base := s.get()
+	if base == "" && s.turing != nil {
+		base = s.turing.tokenFor(bucket)
+	}
 	if base == "" || key == "" {
+		return base
+	}
+	if isSignedDeviceToken(base) {
 		return base
 	}
 	return deriveDeviceToken(base, key)
@@ -178,12 +187,35 @@ func deviceAccountFrom(ctx context.Context) string {
 	return id
 }
 
-// deviceToken 返回请求上下文所属账号的设备令牌：不同账号互不相同，账号为空时沿用全局来源。
+// deviceToken 返回请求上下文所属账号的设备令牌：按账号所属设备桶共享，账号为空时用安装级桶。
+// 请求上下文直接标记了号池（登录建态等尚无账号的阶段）时，令牌签发也经该号池绑定的出口。
 func (c *Client) deviceToken(ctx context.Context) string {
 	if c == nil || c.tokens == nil {
 		return ""
 	}
-	return c.tokens.getFor(accountIDFromContext(ctx))
+	accountID := accountIDFromContext(ctx)
+	bucket := c.deviceBucketFor(accountID)
+	if bucket.PoolID == "" {
+		bucket.PoolID = egress.PoolFrom(ctx)
+	}
+	return c.tokens.getFor(accountID, bucket)
+}
+
+// deviceBucketFor 返回账号所属的设备桶：配置了解析器时按号池/出口分桶（桶内共用画像与令牌）；
+// 未配置或解析为空时退回按账号隔离（每账号一台虚拟机器）；匿名请求使用安装级桶。
+func (c *Client) deviceBucketFor(accountID string) DeviceBucket {
+	accountID = strings.TrimSpace(accountID)
+	if accountID == "" {
+		return DeviceBucket{Key: "install"}
+	}
+	if c != nil && c.cfg.DeviceBucketOf != nil {
+		if bucket := c.cfg.DeviceBucketOf(accountID); strings.TrimSpace(bucket.Key) != "" {
+			bucket.Key = strings.TrimSpace(bucket.Key)
+			bucket.PoolID = strings.TrimSpace(bucket.PoolID)
+			return bucket
+		}
+	}
+	return DeviceBucket{Key: "acct:" + accountID}
 }
 
 // hasDeviceTokenSource 判断请求上下文所属账号是否有设备令牌来源。
@@ -208,10 +240,14 @@ func (c *Client) deviceIdentityForAccount(accountID string) string {
 	return stableUUID("buddy-device-id\x00" + accountID + "\x00" + base)
 }
 
-// deviceNameForAccount 返回按账号稳定的设备名；账号为空时沿用配置值或主机名。
+// deviceNameForAccount 返回账号所属设备桶的主机名（与设备画像里的主机名一致）；
+// 账号为空时沿用配置值或主机名。
 func (c *Client) deviceNameForAccount(accountID string) string {
 	if strings.TrimSpace(accountID) == "" {
 		return c.DeviceName()
+	}
+	if name := sanitizeDeviceName(bucketHostnameFor(c.deviceBucketFor(accountID).Key)); name != "" {
+		return name
 	}
 	id := c.deviceIdentityForAccount(accountID)
 	short := strings.ToUpper(strings.ReplaceAll(id, "-", "")[:8])

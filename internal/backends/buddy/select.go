@@ -35,7 +35,7 @@ func (p *Provider) selectionConfig(ctx context.Context) selectionConfig {
 		DefaultConcurrency:  3,
 		ExpiringWindow:      7 * config.SecondsPerDay,
 		RotationIdleSeconds: 1800,
-		RotationCreditShare: 0.2,
+		RotationCreditShare: 0,
 	}
 	if p == nil {
 		return out
@@ -58,9 +58,7 @@ func (p *Provider) selectionConfig(ctx context.Context) selectionConfig {
 		if cfg.AccountRotationIdleSeconds > 0 {
 			out.RotationIdleSeconds = int64(cfg.AccountRotationIdleSeconds)
 		}
-		if cfg.AccountRotationCreditShare > 0 {
-			out.RotationCreditShare = cfg.AccountRotationCreditShare
-		}
+		out.RotationCreditShare = cfg.AccountRotationCreditShare
 	}
 	if ctx == nil {
 		ctx = context.Background()

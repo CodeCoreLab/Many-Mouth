@@ -145,9 +145,9 @@ func TestOAuthPKCEImportKeepsRealDevice(t *testing.T) {
 	}
 }
 
-// TestOAuthSharedRealDeviceIsolatedPerAccount 覆盖同一真实设备被导入多个账号时，
-// 后导入账号的设备标识按账号隔离，不再直接复用原始 device.DeviceID。
-func TestOAuthSharedRealDeviceIsolatedPerAccount(t *testing.T) {
+// TestOAuthSharedRealDeviceKeepsOriginal 覆盖同一真实设备被导入多个账号时，
+// 各账号都保留原始已注册的 device_id，不再派生替换（避免未注册设备号触发 4011）。
+func TestOAuthSharedRealDeviceKeepsOriginal(t *testing.T) {
 	db := newTestDB(t)
 	cfg := &config.Config{MasterKey: bytes.Repeat([]byte{9}, 32), TraeClientID: "cid", TraeAuthHost: "https://auth.example"}
 	p := newTestProvider(t, cfg, db)
@@ -183,11 +183,11 @@ func TestOAuthSharedRealDeviceIsolatedPerAccount(t *testing.T) {
 	if dev1 == nil || dev1.DeviceID != "1234567890" {
 		t.Fatalf("first account keeps real device: %+v", dev1)
 	}
-	if dev2 == nil || dev2.DeviceID == "" || dev2.DeviceID == "1234567890" || dev2.DeviceID == dev1.DeviceID {
-		t.Fatalf("second account must isolate shared real device id: %+v", dev2)
+	if dev2 == nil || dev2.DeviceID != "1234567890" {
+		t.Fatalf("second account must keep original registered device id: %+v", dev2)
 	}
-	if dev2.MachineID == dev1.MachineID || dev2.DeviceName == dev1.DeviceName {
-		t.Fatalf("second account must isolate shared machine/name: %+v", dev2)
+	if dev2.MachineID != dev1.MachineID || dev2.DeviceName != dev1.DeviceName {
+		t.Fatalf("second account must keep original shared machine/name: %+v", dev2)
 	}
 }
 

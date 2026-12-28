@@ -50,19 +50,17 @@ func (p *Provider) OpenChat(ctx context.Context, req *model.ChatRequest, acct *m
 	}
 	body := p.buildChatBody(req, modelName, messages)
 	sessionID, metaTurnID, title := sessionMeta(messages)
-	dialogEgress := p.dialogEgressSanitizeEnabled()
-	if dialogEgress {
-		// 对话出站脱敏：会话 id 按账号隔离并保持同一会话内稳定；无会话键时每请求随机。
-		convKey := strings.TrimSpace(req.ConversationID)
-		if convKey == "" {
-			convKey = strings.TrimSpace(req.ConversationFamily)
-		}
-		if convKey != "" {
-			sessionID = xhxDialogEgressSessionID(acc.AccountID, convKey)
-		}
+	// 文本会话 ID 固定按账号与会话键派生：同一会话稳定复用（对齐官方客户端并保缓存），
+	// 不同账号互不相同；无会话键时保留每请求随机值。
+	convKey := strings.TrimSpace(req.ConversationID)
+	if convKey == "" {
+		convKey = strings.TrimSpace(req.ConversationFamily)
+	}
+	if convKey != "" {
+		sessionID = xhxSessionIDFor(acc.AccountID, convKey)
 	}
 	// 上游消费账单 biz_id 为「session_id:turn_id」；用 request_id 生成确定性 UUID turn_id，账单可精确对账。
-	turnID := xhxTurnIDFor(acc.AccountID, req.RequestID, dialogEgress)
+	turnID := xhxTurnIDFor(acc.AccountID, req.RequestID)
 	if turnID == "" {
 		turnID = strings.TrimSpace(req.UpstreamSessionID)
 	}

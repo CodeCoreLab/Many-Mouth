@@ -3,7 +3,6 @@ package adminapi
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"net/http"
 	"sort"
 	"strings"
@@ -13,129 +12,19 @@ import (
 	"github.com/many-mouth/many-mouth/internal/core/model"
 	"github.com/many-mouth/many-mouth/internal/core/provider"
 	reasoningmap "github.com/many-mouth/many-mouth/internal/core/reasoning"
-	"github.com/many-mouth/many-mouth/internal/core/security"
-	"github.com/many-mouth/many-mouth/internal/core/store"
 )
 
-// RelayConfig 是 OpenAI 兼容中转后端可持久化的配置。
-type RelayConfig struct {
-	BaseURL     string
-	APIKey      string
-	ModelPrefix string
-	Models      []string
-}
-
-// RelayProvider 是中转后端（xhx/buddy）需要实现的配置能力。
+// RelayProvider 是后端页面兼容接口需要实现的能力：
+// 模型目录、状态汇总与统计查询复用同一套管理接口。
 // Provider 本身通过 AdminHandler(Deps) http.Handler 暴露接口，满足 Backend。
 type RelayProvider interface {
 	ID() string
 	DisplayName() string
 	Capabilities() model.ProviderCapabilities
 	Models(ctx context.Context) ([]model.Model, error)
-	ConfigSnapshot() RelayConfig
-	ApplyRelayConfig(cfg RelayConfig)
 }
 
-type relayStoredConfig struct {
-	BaseURL     string   `json:"base_url"`
-	APIKey      string   `json:"api_key,omitempty"`
-	APIKeyEnc   string   `json:"api_key_enc,omitempty"`
-	ModelPrefix string   `json:"model_prefix"`
-	Models      []string `json:"models"`
-}
-
-// RelayConfigKey 返回后端配置在 settings 表中的 key。
-func RelayConfigKey(providerID string) string {
-	return "backend:" + providerID + ":config"
-}
-
-// RelayBoxFromConfig 根据配置中的 MasterKey 构造密钥加解密器；未配置返回 nil。
-func RelayBoxFromConfig(cfg *config.Config) *security.SecretBox {
-	if cfg == nil || len(cfg.MasterKey) != 32 {
-		return nil
-	}
-	box, err := security.NewSecretBox(cfg.MasterKey)
-	if err != nil {
-		return nil
-	}
-	return box
-}
-
-// LoadRelayConfig 读取后端持久化配置；未配置返回 ok=false。
-// box 非空时 API Key 会被解密；兼容早期明文存储。
-func LoadRelayConfig(ctx context.Context, db *store.DB, providerID string, box *security.SecretBox) (RelayConfig, bool) {
-	if db == nil || db.Read() == nil {
-		return RelayConfig{}, false
-	}
-	raw, ok, err := db.GetSetting(ctx, RelayConfigKey(providerID))
-	if err != nil || !ok || strings.TrimSpace(raw) == "" {
-		return RelayConfig{}, false
-	}
-	var stored relayStoredConfig
-	if json.Unmarshal([]byte(raw), &stored) != nil {
-		return RelayConfig{}, false
-	}
-	apiKey := stored.APIKey
-	if stored.APIKeyEnc != "" {
-		apiKey = ""
-		if box != nil {
-			if plain, err := box.Decrypt(stored.APIKeyEnc); err == nil {
-				apiKey = plain
-			}
-		}
-	}
-	return RelayConfig{
-		BaseURL:     stored.BaseURL,
-		APIKey:      apiKey,
-		ModelPrefix: stored.ModelPrefix,
-		Models:      normalizeModels(stored.Models),
-	}, true
-}
-
-func saveRelayConfig(ctx context.Context, db *store.DB, providerID string, cfg RelayConfig, box *security.SecretBox) error {
-	stored := relayStoredConfig{
-		BaseURL: cfg.BaseURL, APIKey: cfg.APIKey, ModelPrefix: cfg.ModelPrefix,
-		Models: normalizeModels(cfg.Models),
-	}
-	if stored.APIKey != "" && box != nil {
-		if encrypted, err := box.Encrypt(stored.APIKey); err == nil {
-			stored.APIKeyEnc = encrypted
-			stored.APIKey = ""
-		}
-	}
-	raw, err := json.Marshal(stored)
-	if err != nil {
-		return err
-	}
-	return db.SetSetting(ctx, RelayConfigKey(providerID), string(raw))
-}
-
-func normalizeModels(models []string) []string {
-	out := make([]string, 0, len(models))
-	seen := map[string]bool{}
-	for _, item := range models {
-		item = strings.TrimSpace(item)
-		if item == "" || seen[item] {
-			continue
-		}
-		seen[item] = true
-		out = append(out, item)
-	}
-	return out
-}
-
-func maskRelaySecret(secret string) string {
-	secret = strings.TrimSpace(secret)
-	if secret == "" {
-		return ""
-	}
-	if len(secret) <= 8 {
-		return "********"
-	}
-	return secret[:4] + "..." + secret[len(secret)-4:]
-}
-
-// NewRelayHandler 构造 OpenAI 兼容中转后端的标准管理接口（/config、/overview、/models）。
+// NewRelayHandler 构造后端通用的页面兼容管理接口（/models、/metrics、/logs、/usage/history 等）。
 func NewRelayHandler(p RelayProvider, deps Deps) http.Handler {
 	if p == nil {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -148,10 +37,6 @@ func NewRelayHandler(p RelayProvider, deps Deps) http.Handler {
 			path = "/"
 		}
 		switch path {
-		case "/", "/overview":
-			handleRelayOverview(w, r, p)
-		case "/config":
-			handleRelayConfig(w, r, p, deps)
 		case "/models":
 			handleRelayModels(w, r, p, deps)
 		case "/usage", "/usage/overview":
@@ -165,90 +50,6 @@ func NewRelayHandler(p RelayProvider, deps Deps) http.Handler {
 			WriteError(w, http.StatusNotFound, "not found")
 		}
 	})
-}
-
-func relayConfigPayload(cfg RelayConfig) map[string]any {
-	models := cfg.Models
-	if models == nil {
-		models = []string{}
-	}
-	return map[string]any{
-		"base_url":     cfg.BaseURL,
-		"api_key":      maskRelaySecret(cfg.APIKey),
-		"api_key_set":  strings.TrimSpace(cfg.APIKey) != "",
-		"model_prefix": cfg.ModelPrefix,
-		"models":       append([]string(nil), models...),
-	}
-}
-
-func relayPayload(p RelayProvider, cfg RelayConfig) map[string]any {
-	return map[string]any{
-		"ok": true, "provider": p.ID(), "display_name": p.DisplayName(),
-		"configured":  strings.TrimSpace(cfg.BaseURL) != "",
-		"model_count": len(cfg.Models), "capabilities": p.Capabilities(),
-		"config": relayConfigPayload(cfg),
-	}
-}
-
-func handleRelayOverview(w http.ResponseWriter, r *http.Request, p RelayProvider) {
-	if r.Method != http.MethodGet {
-		WriteError(w, http.StatusMethodNotAllowed, "method not allowed")
-		return
-	}
-	WriteJSON(w, http.StatusOK, relayPayload(p, p.ConfigSnapshot()))
-}
-
-func handleRelayConfig(w http.ResponseWriter, r *http.Request, p RelayProvider, deps Deps) {
-	switch r.Method {
-	case http.MethodGet:
-		WriteJSON(w, http.StatusOK, relayPayload(p, p.ConfigSnapshot()))
-		return
-	case http.MethodPatch, http.MethodPut, http.MethodPost:
-	default:
-		WriteError(w, http.StatusMethodNotAllowed, "method not allowed")
-		return
-	}
-	if deps.DB == nil {
-		WriteError(w, http.StatusInternalServerError, "database unavailable")
-		return
-	}
-	var in struct {
-		BaseURL     *string   `json:"base_url"`
-		APIKey      *string   `json:"api_key"`
-		ModelPrefix *string   `json:"model_prefix"`
-		Models      *[]string `json:"models"`
-	}
-	if err := DecodeJSON(r, &in); err != nil {
-		WriteError(w, http.StatusBadRequest, "invalid JSON body")
-		return
-	}
-	cfg := p.ConfigSnapshot()
-	if in.BaseURL != nil {
-		base := strings.TrimRight(strings.TrimSpace(*in.BaseURL), "/")
-		if base != "" && !strings.HasPrefix(base, "http://") && !strings.HasPrefix(base, "https://") {
-			WriteError(w, http.StatusBadRequest, "base_url must start with http:// or https://")
-			return
-		}
-		cfg.BaseURL = base
-	}
-	if in.APIKey != nil {
-		if key := strings.TrimSpace(*in.APIKey); key != "" && key != maskRelaySecret(cfg.APIKey) {
-			cfg.APIKey = key
-		}
-	}
-	if in.ModelPrefix != nil {
-		cfg.ModelPrefix = strings.TrimSpace(*in.ModelPrefix)
-	}
-	if in.Models != nil {
-		cfg.Models = normalizeModels(*in.Models)
-	}
-	cfg.Models = normalizeModels(cfg.Models)
-	if err := saveRelayConfig(r.Context(), deps.DB, p.ID(), cfg, deps.Box); err != nil {
-		WriteError(w, http.StatusInternalServerError, "failed to save config")
-		return
-	}
-	p.ApplyRelayConfig(cfg)
-	WriteJSON(w, http.StatusOK, relayPayload(p, cfg))
 }
 
 func relayQueryRows(db *sql.DB, query string, args ...any) ([]map[string]any, error) {

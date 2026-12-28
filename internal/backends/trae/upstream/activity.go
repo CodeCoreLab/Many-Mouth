@@ -30,19 +30,6 @@ type ActivityOptions struct {
 	AppID          string
 	// TraeClient 为可选 trae_client 字段覆盖；默认按官方观测值 Lite。
 	TraeClient string
-	// AccountID 与 DialogEgressSanitize 用于活动/签到路径按账号隔离设备标识，
-	// 避免导入共享设备时直接发送原始 device.DeviceID。
-	AccountID            string
-	DialogEgressSanitize bool
-}
-
-// isolatedActivityDevice 在对话出站脱敏开启时按账号隔离设备类标识；未开启或缺少账号时原样返回。
-func isolatedActivityDevice(opts ActivityOptions, device *account.DeviceProfile) *account.DeviceProfile {
-	if device == nil || !opts.DialogEgressSanitize || strings.TrimSpace(opts.AccountID) == "" {
-		return device
-	}
-	isolated := account.IsolateDevice(opts.AccountID, *device)
-	return &isolated
 }
 
 // ActivityResult 是上游活动接口返回的统一结构。
@@ -69,7 +56,6 @@ func SanitizeDeviceBrand(value string) string {
 }
 
 func checkinHeaders(opts ActivityOptions, token, deviceID string, device *account.DeviceProfile) map[string]string {
-	device = isolatedActivityDevice(opts, device)
 	appVersion := firstNonEmpty(opts.IDEVersion, DefaultIDEVersion)
 	brand := SanitizeDeviceBrand(CheckinDeviceBrand)
 	devType := "windows"
@@ -106,7 +92,6 @@ func checkinHeaders(opts ActivityOptions, token, deviceID string, device *accoun
 }
 
 func activityHeaders(opts ActivityOptions, token string, device *account.DeviceProfile) map[string]string {
-	device = isolatedActivityDevice(opts, device)
 	version := activityAppVersion(opts, device)
 	h := map[string]string{
 		"Content-Type":  "application/json",
@@ -163,7 +148,6 @@ func paymentHeaders(opts ActivityOptions, token string) map[string]string {
 // 动态抓包：x-app-id、x-ide-version、x-ide-version-code=20261222、x-ss-dp、
 // cache-control: no-store、package-type 与 Electron UA；不默认带 bridge/harness。
 func modeInfoHeaders(opts ActivityOptions, token string, device *account.DeviceProfile) map[string]string {
-	device = isolatedActivityDevice(opts, device)
 	version := activityAppVersion(opts, device)
 	versionCode := strings.TrimSpace(opts.IDEVersionCode)
 	if versionCode == "" {

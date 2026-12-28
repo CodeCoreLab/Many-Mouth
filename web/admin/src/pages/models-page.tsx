@@ -6,7 +6,7 @@ import { apiGet, apiPatch, errorMessage, queryString } from "../lib/api";
 import { useProviderFilter, type ProviderFilterValue } from "../lib/provider-context";
 import { providerInfo } from "../lib/providers";
 import type { AdminModel, MaintenanceStatus, ModelListResponse } from "../lib/types";
-import { formatContext, formatNumber } from "../lib/format";
+import { formatContext, formatMultiplier, formatNumber } from "../lib/format";
 import { cn } from "../lib/cn";
 import { Badge } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
@@ -153,10 +153,10 @@ const ModelRow = memo(function ModelRow({
         {model.max_mode ? <Badge variant="accent">1M</Badge> : "—"}
       </TableCell>
       <TableCell className="text-center tabular-nums">
-        {model.usage_cost ? (
+        {model.usage_cost != null ? (
           <span className="inline-flex items-center justify-center gap-1">
             <span className="-translate-y-[1.5px]">x</span>
-            <span>{formatNumber(model.usage_cost)}</span>
+            <span>{formatMultiplier(model.usage_cost)}</span>
           </span>
         ) : (
           "—"

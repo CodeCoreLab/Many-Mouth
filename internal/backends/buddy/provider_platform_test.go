@@ -1,11 +1,7 @@
 package buddy
 
 import (
-	"context"
 	"encoding/json"
-	"io"
-	"net/http"
-	"net/http/httptest"
 	"reflect"
 	"strings"
 	"testing"
@@ -23,7 +19,7 @@ func clearPlatformEnv(t *testing.T) {
 		"MEDIA_CODE", "DEVICE_NAME", "FALLBACK_IP", "HTTPDNS_TOKEN", "HTTPDNS_BOOTSTRAP_IPS",
 		"TURING_CHANNEL_ID", "TURING_OVERSEA_CHANNEL_ID", "TURING_SERVER_URL",
 		"DEVICE_WAIT_SCENARIO", "DEVICE_WAIT_DEFAULT", "DEVICE_INIT_WAIT", "DEVICE_TOTAL_WAIT",
-		"ENTERPRISE_SKIP_DEVICE_TOKEN", "OPEN_CHAT", "BASE_URL", "API_KEY", "MODELS", "MODEL_PREFIX",
+		"ENTERPRISE_SKIP_DEVICE_TOKEN", "OPEN_CHAT",
 	} {
 		t.Setenv("BUDDY_"+key, "")
 	}
@@ -43,16 +39,8 @@ func TestPlatformConfigFromEnv(t *testing.T) {
 		cfg.DeviceWaitDefault != 3*time.Second || cfg.FallbackIP != account.DefaultFallbackIP {
 		t.Fatalf("unexpected WorkBuddy config: %+v endpoints=%v", cfg, wb.Endpoints())
 	}
-	payload := (&Provider{}).nativeUpstreamPayload()
-	if payload["platform_kind"] != "workbuddy" || payload["auth_type"] != account.DefaultWorkBuddyAuthType ||
-		payload["turing_channel_id"] != account.DefaultWorkBuddyTuringChannelID {
-		t.Fatalf("unexpected WorkBuddy native payload: %v", payload)
-	}
 
 	t.Setenv("BUDDY_PLATFORM", "ide")
-	t.Setenv("BUDDY_QIMEI36", "q-env")
-	t.Setenv("BUDDY_CLICK_ID", "click-env")
-	t.Setenv("BUDDY_DEVICE_NAME", "Env Host")
 	cb := account.NewClient(accountConfigFromEnv(), nil)
 	cfg = cb.Config()
 	if cb.PlatformKind() != account.PlatformCodeBuddy || cfg.Endpoint != account.DefaultCodeBuddyEndpoint ||
@@ -62,95 +50,9 @@ func TestPlatformConfigFromEnv(t *testing.T) {
 		cfg.TuringOverseaChannelID != account.DefaultCodeBuddyTuringOverseaChannelID ||
 		cfg.TuringServerURL != account.DefaultCodeBuddyTuringServerURL ||
 		cfg.DeviceInitWait != 11*time.Second || cfg.DeviceTotalWait != 22*time.Second ||
-		cfg.Qimei36 != "q-env" || cfg.ClickID != "click-env" || cfg.DeviceName != "Env Host" || cfg.FallbackIP != "" ||
+		cfg.Qimei36 != "" || cfg.ClickID != "" || cfg.FallbackIP != "" ||
 		!reflect.DeepEqual(cb.Endpoints(), account.DefaultCodeBuddyEndpoints) {
 		t.Fatalf("unexpected CodeBuddy config: %+v endpoints=%v", cfg, cb.Endpoints())
-	}
-	payload = (&Provider{}).nativeUpstreamPayload()
-	caps, _ := payload["capabilities"].(map[string]any)
-	if payload["platform_kind"] != "codebuddy" || payload["auth_type"] != account.DefaultCodeBuddyAuthType ||
-		payload["turing_channel_id"] != account.DefaultCodeBuddyTuringChannelID ||
-		payload["turing_oversea_channel_id"] != account.DefaultCodeBuddyTuringOverseaChannelID ||
-		payload["qimei36_set"] != true || caps["model_count"] != 36 || caps["tool_count"] != 47 ||
-		caps["enterprise_skip_device_token"] != true {
-		t.Fatalf("unexpected CodeBuddy native payload: %v", payload)
-	}
-
-	// CODEBUDDY_QIMEI36 是官方环境变量名，可回退作为 qimei36 来源。
-	t.Setenv("BUDDY_QIMEI36", "")
-	t.Setenv("CODEBUDDY_QIMEI36", "q-cb-env")
-	if got := accountConfigFromEnv().Qimei36; got != "q-cb-env" {
-		t.Fatalf("CODEBUDDY_QIMEI36 fallback=%q", got)
-	}
-}
-
-// TestProviderCodeBuddyRelayPathAndModels 覆盖 CodeBuddy 平台：中转路径 /v2/chat/completions，目录不套 WorkBuddy 静态表。
-func TestProviderCodeBuddyRelayPathAndModels(t *testing.T) {
-	clearPlatformEnv(t)
-	var gotPath string
-	var gotBody map[string]any
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotPath = r.URL.Path
-		_ = json.NewDecoder(r.Body).Decode(&gotBody)
-		w.Header().Set("Content-Type", "text/event-stream")
-		_, _ = io.WriteString(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n")
-	}))
-	t.Cleanup(srv.Close)
-	t.Setenv("BUDDY_PLATFORM", "ide")
-	t.Setenv("BUDDY_BASE_URL", srv.URL)
-	t.Setenv("BUDDY_API_KEY", "key-cb")
-	t.Setenv("BUDDY_MODELS", "cb-model-a,cb-model-b")
-	p := New(nil, nil)
-
-	models, err := p.Models(context.Background())
-	if err != nil || len(models) != 2 || models[0].ID != "cb-model-a" || models[1].ID != "cb-model-b" {
-		t.Fatalf("CodeBuddy catalog must not reuse WorkBuddy models: %+v (%v)", models, err)
-	}
-	stream, err := p.OpenChat(context.Background(), &model.ChatRequest{
-		Model: "cb-model-a", Stream: true, ReasoningEffort: "none",
-		Messages: []model.Message{{Role: model.RoleUser, Content: []model.ContentPart{{Type: "text", Text: "hi"}}}},
-	}, nil)
-	if err != nil {
-		t.Fatalf("OpenChat: %v", err)
-	}
-	defer stream.Close()
-	for {
-		_, err := stream.Next(context.Background())
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			t.Fatalf("Next: %v", err)
-		}
-	}
-	if gotPath != "/v2/chat/completions" {
-		t.Fatalf("CodeBuddy relay path=%q, want /v2/chat/completions", gotPath)
-	}
-	if gotBody["cache_retention"] != "long" || gotBody["reasoning_effort"] != "none" || gotBody["reasoning_summary"] != "auto" ||
-		gotBody["verbosity"] != "high" || gotBody["max_tokens"] != float64(64000) || gotBody["temperature"] != 0.9 ||
-		gotBody["extra_vars"] == nil {
-		t.Fatalf("unexpected relay body: %v", gotBody)
-	}
-	if msgs, _ := gotBody["messages"].([]any); len(msgs) != 1 {
-		t.Fatalf("unexpected messages: %v", gotBody["messages"])
-	}
-	if so, _ := gotBody["stream_options"].(map[string]any); so["include_usage"] != true {
-		t.Fatalf("stream_options.include_usage must be true: %v", gotBody)
-	}
-	vars, _ := gotBody["extra_vars"].(map[string]any)
-	harness, _ := vars["harnessMetadata"].(string)
-	if vars["initiator"] != "user" || vars["interactionType"] != "prompt" || !strings.Contains(harness, `"harnessVersion":"2.191.3"`) {
-		t.Fatalf("unexpected CodeBuddy extra_vars: %v", vars)
-	}
-
-	if got := relayChatURL("https://copilot.tencent.com", account.PlatformCodeBuddy); got != "https://copilot.tencent.com/v2/chat/completions" {
-		t.Fatalf("relayChatURL codebuddy=%q", got)
-	}
-	if got := relayChatURL("https://copilot.tencent.com/v2", account.PlatformCodeBuddy); got != "https://copilot.tencent.com/v2/chat/completions" {
-		t.Fatalf("relayChatURL codebuddy /v2=%q", got)
-	}
-	if got := relayChatURL("https://mirror.example.invalid/v1", account.PlatformWorkBuddy); got != "https://mirror.example.invalid/v1/chat/completions" {
-		t.Fatalf("relayChatURL workbuddy=%q", got)
 	}
 }
 

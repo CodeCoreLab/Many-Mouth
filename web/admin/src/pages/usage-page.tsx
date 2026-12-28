@@ -1,4 +1,4 @@
-﻿import { memo, useEffect, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
+﻿import { memo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Activity, Boxes, Gauge, KeyRound, Users } from "lucide-react";
 import {
@@ -19,6 +19,16 @@ import {
   formatChartTokens,
   formatUsageTooltip,
 } from "../lib/chart";
+import {
+  ChartSwap,
+  morphXAxisProps,
+  niceTicks,
+  useEntranceChart,
+  useFadedValue,
+  useMeasuredWidth,
+  useRangeMorphData,
+  type XMorph,
+} from "../lib/chart-motion";
 import { PROVIDERS, providerInfo } from "../lib/providers";
 import { cn } from "../lib/cn";
 import { formatNumber, formatTokenCount } from "../lib/format";
@@ -119,6 +129,13 @@ type UsageOverview = {
   by_model: UsageRow[];
 };
 
+type UsageLive = UsageOverview["live"];
+
+type UsageLiveResponse = {
+  ok: boolean;
+  live: UsageLive;
+};
+
 const RANK_RANGE_OPTIONS = [
   { value: "day", label: "今日" },
   { value: "week", label: "本周" },
@@ -166,98 +183,9 @@ function BackendSelect({
 const EMPTY_TREND_POINTS: TrendPoint[] = [];
 const EMPTY_USAGE_ROWS: UsageRow[] = [];
 const EMPTY_PER_MINUTE: number[] = [];
+// 区间变形时参与插值的数值字段（requests 轴隐藏，但同样需要跟随变形）。
+const TREND_KEYS = ["tokens", "credits", "requests"] as const;
 
-/** 与仪表盘一致：每次切换区间都重播一次入场动画，动画期间冻结该区间数据。 */
-function useEntranceChart<T>(
-  data: T,
-  ready: boolean,
-  trigger: string,
-  duration = 1200,
-): { data: T; active: boolean } {
-  const [anim, setAnim] = useState<{ trigger: string | null; snapshot: T | null; playing: boolean }>({
-    trigger: null,
-    snapshot: null,
-    playing: false,
-  });
-  const active = ready && (anim.playing || anim.trigger !== trigger);
-  const shown = anim.trigger === trigger ? (anim.snapshot ?? data) : data;
-
-  useEffect(() => {
-    if (!active) return undefined;
-    setAnim({ trigger, snapshot: data, playing: true });
-    const timer = window.setTimeout(() => {
-      setAnim({ trigger, snapshot: null, playing: false });
-    }, duration + 500);
-    return () => window.clearTimeout(timer);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [active, trigger, duration]);
-
-  return { data: shown, active };
-}
-
-/** 区间切换淡出淡入：先淡出 87ms，应用新区间后再淡入 87ms。 */
-function useFadedValue<T>(value: T, half = 87) {
-  const [shown, setShown] = useState(value);
-  const [fading, setFading] = useState(false);
-  const shownRef = useRef(shown);
-  shownRef.current = shown;
-
-  useEffect(() => {
-    if (shownRef.current === value) {
-      setFading(false);
-      return undefined;
-    }
-    setFading(true);
-    const timer = window.setTimeout(() => {
-      setShown(value);
-      setFading(false);
-    }, half);
-    return () => window.clearTimeout(timer);
-  }, [value, half]);
-
-  return { shown, fading };
-}
-
-function fadeClass(fading: boolean) {
-  return `transition-opacity duration-[87ms] ${
-    fading ? "pointer-events-none opacity-0" : "opacity-100"
-  }`;
-}
-
-/** 首屏加载：骨架淡出 87ms 后交棒给内容，与仪表盘一致。 */
-function ChartSwap({
-  loading,
-  skeleton,
-  children,
-}: {
-  loading: boolean;
-  skeleton: ReactNode;
-  children: ReactNode;
-}) {
-  const [phase, setPhase] = useState<"load" | "out" | "ready">(
-    loading ? "load" : "ready",
-  );
-
-  useEffect(() => {
-    if (loading) {
-      setPhase("load");
-      return;
-    }
-    setPhase((prev) => (prev === "load" ? "out" : prev));
-  }, [loading]);
-
-  useEffect(() => {
-    if (phase !== "out") return undefined;
-    const timer = window.setTimeout(() => setPhase("ready"), 87);
-    return () => window.clearTimeout(timer);
-  }, [phase]);
-
-  return (
-    <div className={fadeClass(phase === "out")}>
-      {phase === "ready" ? children : skeleton}
-    </div>
-  );
-}
 
 const RequestRateCard = memo(function RequestRateCard({
   perMinute,
@@ -374,6 +302,114 @@ const RequestRateCard = memo(function RequestRateCard({
   );
 });
 
+const BackendTrendChart = memo(function BackendTrendChart({
+  data,
+  active,
+  chartKey,
+  showDots,
+  tokensMax,
+  creditsMax,
+  xMorph,
+  themeColor,
+}: {
+  data: TrendPoint[];
+  active: boolean;
+  chartKey: string;
+  showDots: boolean;
+  tokensMax: number;
+  creditsMax: number;
+  xMorph: XMorph | null;
+  themeColor: string;
+}) {
+  const [wrapRef, width] = useMeasuredWidth<HTMLDivElement>();
+  const tokensDomain: [number, number] | undefined = tokensMax > 0 ? [0, tokensMax] : undefined;
+  const creditsDomain: [number, number] | undefined = creditsMax > 0 ? [0, creditsMax] : undefined;
+  const tokensTicks = tokensMax > 0 ? niceTicks(tokensMax) : undefined;
+  const creditsTicks = creditsMax > 0 ? niceTicks(creditsMax) : undefined;
+  const labels = data.map((item) => item.label);
+  const axisWidth = Math.max(0, width - 100);
+  return (
+    <div ref={wrapRef} className="h-56 w-full">
+      <ResponsiveContainer width="100%" height="100%">
+        <LineChart
+          key={chartKey}
+          data={data}
+          margin={{ top: 8, right: 8, left: -8, bottom: 0 }}
+        >
+          <CartesianGrid strokeDasharray="3 3" stroke="rgb(var(--color-border))" vertical={false} />
+          <XAxis
+            dataKey="label"
+            tickLine={false}
+            axisLine={false}
+            interval={0}
+            {...morphXAxisProps(labels, xMorph, axisWidth)}
+          />
+          <YAxis
+            yAxisId="tokens"
+            tick={CHART_TICK_STYLE}
+            tickLine={false}
+            axisLine={false}
+            tickFormatter={formatChartTokens}
+            width={56}
+            domain={tokensDomain}
+            ticks={tokensTicks}
+          />
+          <YAxis
+            yAxisId="credits"
+            orientation="right"
+            tick={CHART_TICK_STYLE}
+            tickLine={false}
+            axisLine={false}
+            width={44}
+            domain={creditsDomain}
+            ticks={creditsTicks}
+          />
+          <YAxis yAxisId="requests" orientation="right" hide />
+          <ChartTooltip
+            contentStyle={CHART_TOOLTIP_CONTENT_STYLE}
+            labelStyle={CHART_TOOLTIP_LABEL_STYLE}
+            itemStyle={CHART_TOOLTIP_ITEM_STYLE}
+            formatter={formatUsageTooltip}
+          />
+          <Line
+            yAxisId="tokens"
+            type="monotone"
+            dataKey="tokens"
+            name="Token"
+            stroke="rgb(var(--color-warning))"
+            strokeWidth={2}
+            dot={showDots}
+            isAnimationActive={active}
+            animationDuration={1200}
+          />
+          <Line
+            yAxisId="credits"
+            type="monotone"
+            dataKey="credits"
+            name="积分"
+            stroke={themeColor}
+            strokeWidth={2}
+            dot={showDots}
+            isAnimationActive={active}
+            animationDuration={1200}
+          />
+          <Line
+            yAxisId="requests"
+            type="monotone"
+            dataKey="requests"
+            name="调用次数"
+            stroke="rgb(var(--color-ink))"
+            strokeWidth={2}
+            dot={showDots}
+            isAnimationActive={active}
+            animationDuration={1200}
+          />
+        </LineChart>
+      </ResponsiveContainer>
+    </div>
+  );
+});
+
 const BackendTrendSection = memo(function BackendTrendSection({
   backend,
   range,
@@ -388,12 +424,26 @@ const BackendTrendSection = memo(function BackendTrendSection({
       apiGet<UsageTrend>(
         `/usage/trend${queryString({ range, provider: backend })}`,
       ),
+    placeholderData: (previous) => previous,
     refetchInterval: 15_000,
     staleTime: 0,
   });
   const series = query.data?.series ?? EMPTY_TREND_POINTS;
   const totals = query.data?.totals;
-  const animateTrend = useEntranceChart(series, series.length > 0, `${range}:${backend}`);
+  // 与仪表盘使用趋势一致：区间切换用逐帧变形过渡曲线，入场动画只在首次加载时播放。
+  const trendMorph = useRangeMorphData(
+    series,
+    range,
+    query.isPlaceholderData,
+    TREND_KEYS,
+    "label",
+  );
+  const morphSeries = trendMorph.data;
+  const animateTrend = useEntranceChart(
+    morphSeries,
+    !query.isPlaceholderData && morphSeries.length > 0,
+    backend,
+  );
   return (
     <div className="flex flex-col gap-3">
       <div className="flex items-center gap-2">
@@ -421,79 +471,16 @@ const BackendTrendSection = memo(function BackendTrendSection({
               </div>
             ))}
           </div>
-          <div className="h-56 w-full">
-            <ResponsiveContainer width="100%" height="100%">
-              <LineChart
-                key={`${range}-${backend}`}
-                data={animateTrend.data}
-                margin={{ top: 8, right: 8, left: -8, bottom: 0 }}
-              >
-                <CartesianGrid strokeDasharray="3 3" stroke="rgb(var(--color-border))" vertical={false} />
-                <XAxis
-                  dataKey="label"
-                  tick={CHART_TICK_STYLE}
-                  tickLine={false}
-                  axisLine={false}
-                />
-                <YAxis
-                  yAxisId="tokens"
-                  tick={CHART_TICK_STYLE}
-                  tickLine={false}
-                  axisLine={false}
-                  tickFormatter={formatChartTokens}
-                  width={56}
-                />
-                <YAxis
-                  yAxisId="credits"
-                  orientation="right"
-                  tick={CHART_TICK_STYLE}
-                  tickLine={false}
-                  axisLine={false}
-                  width={44}
-                />
-                <YAxis yAxisId="requests" orientation="right" hide />
-                <ChartTooltip
-                  contentStyle={CHART_TOOLTIP_CONTENT_STYLE}
-                  labelStyle={CHART_TOOLTIP_LABEL_STYLE}
-                  itemStyle={CHART_TOOLTIP_ITEM_STYLE}
-                  formatter={formatUsageTooltip}
-                />
-                <Line
-                  yAxisId="tokens"
-                  type="monotone"
-                  dataKey="tokens"
-                  name="Token"
-                  stroke="rgb(var(--color-warning))"
-                  strokeWidth={2}
-                  dot={series.length <= 2}
-                  isAnimationActive={animateTrend.active}
-                  animationDuration={1200}
-                />
-                <Line
-                  yAxisId="credits"
-                  type="monotone"
-                  dataKey="credits"
-                  name="积分"
-                  stroke={info.themeColor}
-                  strokeWidth={2}
-                  dot={series.length <= 2}
-                  isAnimationActive={animateTrend.active}
-                  animationDuration={1200}
-                />
-                <Line
-                  yAxisId="requests"
-                  type="monotone"
-                  dataKey="requests"
-                  name="调用次数"
-                  stroke="rgb(var(--color-ink))"
-                  strokeWidth={2}
-                  dot={series.length <= 2}
-                  isAnimationActive={animateTrend.active}
-                  animationDuration={1200}
-                />
-              </LineChart>
-            </ResponsiveContainer>
-          </div>
+          <BackendTrendChart
+            data={animateTrend.data}
+            active={animateTrend.active}
+            chartKey={backend}
+            showDots={morphSeries.length <= 2}
+            tokensMax={trendMorph.limits.tokens ?? 0}
+            creditsMax={trendMorph.limits.credits ?? 0}
+            xMorph={trendMorph.xMorph}
+            themeColor={info.themeColor}
+          />
           <div className="mt-3 flex flex-wrap gap-x-6 gap-y-1 border-t border-border/70 pt-3 text-xs text-muted">
             <span>
               输入 Token{" "}
@@ -552,7 +539,6 @@ const TrendCard = memo(function TrendCard({
           options={TREND_RANGE_OPTIONS}
         />
       }
-      contentClassName={fadeClass(trendFade.fading)}
     >
       <div className="flex flex-col gap-6">
         {PROVIDERS.map((item) => (
@@ -655,13 +641,24 @@ function TraeUsagePage() {
       apiGet<UsageOverview>(
         `/usage/overview${queryString({ period, range: rankRange, provider: rankProvider })}`,
       ),
-    refetchInterval: 10_000,
+    // 明细数据量大，降低刷新频率；顶部实时指标走 /usage/live 单独轮询。
+    refetchInterval: 60_000,
+    staleTime: 0,
+  });
+  const liveQuery = useQuery({
+    queryKey: ["admin", "usage", "live", period, rankProvider],
+    queryFn: () =>
+      apiGet<UsageLiveResponse>(
+        `/usage/live${queryString({ period, provider: rankProvider })}`,
+      ),
+    refetchInterval: 500,
     staleTime: 0,
   });
   const data = query.data;
-  const loading = query.isLoading;
+  const live = liveQuery.data?.live ?? data?.live;
+  const liveLoading = liveQuery.isLoading && !live;
   const liveOf = (id: string): LiveProvider =>
-    data?.live.by_provider?.[id] ?? { active: 0, limit: 0, accounts: 0, models: 0, avg_tokens_per_second: 0 };
+    live?.by_provider?.[id] ?? { active: 0, limit: 0, accounts: 0, models: 0, avg_tokens_per_second: 0 };
   const liveLine = (metric: (item: LiveProvider) => string) =>
     PROVIDERS.map((item) => `${item.label} ${metric(liveOf(item.id))}`).join(" · ");
 
@@ -683,13 +680,13 @@ function TraeUsagePage() {
           <StatCard
             label="并发占用"
             value={
-              loading ? (
+              liveLoading ? (
                 "—"
               ) : (
                 <>
-                  <RollingNumber value={data?.live.concurrency.active ?? 0} format={formatNumber} />
+                  <RollingNumber value={live?.concurrency.active ?? 0} format={formatNumber} />
                   {" / "}
-                  <RollingNumber value={data?.live.concurrency.limit ?? 0} format={formatNumber} />
+                  <RollingNumber value={live?.concurrency.limit ?? 0} format={formatNumber} />
                 </>
               )
             }
@@ -702,17 +699,17 @@ function TraeUsagePage() {
               </span>
             }
             icon={<Activity className="h-4 w-4" />}
-            loading={loading}
+            loading={liveLoading}
             tone="accent"
           />
           <StatCard
             label="平均 Token/s"
             value={
-              loading ? (
+              liveLoading ? (
                 "—"
               ) : (
                 <RollingNumber
-                  value={data?.live.avg_tokens_per_second ?? 0}
+                  value={live?.avg_tokens_per_second ?? 0}
                   format={formatNumber}
                 />
               )
@@ -726,16 +723,16 @@ function TraeUsagePage() {
               </span>
             }
             icon={<Gauge className="h-4 w-4" />}
-            loading={loading}
+            loading={liveLoading}
             tone="success"
           />
           <StatCard
             label="在途账号数"
             value={
-              loading ? (
+              liveLoading ? (
                 "—"
               ) : (
-                <RollingNumber value={data?.live.concurrency.accounts ?? 0} format={formatNumber} />
+                <RollingNumber value={live?.concurrency.accounts ?? 0} format={formatNumber} />
               )
             }
             hint={
@@ -747,16 +744,16 @@ function TraeUsagePage() {
               </span>
             }
             icon={<Users className="h-4 w-4" />}
-            loading={loading}
+            loading={liveLoading}
             tone="accent"
           />
           <StatCard
             label="在途模型数"
             value={
-              loading ? (
+              liveLoading ? (
                 "—"
               ) : (
-                <RollingNumber value={data?.live.concurrency.models ?? 0} format={formatNumber} />
+                <RollingNumber value={live?.concurrency.models ?? 0} format={formatNumber} />
               )
             }
             hint={
@@ -768,11 +765,11 @@ function TraeUsagePage() {
               </span>
             }
             icon={<Boxes className="h-4 w-4" />}
-            loading={loading}
+            loading={liveLoading}
             tone="success"
           />
         </div>
-        {loading || !data ? (
+        {liveLoading || !live ? (
           <div className="flex h-full min-h-[220px] flex-col justify-center rounded-card border border-border bg-card px-5 py-4 shadow-soft">
             <Skeleton className="h-4 w-24" />
             <Skeleton className="mt-3 h-3 w-40" />
@@ -780,11 +777,11 @@ function TraeUsagePage() {
           </div>
         ) : (
           <RequestRateCard
-            perMinute={data.live.request_rate.per_minute ?? EMPTY_PER_MINUTE}
-            todayAvg={data.live.request_rate.today_avg ?? 0}
-            todayPeak={data.live.request_rate.today_peak ?? 0}
-            maxPeak={data.live.request_rate.max_peak ?? 0}
-            minPeak={data.live.request_rate.min_peak ?? 0}
+            perMinute={live.request_rate.per_minute ?? EMPTY_PER_MINUTE}
+            todayAvg={live.request_rate.today_avg ?? 0}
+            todayPeak={live.request_rate.today_peak ?? 0}
+            maxPeak={live.request_rate.max_peak ?? 0}
+            minPeak={live.request_rate.min_peak ?? 0}
           />
         )}
       </div>

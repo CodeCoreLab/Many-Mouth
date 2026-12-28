@@ -603,11 +603,9 @@ export function XhxCheckinDialog({
                     {localPools.length + 1 - excludedPoolNames.length}/{localPools.length + 1} 已启用
                   </span>
                 </Button>
-                {excludedPoolNames.length > 0 ? (
-                  <p className="text-xs text-muted">已排除：{excludedPoolNames.join("、")}</p>
-                ) : (
+                {excludedPoolNames.length === 0 ? (
                   <p className="text-xs text-muted">未分组与全部账号均参与自动签到。</p>
-                )}
+                ) : null}
               </div>
               {autoMessage ? <p className="text-xs text-danger">{autoMessage}</p> : null}
               <div className="space-y-1 text-xs text-muted">

@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	neturl "net/url"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -14,6 +16,9 @@ const (
 	updateAPIURL    = "https://api.github.com/repos/" + updateRepo + "/releases/latest"
 	updateUserAgent = "Many-Mouth-Setup"
 	updateCheckTTL  = 60 * time.Second
+	// 自动检查更新固定每小时请求一次 GitHub。
+	updateAutoCheckInterval = time.Hour
+	updateAutoCheckDelay    = 5 * time.Second
 )
 
 const (
@@ -24,18 +29,40 @@ const (
 	updateTimeout   = "timeout"
 )
 
-type releaseAsset struct {
-	Name               string `json:"name"`
-	BrowserDownloadURL string `json:"browser_download_url"`
+type releaseInfo struct {
+	TagName string `json:"tag_name"`
 }
 
-type releaseInfo struct {
-	TagName string         `json:"tag_name"`
-	Assets  []releaseAsset `json:"assets"`
-}
+// updateHTTPClient 复用同一连接池请求 GitHub Release API。
+var updateHTTPClient = &http.Client{Timeout: updateCheckTTL}
 
 // startUpdateCheck 托盘菜单「检查更新」：异步请求 GitHub 最新 Release，结果供菜单展示。
 func (a *App) startUpdateCheck() {
+	go a.runUpdateCheck(false)
+}
+
+var updateAutoOnce sync.Once
+
+// startAutoUpdateCheck 启动每小时自动检查更新：发现新版本时弹 Windows 系统通知。
+// 托盘宿主随网关启动后调用一次。
+func (a *App) startAutoUpdateCheck() {
+	updateAutoOnce.Do(func() {
+		go func() {
+			// 启动后稍等再查，避开启动流程。
+			time.Sleep(updateAutoCheckDelay)
+			a.runUpdateCheck(true)
+			ticker := time.NewTicker(updateAutoCheckInterval)
+			defer ticker.Stop()
+			for range ticker.C {
+				a.runUpdateCheck(true)
+			}
+		}()
+	})
+}
+
+// runUpdateCheck 请求 GitHub 最新 Release 并更新菜单状态；auto 为 true 且发现新版本时
+// 每次都会弹 Windows 通知。
+func (a *App) runUpdateCheck(auto bool) {
 	a.updateMu.Lock()
 	if a.updateState == updateChecking {
 		a.updateMu.Unlock()
@@ -45,14 +72,15 @@ func (a *App) startUpdateCheck() {
 	a.updateURL = ""
 	a.updateMu.Unlock()
 
-	current := a.version
-	go func() {
-		state, url := fetchLatestInstaller(current)
-		a.updateMu.Lock()
-		a.updateState = state
-		a.updateURL = url
-		a.updateMu.Unlock()
-	}()
+	state, url := fetchLatestInstaller(a.version)
+
+	a.updateMu.Lock()
+	a.updateState = state
+	a.updateURL = url
+	a.updateMu.Unlock()
+	if auto && state == updateAvailable && url != "" {
+		notifyUpdateAvailable()
+	}
 }
 
 func fetchLatestInstaller(current string) (state, url string) {
@@ -64,8 +92,7 @@ func fetchLatestInstaller(current string) (state, url string) {
 	}
 	req.Header.Set("User-Agent", updateUserAgent)
 	req.Header.Set("Accept", "application/vnd.github+json")
-	client := &http.Client{Timeout: updateCheckTTL}
-	resp, err := client.Do(req)
+	resp, err := updateHTTPClient.Do(req)
 	if err != nil {
 		return updateTimeout, ""
 	}
@@ -84,25 +111,8 @@ func fetchLatestInstaller(current string) (state, url string) {
 	if tag == "" || !versionNewer(tag, current) {
 		return updateUpToDate, ""
 	}
-	assetURL := pickInstallerAsset(rel.Assets)
-	if assetURL == "" {
-		return updateTimeout, ""
-	}
-	return updateAvailable, assetURL
-}
-
-func pickInstallerAsset(assets []releaseAsset) string {
-	for _, asset := range assets {
-		if strings.EqualFold(asset.Name, setupExeName) && asset.BrowserDownloadURL != "" {
-			return asset.BrowserDownloadURL
-		}
-	}
-	for _, asset := range assets {
-		if strings.HasSuffix(strings.ToLower(asset.Name), ".exe") && asset.BrowserDownloadURL != "" {
-			return asset.BrowserDownloadURL
-		}
-	}
-	return ""
+	// 所有更新跳转统一打开 Release 页面（具体版本页）。
+	return updateAvailable, "https://github.com/" + updateRepo + "/releases/tag/" + neturl.PathEscape(tag)
 }
 
 func parseVersionParts(v string) []int {

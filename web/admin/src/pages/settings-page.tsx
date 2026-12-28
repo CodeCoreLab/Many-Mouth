@@ -13,7 +13,7 @@ import {
   errorMessage,
   queryString,
 } from "../lib/api";
-import { PROVIDERS, type ProviderId } from "../lib/providers";
+import { PROVIDERS, providerInfo, type ProviderId } from "../lib/providers";
 import type {
   AdminSettings,
   InstanceInfo,
@@ -31,10 +31,12 @@ import {
   Dialog,
   DialogContent,
   DialogDescription,
+  DialogFooter,
   DialogHeader,
   DialogTitle,
 } from "../components/ui/dialog";
 import { PageHeader, SectionCard } from "../components/patterns";
+import { FingerprintRulesCard } from "../components/patterns/fingerprint-rules-dialog";
 import { FormField, SelectField } from "../components/ui/form-field";
 import { IconAction } from "../components/ui/icon-action";
 import { Input } from "../components/ui/input";
@@ -139,12 +141,9 @@ const BOOLEAN_KEYS = [
   "native_tools",
   "strict_tool_args",
   "reasoning_as_content",
-  "native_early_tool_header",
   "prewarm_catalogs",
   "native_v5",
   "native_v5_followup_continue",
-  "native_v5_carry_history",
-  "native_v5_skip_compaction",
   "prefer_expiring_credits",
   "refresh_device_info",
 ] as const;
@@ -159,6 +158,9 @@ const TRAE_NUMERIC_KEYS = [
   "token_refresh_margin_hours",
   "default_concurrency",
   "account_cooldown",
+  "credit_exhausted_cooldown_trae",
+  "credit_exhausted_cooldown_xhx",
+  "credit_exhausted_cooldown_buddy",
   "account_failover_limit",
   "first_token_timeout",
   "min_account_credits",
@@ -241,6 +243,79 @@ function UpdateNotes({ notes }: { notes: string }) {
   );
 }
 
+type GitHubTokenStatus = { ok: boolean; configured: boolean };
+
+function GitHubTokenDialog({
+  open,
+  onOpenChange,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+}) {
+  const queryClient = useQueryClient();
+  const [token, setToken] = useState("");
+  const tokenQuery = useQuery({
+    queryKey: ["admin", "update", "token"],
+    queryFn: () => apiGet<GitHubTokenStatus>("/update/token"),
+    enabled: open,
+    staleTime: 0,
+  });
+  const configured = Boolean(tokenQuery.data?.configured);
+
+  useEffect(() => {
+    if (open) setToken("");
+  }, [open]);
+
+  const save = useMutation({
+    mutationFn: () =>
+      apiPost<GitHubTokenStatus>("/update/token", { token: token.trim() }),
+    onSuccess: (data) => {
+      toast.success(data.configured ? "GitHub Token 已保存" : "GitHub Token 已清除");
+      queryClient.invalidateQueries({ queryKey: ["admin", "update", "token"] });
+      queryClient.invalidateQueries({ queryKey: ["admin", "update"] });
+      onOpenChange(false);
+    },
+    onError: (error) => toast.error(errorMessage(error, "保存失败")),
+  });
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>GitHub Token</DialogTitle>
+          <DialogDescription>
+            检查更新时附带 GitHub Token，避免匿名访问 GitHub API 触发 403 限流。Token 只保存在本地，留空保存可清除。
+          </DialogDescription>
+        </DialogHeader>
+        <div className="flex flex-col gap-1.5">
+          <Label htmlFor="github-token">Personal Access Token</Label>
+          <Input
+            id="github-token"
+            type="password"
+            autoComplete="off"
+            value={token}
+            onChange={(event) => setToken(event.target.value)}
+            placeholder={configured ? "已配置，输入新 Token 可替换" : "ghp_...（留空保存可清除）"}
+          />
+          <p className="text-xs text-muted">
+            {configured
+              ? "当前已配置 Token"
+              : "当前未配置 Token，匿名访问可能被 GitHub 限流"}
+          </p>
+        </div>
+        <DialogFooter>
+          <Button variant="outline" onClick={() => onOpenChange(false)}>
+            取消
+          </Button>
+          <Button disabled={save.isPending} onClick={() => save.mutate()}>
+            {save.isPending ? "保存中…" : "保存"}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
 type BuddySettingsData = {
   settings?: Record<string, unknown>;
   native?: Record<string, unknown>;
@@ -262,16 +337,6 @@ function normalizeBuddyPlatform(raw: unknown): string {
 function textListValue(raw: unknown): string {
   if (Array.isArray(raw)) return raw.map((item) => String(item)).join(", ");
   return raw === undefined || raw === null ? "" : String(raw);
-}
-
-function formatNativeValue(value: unknown): string | null {
-  if (value === undefined || value === null || value === "") return null;
-  if (typeof value === "boolean") return value ? "是" : "否";
-  if (Array.isArray(value)) {
-    return value.length ? value.map((item) => String(item)).join("、") : null;
-  }
-  if (typeof value === "object") return JSON.stringify(value);
-  return String(value);
 }
 
 const DURATION_SECONDS = { s: 1, min: 60, h: 3600 } as const;
@@ -302,10 +367,6 @@ const BUDDY_NUMBER_RANGES: Record<string, readonly [number, number]> = {
   account_stagger_seconds: [0, 600],
   account_jitter_seconds: [0, 3600],
   schedule_jitter_minutes: [0, 180],
-  device_wait_scenario: [0, 3600],
-  device_wait_default: [0, 3600],
-  device_init_wait: [0, 3600],
-  device_total_wait: [0, 3600],
 };
 
 // Buddy 设置卡片共用同一份查询与自动保存逻辑，避免各卡片重复请求 /buddy/settings。
@@ -334,25 +395,7 @@ function useBuddySettingsEditor(onSavingChange?: (saving: boolean) => void) {
       min_account_credits: settings.min_account_credits ?? 100,
       session_credit_share: settings.session_credit_share ?? 50,
       account_min_interval: settings.account_min_interval ?? 1,
-      qimei36: settings.qimei36 ?? "",
-      click_id: settings.click_id ?? "",
-      media_code: settings.media_code ?? "",
-      device_name: settings.device_name ?? "",
-      fallback_ip: settings.fallback_ip ?? "",
-      turing_channel_id: settings.turing_channel_id ?? "",
-      turing_oversea_channel_id: settings.turing_oversea_channel_id ?? "",
-      turing_server_url: settings.turing_server_url ?? "",
-      httpdns_bootstrap_ips: textListValue(settings.httpdns_bootstrap_ips),
-      httpdns_token: "",
       enterprise_skip_device_token: Boolean(settings.enterprise_skip_device_token),
-      auth_type: settings.auth_type ?? "",
-      ide_type: settings.ide_type ?? "",
-      ide_name: settings.ide_name ?? "",
-      product: settings.product ?? "",
-      product_version: settings.product_version ?? "",
-      client_product: settings.client_product ?? "",
-      client_version: settings.client_version ?? "",
-      env_id: settings.env_id ?? "",
       credit_refresh_times: settings.credit_refresh_times ?? "10:00",
       token_refresh_times: settings.token_refresh_times ?? "10:30",
       schedule_jitter_minutes: settings.schedule_jitter_minutes ?? 60,
@@ -362,10 +405,6 @@ function useBuddySettingsEditor(onSavingChange?: (saving: boolean) => void) {
       checkin_auto: Boolean(settings.checkin_auto),
       checkin_auto_time: settings.checkin_auto_time ? String(settings.checkin_auto_time) : "09:00,21:00",
       checkin_ungrouped: settings.checkin_ungrouped ?? true,
-      device_wait_scenario: settings.device_wait_scenario ?? 2,
-      device_wait_default: settings.device_wait_default ?? 3,
-      device_init_wait: settings.device_init_wait ?? 2,
-      device_total_wait: settings.device_total_wait ?? 3,
     });
   }, [query.data]);
   useEffect(
@@ -494,115 +533,6 @@ const BuddyUpstreamCard = memo(function BuddyUpstreamCard({ onSavingChange }: { 
   );
 });
 
-const BuddyNativeUpstreamCard = memo(function BuddyNativeUpstreamCard() {
-  const query = useQuery({
-    queryKey: BUDDY_SETTINGS_QUERY_KEY,
-    queryFn: () => apiGet<BuddySettingsData>("/buddy/settings"),
-    staleTime: 30_000,
-    refetchOnWindowFocus: false,
-  });
-  const native = (query.data?.native ?? {}) as Record<string, unknown>;
-  const capabilities = (native.capabilities ?? {}) as Record<string, unknown>;
-  const endpoints = Array.isArray(native.endpoints) ? (native.endpoints as string[]) : [];
-  const diagnostics: { label: string; value: string }[] = [];
-  const push = (label: string, value: unknown) => {
-    const text = formatNativeValue(value);
-    if (text !== null) diagnostics.push({ label, value: text });
-  };
-  const pushSeconds = (label: string, value: unknown) => {
-    if (typeof value === "number" && Number.isFinite(value)) {
-      diagnostics.push({ label, value: formatUptime(value) });
-    } else {
-      push(label, value);
-    }
-  };
-  push("平台类型", native.platform_kind);
-  push("平台标识", native.platform);
-  push("路径前缀", native.prefix_path);
-  push("认证类型", native.auth_type);
-  push("IDE 类型", native.ide_type);
-  push("IDE 名称", native.ide_name);
-  push("产品标识", native.product);
-  push("产品版本", native.product_version);
-  push("客户端产品", native.client_product);
-  push("客户端版本", native.client_version);
-  push("环境标识", native.env_id);
-  push("User-Agent", native.user_agent);
-  push("IDE 版本", native.ide_version);
-  if (native.qimei36_set !== undefined) {
-    diagnostics.push({ label: "Qimei36", value: native.qimei36_set ? "已设置" : "未设置" });
-  }
-  push("Click ID", native.click_id);
-  push("媒体渠道", native.media_code);
-  push("设备名称", native.device_name);
-  push("兜底 IP", native.fallback_ip);
-  push("Turing 渠道号", native.turing_channel_id);
-  push("Turing 海外渠道号", native.turing_oversea_channel_id);
-  push("Turing 服务地址", native.turing_server_url);
-  push("HTTPDNS 引导 IP", native.httpdns_bootstrap_ips);
-  if (native.httpdns_token_set !== undefined) {
-    diagnostics.push({ label: "HTTPDNS Token", value: native.httpdns_token_set ? "已设置" : "未设置" });
-  }
-  pushSeconds("场景等待预算", native.device_wait_scenario);
-  pushSeconds("默认等待预算", native.device_wait_default);
-  pushSeconds("初始化等待预算", native.device_init_wait);
-  pushSeconds("总等待预算", native.device_total_wait);
-  push(
-    "企业账号跳过设备令牌",
-    native.enterprise_skip_device_token ?? capabilities.enterprise_skip_device_token,
-  );
-  pushSeconds("账号最小调用间隔", native.account_min_interval);
-  push(
-    "模型数量",
-    native.platform_kind === "codebuddy"
-      ? `平台声明 ${capabilities.model_count ?? 36}（未内置目录）`
-      : capabilities.model_count,
-  );
-  push("工具数量", capabilities.tool_count);
-  push("Agent 数量", capabilities.agent_count);
-  push("设备令牌错误码", capabilities.device_token_error_codes);
-  return (
-    <SectionCard title="运行中的原生上游" description="当前进程实际使用的接口、设备与风控信息">
-      <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
-        <InfoTile label="当前接口地址" value={String(native.endpoint || "—")} />
-        <InfoTile
-          label="候选来源"
-          value={endpoints.length ? `${endpoints.length} 个` : "—"}
-        />
-        <InfoTile
-          label="设备令牌"
-          value={
-            native.device_token_set
-              ? native.device_token_unavailable
-                ? `缺失（${String(native.device_token_unavailable)}）`
-                : "已配置"
-              : "未配置"
-          }
-        />
-        <InfoTile
-          label="安装标识"
-          value={String(native.device_id || native.device_id_file || "自动生成")}
-        />
-      </div>
-      {endpoints.length > 1 ? (
-        <p className="mt-3 break-all text-xs text-muted">
-          故障转移顺序：{endpoints.join(" → ")}
-        </p>
-      ) : null}
-      {diagnostics.length ? (
-        <div className="mt-4">
-          <p className="mb-2 text-xs font-medium text-muted">只读诊断</p>
-          <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
-            {diagnostics.map((item) => (
-              <InfoTile key={item.label} label={item.label} value={item.value} wrap />
-            ))}
-          </div>
-        </div>
-      ) : null}
-    </SectionCard>
-  );
-});
-
 const BuddySettingsCard = memo(function BuddySettingsCard({ onSavingChange }: { onSavingChange?: (saving: boolean) => void }) {
   const { values, field } = useBuddySettingsEditor(onSavingChange);
   const maintenanceQuery = useQuery({
@@ -673,73 +603,12 @@ const BuddySettingsCard = memo(function BuddySettingsCard({ onSavingChange }: { 
   );
 });
 
-const BuddyClientIdentityCard = memo(function BuddyClientIdentityCard({ onSavingChange }: { onSavingChange?: (saving: boolean) => void }) {
-  const { values, field } = useBuddySettingsEditor(onSavingChange);
-  return (
-    <SectionCard
-      title="客户端标识（高级）"
-      description="模拟官方客户端身份与版本头；留空使用默认值；修改后需重启"
-    >
-      <div className="grid gap-3 md:grid-cols-2">
-        <TextField
-          label="认证类型"
-          hint="auth_type；留空使用平台默认"
-          value={values.auth_type}
-          onChange={field("auth_type")}
-        />
-        <TextField
-          label="IDE 类型"
-          hint="ide_type；留空使用平台默认"
-          value={values.ide_type}
-          onChange={field("ide_type")}
-        />
-        <TextField
-          label="IDE 名称"
-          hint="ide_name；留空使用平台默认"
-          value={values.ide_name}
-          onChange={field("ide_name")}
-        />
-        <TextField
-          label="产品标识"
-          hint="product；留空使用平台默认"
-          value={values.product}
-          onChange={field("product")}
-        />
-        <TextField
-          label="产品版本"
-          hint="product_version；留空使用平台默认"
-          value={values.product_version}
-          onChange={field("product_version")}
-        />
-        <TextField
-          label="客户端产品"
-          hint="client_product；留空使用平台默认"
-          value={values.client_product}
-          onChange={field("client_product")}
-        />
-        <TextField
-          label="客户端版本"
-          hint="client_version；留空使用平台默认"
-          value={values.client_version}
-          onChange={field("client_version")}
-        />
-        <TextField
-          label="环境标识"
-          hint="env_id；留空使用平台默认"
-          value={values.env_id}
-          onChange={field("env_id")}
-        />
-      </div>
-    </SectionCard>
-  );
-});
-
 const BuddyLimitsCard = memo(function BuddyLimitsCard({ onSavingChange }: { onSavingChange?: (saving: boolean) => void }) {
   const { values, field } = useBuddySettingsEditor(onSavingChange);
   return (
     <SectionCard
       title="并发与限流"
-      description="账号并发、积分阈值、调用间隔与设备令牌等待预算；保存后立即生效；账单按固定 5s 观察 + 10s 轮询估算"
+      description="账号并发、积分阈值与调用间隔；保存后立即生效"
     >
       <div className="grid gap-3 md:grid-cols-2">
         <NumberField
@@ -769,42 +638,6 @@ const BuddyLimitsCard = memo(function BuddyLimitsCard({ onSavingChange }: { onSa
           value={values.account_min_interval}
           onChange={field("account_min_interval")}
         />
-        <DurationField
-          label="场景等待预算"
-          baseUnit="s"
-          unit="s"
-          integerBase={false}
-          hint="令牌签发、刷新、签到场景的设备令牌等待上限（0 ~ 3600 s）"
-          value={values.device_wait_scenario}
-          onChange={field("device_wait_scenario")}
-        />
-        <DurationField
-          label="默认等待预算"
-          baseUnit="s"
-          unit="s"
-          integerBase={false}
-          hint="其余接口的设备令牌等待上限（0 ~ 3600 s）"
-          value={values.device_wait_default}
-          onChange={field("device_wait_default")}
-        />
-        <DurationField
-          label="初始化等待预算"
-          baseUnit="s"
-          unit="s"
-          integerBase={false}
-          hint="Turing SDK 初始化等待上限（0 ~ 3600 s）"
-          value={values.device_init_wait}
-          onChange={field("device_init_wait")}
-        />
-        <DurationField
-          label="总等待预算"
-          baseUnit="s"
-          unit="s"
-          integerBase={false}
-          hint="设备令牌整次获取的总等待上限（0 ~ 3600 s）"
-          value={values.device_total_wait}
-          onChange={field("device_total_wait")}
-        />
       </div>
     </SectionCard>
   );
@@ -831,28 +664,8 @@ const BuddyBehaviorCard = memo(function BuddyBehaviorCard({ onSavingChange }: { 
           onChange={field("enterprise_skip_device_token")}
         />
       </div>
-    </SectionCard>
-  );
-});
-
-const BuddyAdvancedCard = memo(function BuddyAdvancedCard({ onSavingChange }: { onSavingChange?: (saving: boolean) => void }) {
-  const { values, field } = useBuddySettingsEditor(onSavingChange);
-  return (
-    <SectionCard
-      title="设备与风控（高级）"
-      description="可选覆盖；留空使用环境变量或平台默认；修改后需重启"
-    >
-      <div className="grid gap-3 md:grid-cols-2">
-        <TextField label="Qimei36" hint="设备指纹；留空使用环境变量或平台默认" value={values.qimei36} onChange={field("qimei36")} />
-        <TextField label="Click ID" hint="广告点击标识；留空使用环境变量或平台默认" value={values.click_id} onChange={field("click_id")} />
-        <TextField label="媒体渠道" hint="media_code；留空使用环境变量或平台默认" value={values.media_code} onChange={field("media_code")} />
-        <TextField label="设备名称" hint="device_name；留空使用平台默认" value={values.device_name} onChange={field("device_name")} />
-        <TextField label="兜底 IP" hint="fallback_ip；留空使用平台默认" value={values.fallback_ip} onChange={field("fallback_ip")} />
-        <TextField label="Turing 渠道号" hint="turing_channel_id；留空使用平台默认" value={values.turing_channel_id} onChange={field("turing_channel_id")} />
-        <TextField label="Turing 海外渠道号" hint="turing_oversea_channel_id；留空使用平台默认" value={values.turing_oversea_channel_id} onChange={field("turing_oversea_channel_id")} />
-        <TextField label="Turing 服务地址" hint="turing_server_url；留空使用平台默认" value={values.turing_server_url} onChange={field("turing_server_url")} />
-        <TextField label="HTTPDNS 引导 IP" hint="逗号分隔；留空使用环境变量或平台默认" value={values.httpdns_bootstrap_ips} onChange={field("httpdns_bootstrap_ips")} />
-        <TextField label="HTTPDNS Token" hint="只写不读；留空保持原值" value={values.httpdns_token} onChange={field("httpdns_token")} />
+      <div className="mt-3">
+        <FingerprintRulesCard provider="buddy" />
       </div>
     </SectionCard>
   );
@@ -875,8 +688,6 @@ const BuddySettingsPanel = memo(function BuddySettingsPanel({ onSavingChange }: 
         <>
           <BuddyUpstreamCard onSavingChange={onSavingChange} />
           <BuddyBehaviorCard onSavingChange={onSavingChange} />
-          <BuddyClientIdentityCard onSavingChange={onSavingChange} />
-          <BuddyAdvancedCard onSavingChange={onSavingChange} />
         </>
       ) : null}
       {subTab === "accounts" ? <BuddySettingsCard onSavingChange={onSavingChange} /> : null}
@@ -885,7 +696,6 @@ const BuddySettingsPanel = memo(function BuddySettingsPanel({ onSavingChange }: 
         <>
           <RuntimeInfoSection provider="buddy" />
           <ReadonlyConfigSection provider="buddy" />
-          <BuddyNativeUpstreamCard />
         </>
       ) : null}
     </div>
@@ -1060,6 +870,7 @@ const TraeSettingsPanel = memo(function TraeSettingsPanel({ tab, onSavingChange 
   const [newPassword, setNewPassword] = useState("");
   const [passwordPending, setPasswordPending] = useState(false);
   const [job, setJob] = useState<UpdateJob | null>(null);
+  const [githubTokenOpen, setGithubTokenOpen] = useState(false);
   const [traeSub, setTraeSub] = useState<TraeSubTab>("upstream");
   const importInputRef = useRef<HTMLInputElement | null>(null);
   const jobActive = isActiveJob(job);
@@ -1305,8 +1116,7 @@ const TraeSettingsPanel = memo(function TraeSettingsPanel({ tab, onSavingChange 
     if (
       (BOOLEAN_KEYS as readonly string[]).includes(key) ||
       (MODEL_RESPONSE_KEYS as readonly string[]).includes(key) ||
-      key === "fingerprint_clean" ||
-      key === "dialog_egress_sanitize" ||
+      key === "stream_heartbeat_failover" ||
       key === "global_ide" ||
       key === "auto_update"
     ) {
@@ -1410,34 +1220,32 @@ const TraeSettingsPanel = memo(function TraeSettingsPanel({ tab, onSavingChange 
             description="以下为网关全局设置，三端共用；保存后立即生效"
           >
             <div className="grid gap-3 md:grid-cols-2">
-              <ToggleRow
-                label={BOOLEAN_LABELS.fingerprint_clean}
-                hint={BOOLEAN_HINTS.fingerprint_clean}
-                checked={Boolean(values.fingerprint_clean)}
-                onChange={field("fingerprint_clean")}
-              />
-              <ToggleRow
-                label={BOOLEAN_LABELS.dialog_egress_sanitize}
-                hint={BOOLEAN_HINTS.dialog_egress_sanitize}
-                checked={Boolean(values.dialog_egress_sanitize)}
-                onChange={field("dialog_egress_sanitize")}
-              />
               <CommonTokenRefreshSwitches />
+              <ToggleRow
+                label={BOOLEAN_LABELS.stream_heartbeat_failover}
+                hint={BOOLEAN_HINTS.stream_heartbeat_failover}
+                checked={Boolean(values.stream_heartbeat_failover)}
+                onChange={field("stream_heartbeat_failover")}
+              />
+              <NumberField
+                label="最多换号次数"
+                hint="单次请求失败后最多换号重试次数；默认与上限均为账号池账号数 - 1"
+                value={values.account_failover_limit}
+                onChange={field("account_failover_limit")}
+              />
             </div>
           </SectionCard>
 
-          <FingerprintRulesSection enabled={Boolean(values.fingerprint_clean)} />
-
           <SectionCard
             title="账单结算"
-            description="上游未返回账单时按模型倍率估算；结算窗口单位 min，轮询间隔单位 s；仅 Trae / Xhx 生效，Buddy 固定 5s 观察 + 10s 轮询估算"
+            description="上游未返回账单时按模型倍率估算；结算窗口单位 min，轮询间隔单位 s"
           >
             <div className="grid grid-cols-2 gap-3">
               <DurationField
                 label="结算窗口"
                 baseUnit="s"
                 unit="min"
-                hint="原生轮询与文本补查的总等待，超时按估算落账并标 ≈"
+                hint="等待上游账单到账的总时长，超时按估算落账并标 ≈"
                 value={values.billing_window_seconds}
                 onChange={field("billing_window_seconds")}
               />
@@ -1449,6 +1257,28 @@ const TraeSettingsPanel = memo(function TraeSettingsPanel({ tab, onSavingChange 
                 value={values.billing_scan_seconds}
                 onChange={field("billing_scan_seconds")}
               />
+            </div>
+          </SectionCard>
+
+          <SectionCard
+            title="积分用尽冷却"
+            description="账号积分耗尽后的冷却时长，三端分别设置；默认 7 天，保存后立即生效"
+          >
+            <div className="grid gap-3 md:grid-cols-3">
+              {(["trae", "xhx", "buddy"] as const).map((provider) => {
+                const key = `credit_exhausted_cooldown_${provider}`;
+                return (
+                  <DurationField
+                    key={key}
+                    label={providerInfo(provider).label}
+                    baseUnit="s"
+                    unit="h"
+                    hint="默认 7 天（168 小时）"
+                    value={values[key]}
+                    onChange={field(key)}
+                  />
+                );
+              })}
             </div>
           </SectionCard>
         </>
@@ -1659,12 +1489,6 @@ const TraeSettingsPanel = memo(function TraeSettingsPanel({ tab, onSavingChange 
                 hint="账号失败或被限流后，此时长内不接新请求（30 s ~ 24 h）"
                 value={values.account_cooldown}
                 onChange={field("account_cooldown")}
-              />
-              <NumberField
-                label="最多换号次数"
-                hint="单次请求失败后最多换号重试次数，最大为账号数 - 1"
-                value={values.account_failover_limit}
-                onChange={field("account_failover_limit")}
               />
               <DurationField
                 label="首字超时"
@@ -1910,6 +1734,13 @@ const TraeSettingsPanel = memo(function TraeSettingsPanel({ tab, onSavingChange 
                   <Button
                     variant="outline"
                     size="sm"
+                    onClick={() => setGithubTokenOpen(true)}
+                  >
+                    GitHub Token
+                  </Button>
+                  <Button
+                    variant="outline"
+                    size="sm"
                     onClick={() => checkUpdateMutation.mutate()}
                     disabled={
                       checkUpdateMutation.isPending ||
@@ -1999,6 +1830,10 @@ const TraeSettingsPanel = memo(function TraeSettingsPanel({ tab, onSavingChange 
             ) : null}
           </SectionCard>
           </div>
+          <GitHubTokenDialog
+            open={githubTokenOpen}
+            onOpenChange={setGithubTokenOpen}
+          />
           <SectionCard
             title="请求限制"
             description="限制请求体、工具输出和历史上下文大小"
@@ -2012,7 +1847,7 @@ const TraeSettingsPanel = memo(function TraeSettingsPanel({ tab, onSavingChange 
               />
               <NumberField
                 label="工具结果最大字符"
-                hint="仅文本通道；原生通道固定 1.9 万字符"
+                hint="工具返回内容超过此长度时会被截断"
                 value={values.tool_result_max_chars}
                 onChange={field("tool_result_max_chars")}
               />
@@ -2554,282 +2389,9 @@ const XhxSettingsPanel = memo(function XhxSettingsPanel({ onSavingChange }: { on
   );
 });
 
-// 请求指纹清洗：rule.builtin 区分内置规则和自定义追加的规则
-type FingerprintRule = {
-  source: string;
-  target: string;
-  disabled: boolean;
-  builtin: boolean;
-};
-
-type FingerprintRulesResponse = {
-  builtin: { source: string; target: string }[];
-  custom: { source: string; target: string; disabled?: boolean }[];
-};
-
-const EMPTY_FINGERPRINT_RULES: FingerprintRulesResponse = { builtin: [], custom: [] };
-
-function fingerprintRows(data: FingerprintRulesResponse): FingerprintRule[] {
-  const rows: FingerprintRule[] = (data.builtin ?? []).map((item) => ({
-    source: item.source,
-    target: item.target,
-    disabled: false,
-    builtin: true,
-  }));
-  for (const item of data.custom ?? []) {
-    // 自定义规则的原文与内置规则相同时，是对该内置规则的覆盖或停用
-    const row = rows.find((candidate) => candidate.source === item.source);
-    if (row) {
-      row.target = item.target;
-      row.disabled = Boolean(item.disabled);
-    } else {
-      rows.push({
-        source: item.source,
-        target: item.target,
-        disabled: Boolean(item.disabled),
-        builtin: false,
-      });
-    }
-  }
-  return rows;
-}
-
-function fingerprintPayload(
-  rows: FingerprintRule[],
-  data: FingerprintRulesResponse,
-) {
-  const defaults = new Map(
-    (data.builtin ?? []).map((item) => [item.source, item.target]),
-  );
-  return rows
-    .map((row) => ({
-      source: row.source.trim(),
-      target: row.target.trim(),
-      disabled: row.disabled,
-    }))
-    .filter((item) => !(defaults.get(item.source) === item.target && !item.disabled));
-}
-
-function FingerprintRulesSection({ enabled }: { enabled: boolean }) {
-  const queryClient = useQueryClient();
-  const [rows, setRows] = useState<FingerprintRule[]>([]);
-  const [dirty, setDirty] = useState(false);
-  const [open, setOpen] = useState(false);
-
-  const rulesQuery = useQuery({
-    queryKey: ["admin", "feature", "fingerprint-rules", "trae"],
-    queryFn: () => apiGet<FingerprintRulesResponse>("/trae/features/fingerprint-rules"),
-    staleTime: 30_000,
-  });
-  const data = rulesQuery.data ?? EMPTY_FINGERPRINT_RULES;
-
-  useEffect(() => {
-    if (rulesQuery.data && !dirty) {
-      setRows(fingerprintRows(rulesQuery.data));
-    }
-  }, [rulesQuery.data, dirty]);
-
-  const save = useMutation({
-    mutationFn: () => {
-      const seen = new Set<string>();
-      for (const row of rows) {
-        const source = row.source.trim();
-        if (!source) throw new Error("原文不能为空");
-        if (seen.has(source)) throw new Error(`原文 ${source} 重复`);
-        seen.add(source);
-      }
-      return apiPost<FingerprintRulesResponse>("/trae/features/fingerprint-rules", {
-        items: fingerprintPayload(rows, data),
-      });
-    },
-    onSuccess: (response) => {
-      setRows(fingerprintRows(response));
-      setDirty(false);
-      toast.success("请求指纹清洗规则已保存，对下一条请求生效");
-      queryClient.invalidateQueries({ queryKey: ["admin", "feature", "fingerprint-rules"] });
-    },
-    onError: (error) => toast.error(errorMessage(error)),
-  });
-
-  function update(index: number, patch: Partial<FingerprintRule>) {
-    setRows((current) =>
-      current.map((row, position) => (position === index ? { ...row, ...patch } : row)),
-    );
-    setDirty(true);
-  }
-
-  const defaults = new Map(
-    (data.builtin ?? []).map((item) => [item.source, item.target]),
-  );
-  const activeCount = rows.filter((row) => !row.disabled && row.source.trim()).length;
-
-  return (
-    <>
-      <SectionCard
-        title="请求指纹清洗规则"
-        description="将系统提示和工具描述中的客户端名称逐字替换为中性说法；不改用户消息、历史对话与工具结果"
-      >
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="min-w-0">
-            <p className="text-13 text-ink">
-              共 {rows.length} 条规则，生效 {activeCount} 条
-            </p>
-            <p className="mt-1 text-xs text-muted">
-              {enabled
-                ? "点击「管理规则」查看或编辑内置与自定义规则"
-                : "请求指纹清洗已关闭，规则暂不生效"}
-            </p>
-          </div>
-          <Button variant="outline" onClick={() => setOpen(true)}>
-            <Settings2 className="h-4 w-4" />
-            管理规则
-          </Button>
-        </div>
-      </SectionCard>
-
-      <Dialog open={open} onOpenChange={setOpen}>
-        <DialogContent className="max-h-[85vh] max-w-3xl overflow-y-auto">
-          <DialogHeader>
-            <DialogTitle>请求指纹清洗规则</DialogTitle>
-            <DialogDescription>
-              内置规则始终生效，可覆盖改写结果、停用或追加规则；保存后对下一条请求生效，无需重启。
-            </DialogDescription>
-          </DialogHeader>
-          {!enabled ? (
-            <p className="text-13 text-warning">请求指纹清洗已关闭，以下规则暂不生效。</p>
-          ) : null}
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <p className="text-13 text-muted">
-              共 {rows.length} 条，生效 {activeCount} 条
-            </p>
-            <div className="flex items-center gap-2">
-              <Button
-                variant="outline"
-                onClick={() => {
-                  setRows((current) => [
-                    ...current,
-                    { source: "", target: "", disabled: false, builtin: false },
-                  ]);
-                  setDirty(true);
-                }}
-              >
-                <Plus className="h-4 w-4" />
-                新增规则
-              </Button>
-              <Button onClick={() => save.mutate()} disabled={!dirty || save.isPending}>
-                <Save className="h-4 w-4" />
-                {save.isPending ? "保存中…" : "保存"}
-              </Button>
-            </div>
-          </div>
-          {rulesQuery.isLoading ? (
-            <p className="text-13 text-muted">正在加载规则…</p>
-          ) : rulesQuery.isError ? (
-            <p className="text-13 text-danger">
-              {errorMessage(rulesQuery.error, "规则加载失败")}
-            </p>
-          ) : (
-            <Table>
-              <TableHeader>
-                <TableRow>
-                  {["原文", "改写为", "来源", "启用", "操作"].map((label) => (
-                    <TableHead key={label} className="text-center">
-                      {label}
-                    </TableHead>
-                  ))}
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {rows.map((row, index) => {
-                  // 内置规则被改过（改写结果不同或已停用）时可以一键恢复
-                  const changed =
-                    row.builtin &&
-                    (row.target.trim() !== (defaults.get(row.source) ?? "") || row.disabled);
-                  return (
-                    <TableRow
-                      key={row.builtin ? row.source : `custom-${index}`}
-                      className={cn(row.disabled && "opacity-60")}
-                    >
-                      <TableCell className="w-[30%] text-center">
-                        {row.builtin ? (
-                          <span className="text-13 text-ink">{row.source}</span>
-                        ) : (
-                          <Input
-                            value={row.source}
-                            className="text-center"
-                            placeholder="要替换的原文，例如 Claude Code"
-                            onChange={(event) => update(index, { source: event.target.value })}
-                          />
-                        )}
-                      </TableCell>
-                      <TableCell className="text-center">
-                        <Input
-                          value={row.target}
-                          className="text-center"
-                          placeholder="留空表示删除该名称"
-                          onChange={(event) => update(index, { target: event.target.value })}
-                        />
-                      </TableCell>
-                      <TableCell className="text-center">
-                        {row.builtin ? (
-                          <Badge variant="muted">内置</Badge>
-                        ) : (
-                          <Badge variant="accent">自定义</Badge>
-                        )}
-                      </TableCell>
-                      <TableCell className="text-center">
-                        <Switch
-                          checked={!row.disabled}
-                          onCheckedChange={(checked) => update(index, { disabled: !checked })}
-                          aria-label={`启用规则 ${row.source || index + 1}`}
-                        />
-                      </TableCell>
-                      <TableCell className="text-center">
-                        <div className="flex items-center justify-center gap-1">
-                          {changed ? (
-                            <IconAction
-                              label="恢复内置默认"
-                              onClick={() =>
-                                update(index, {
-                                  target: defaults.get(row.source) ?? "",
-                                  disabled: false,
-                                })
-                              }
-                            >
-                              <RotateCcw className="h-4 w-4" />
-                            </IconAction>
-                          ) : null}
-                          {!row.builtin ? (
-                            <IconAction
-                              label="删除该规则"
-                              onClick={() => {
-                                setRows((current) =>
-                                  current.filter((_, position) => position !== index),
-                                );
-                                setDirty(true);
-                              }}
-                            >
-                              <Trash2 className="h-4 w-4" />
-                            </IconAction>
-                          ) : null}
-                        </div>
-                      </TableCell>
-                    </TableRow>
-                  );
-                })}
-              </TableBody>
-            </Table>
-          )}
-        </DialogContent>
-      </Dialog>
-    </>
-  );
-}
-
 const BOOLEAN_LABELS: Record<string, string> = {
   reasoning_as_content: "推理内容回退正文",
   strict_tool_args: "严格工具参数",
-  native_early_tool_header: "工具调用提前显示",
   global_ide: "关闭 web 通道",
   models_list_ide: "模型列表包含 IDE",
   models_list_solo: "模型列表包含 SOLO",
@@ -2838,11 +2400,8 @@ const BOOLEAN_LABELS: Record<string, string> = {
   native_tools: "原生工具通道",
   native_v5: "V5 原生通道",
   native_v5_followup_continue: "V5 追问续用会话",
-  native_v5_carry_history: "V5 携带历史",
-  native_v5_skip_compaction: "V5 跳过上下文压缩",
   prewarm_catalogs: "模型目录预热",
-  fingerprint_clean: "请求指纹清洗",
-  dialog_egress_sanitize: "对话出站脱敏",
+  stream_heartbeat_failover: "间隔心跳保活",
   prefer_expiring_credits: "临期积分优先",
   refresh_device_info: "续期走设备签名",
 };
@@ -2850,7 +2409,6 @@ const BOOLEAN_LABELS: Record<string, string> = {
 const BOOLEAN_HINTS: Record<string, string> = {
   reasoning_as_content: "仅返回推理时回退为正文",
   strict_tool_args: "按 schema 校验和修复工具参数",
-  native_early_tool_header: "参数生成期间先显示工具名，避免空白；参数截断时本轮按错误结束，不执行空参数",
   global_ide: "开启后仅走 IDE / SOLO，remote / work 不可用；关闭后才启用 web 通道",
   models_list_ide: "关闭后 /v1/models 不返回 ide- 前缀的模型；手写 ide- 仍可调用",
   models_list_solo: "开启后 /v1/models 追加 solo- 前缀的 SOLO 模型（含独占的 auto 档）",
@@ -2859,11 +2417,8 @@ const BOOLEAN_HINTS: Record<string, string> = {
   native_tools: "工具走 /api/agent/v3 原生调用，失败自动退回文本通道",
   native_v5: "独立开关，默认关闭；开启后工具走 V5 增量通道，失败或大上下文自动回退 V3",
   native_v5_followup_continue: "同一会话追问时复用已有 V5 上下文，减少重复建态",
-  native_v5_carry_history: "V5 原生通道继续携带已有历史 ID，关闭后每轮重建历史",
-  native_v5_skip_compaction: "跳过 V5 原生通道的自动上下文压缩；长对话更容易触达模型上限",
   prewarm_catalogs: "启动时预加载模型目录，首次打开更快（下次启动生效）",
-  fingerprint_clean: "转发前将系统提示和工具描述中的第三方客户端名称改为中性说法，默认开启；规则在下方调整",
-  dialog_egress_sanitize: "开启后对发往上游的对话请求标识按账号/会话脱敏：同账号同会话标识保持稳定（不影响缓存命中），请求级标识随机；默认开启，保存后生效",
+  stream_heartbeat_failover: "仅在流式请求发生换号时生效：换号等待期间按流式心跳间隔发送 SSE 心跳保活，避免客户端长时间无数据而报错；默认开启",
   prefer_expiring_credits: "新对话优先选用 7 天内有过期积分的账号",
   refresh_device_info: "开启后续期走带设备签名的原生接口；反复失败可关闭改走旧接口",
 };

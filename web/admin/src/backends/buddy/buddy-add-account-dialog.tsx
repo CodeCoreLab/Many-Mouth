@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
+  ClipboardCopy,
   ExternalLink,
   FileJson,
   FolderInput,
@@ -9,7 +10,9 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { apiGet, apiPost, errorMessage, queryString } from "../../lib/api";
-import { formatTime } from "../../lib/format";
+import { copyText, formatTime } from "../../lib/format";
+import type { AccountPool } from "../../lib/types";
+import { PoolPicker } from "../../components/patterns";
 import { Button } from "../../components/ui/button";
 import {
   Dialog,
@@ -51,7 +54,7 @@ type BuddyImportResult = {
 };
 
 // buddy 官方登录：建态 → 用户在官方页面登录 → 只读轮询本地会话
-function BuddyLoginPanel({ onDone }: { onDone: () => void }) {
+function BuddyLoginPanel({ onDone, poolId }: { onDone: () => void; poolId: string }) {
   const [session, setSession] = useState<BuddyLoginStart | null>(null);
   const [status, setStatus] = useState("");
   const [error, setError] = useState("");
@@ -64,7 +67,9 @@ function BuddyLoginPanel({ onDone }: { onDone: () => void }) {
     if (startedRef.current) return;
     startedRef.current = true;
     setPending(true);
-    apiPost<BuddyLoginStart>("/auth/login/start")
+    apiPost<BuddyLoginStart>("/auth/login/start", {
+      pool_id: poolId || undefined,
+    })
       .then((data) => {
         setSession(data);
         setStatus(data.status);
@@ -125,15 +130,31 @@ function BuddyLoginPanel({ onDone }: { onDone: () => void }) {
           <p className="break-all rounded-tile border border-border bg-canvas px-3 py-2 text-xs text-muted">
             {session.auth_url}
           </p>
-          <Button
-            type="button"
-            onClick={() =>
-              window.open(session.auth_url, "_blank", "noopener,noreferrer")
-            }
-          >
-            <ExternalLink className="h-4 w-4" />
-            打开官方登录页
-          </Button>
+          <div className="flex items-center gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              className="flex-1"
+              onClick={() => {
+                void copyText(session.auth_url).then(() =>
+                  toast.success("已复制登录链接"),
+                );
+              }}
+            >
+              <ClipboardCopy className="h-4 w-4" />
+              复制链接
+            </Button>
+            <Button
+              type="button"
+              className="flex-1"
+              onClick={() =>
+                window.open(session.auth_url, "_blank", "noopener,noreferrer")
+              }
+            >
+              <ExternalLink className="h-4 w-4" />
+              打开官方登录页
+            </Button>
+          </div>
           <p className="text-xs text-muted">
             状态：{status === "pending" ? "等待登录" : status} · 有效期至{" "}
             {formatTime(session.expires_at)}
@@ -285,16 +306,23 @@ export function BuddyAddAccountDialog({
   open,
   onOpenChange,
   onAdded,
+  pools,
   poolId,
+  onPoolChange,
   onExport,
   exportOpen,
+  exportDialog,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onAdded: () => void;
-  poolId?: string;
+  pools: AccountPool[];
+  /** 新账号加入的号池；空字符串表示未分组 */
+  poolId: string;
+  onPoolChange: (poolId: string) => void;
   onExport?: () => void;
   exportOpen?: boolean;
+  exportDialog?: ReactNode;
 }) {
   const [mode, setMode] = useState<"login" | "json" | null>(null);
 
@@ -347,12 +375,9 @@ export function BuddyAddAccountDialog({
             账号导出
           </Button>
         </div>
-        {poolId ? (
-          <p className="rounded-tile bg-canvas px-3 py-2 text-xs text-muted">
-            新账号将加入号池「{poolId}」
-          </p>
-        ) : null}
         <DialogFooter>
+          <span className="mr-auto text-xs text-muted">新账号加入</span>
+          <PoolPicker pools={pools} value={poolId} onChange={onPoolChange} />
           <DialogClose asChild>
             <Button variant="outline">关闭</Button>
           </DialogClose>
@@ -367,12 +392,13 @@ export function BuddyAddAccountDialog({
               </DialogDescription>
             </DialogHeader>
             {mode === "login" ? (
-              <BuddyLoginPanel onDone={finish} />
+              <BuddyLoginPanel onDone={finish} poolId={poolId} />
             ) : mode === "json" ? (
               <BuddyJsonPanel onDone={finish} onPartial={onAdded} poolId={poolId} />
             ) : null}
           </DialogContent>
         </Dialog>
+        {exportDialog}
       </DialogContent>
     </Dialog>
   );

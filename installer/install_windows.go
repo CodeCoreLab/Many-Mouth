@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -91,22 +92,16 @@ func hashFileSHA256(path string) (string, error) {
 }
 
 func uninstallRequested() bool {
-	for _, arg := range os.Args[1:] {
-		if arg == "--uninstall" || strings.EqualFold(arg, "/uninstall") {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(os.Args[1:], func(arg string) bool {
+		return arg == "--uninstall" || strings.EqualFold(arg, "/uninstall")
+	})
 }
 
 // trayRequested 判断是否以纯托盘宿主模式启动（网关启动时拉起，用于显示托盘图标）。
 func trayRequested() bool {
-	for _, arg := range os.Args[1:] {
-		if arg == "--tray" || strings.EqualFold(arg, "/tray") {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(os.Args[1:], func(arg string) bool {
+		return arg == "--tray" || strings.EqualFold(arg, "/tray")
+	})
 }
 
 // defaultInstallDir 返回默认安装目录：%LOCALAPPDATA%\Programs\ManyMouth。

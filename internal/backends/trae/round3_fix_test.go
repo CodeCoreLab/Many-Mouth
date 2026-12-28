@@ -254,38 +254,7 @@ func TestV3CommitRequestRejectionFallsBack(t *testing.T) {
 	}
 }
 
-func TestRequestUpstreamSessionIDPrefersGatewayValue(t *testing.T) {
-	if got := requestUpstreamSessionID(&model.ChatRequest{UpstreamSessionID: "  sess-round3  ", ConversationID: "conv", RequestID: "req"}); got != "sess-round3" {
-		t.Fatalf("session id = %q, want gateway value", got)
-	}
-	validUUID := func(s string) bool {
-		parts := strings.Split(s, "-")
-		if len(parts) != 5 {
-			return false
-		}
-		for i, size := range []int{8, 4, 4, 4, 12} {
-			if len(parts[i]) != size {
-				return false
-			}
-			for _, ch := range parts[i] {
-				if !strings.ContainsRune("0123456789abcdef", ch) {
-					return false
-				}
-			}
-		}
-		return true
-	}
-	a := requestUpstreamSessionID(&model.ChatRequest{ConversationID: "conv", RequestID: "req"})
-	b := requestUpstreamSessionID(nil)
-	if !validUUID(a) || !validUUID(b) {
-		t.Fatalf("generated ids must be UUIDs: %q %q", a, b)
-	}
-	if a == b {
-		t.Fatalf("generated ids should differ: %q", a)
-	}
-}
-
-func TestTextFallbackUsesUpstreamSessionID(t *testing.T) {
+func TestTextFallbackUsesStableSessionID(t *testing.T) {
 	captured := make(chan map[string]any, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !strings.Contains(r.URL.Path, "llm_raw_chat") {
@@ -339,8 +308,12 @@ func TestTextFallbackUsesUpstreamSessionID(t *testing.T) {
 	default:
 		t.Fatal("text channel request was not observed")
 	}
-	if body["session_id"] != "upstream-session-round3" || body["conversation_id"] != "upstream-session-round3" {
-		t.Fatalf("body session = %v/%v, want upstream session id", body["session_id"], body["conversation_id"])
+	wantSession := textSessionUUID(rec.ID, "conv-text")
+	if body["session_id"] != wantSession || body["conversation_id"] != wantSession {
+		t.Fatalf("body session = %v/%v, want stable derived %q", body["session_id"], body["conversation_id"], wantSession)
+	}
+	if req.UpstreamSessionID != wantSession {
+		t.Fatalf("req.UpstreamSessionID = %q, want %q (billing backfill must match upstream session)", req.UpstreamSessionID, wantSession)
 	}
 }
 

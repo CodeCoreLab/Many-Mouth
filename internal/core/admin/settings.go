@@ -30,37 +30,36 @@ var (
 var persistedSettingKeys = []string{
 	"global_ide", "models_list_ide", "models_list_solo", "models_list_remote", "models_list_work",
 	"native_tools", "native_v5", "auto_update", "auto_update_scope", "default_concurrency",
-	"account_cooldown", "account_failover_limit", "min_account_credits", "prefer_expiring_credits",
+	"account_cooldown", "credit_exhausted_cooldown_trae", "credit_exhausted_cooldown_xhx", "credit_exhausted_cooldown_buddy", "account_failover_limit", "min_account_credits", "prefer_expiring_credits",
 	"refresh_device_info", "token_refresh_enabled", "native_interval", "native_retries",
 	"account_rotation_credit_share", "first_token_timeout", "billing_window_seconds",
 	"billing_scan_seconds", "model_catalog_ttl", "refresh_interval", "reasoning_as_content",
-	"reasoning_mapping", "strict_tool_args", "native_early_tool_header", "prewarm_catalogs", "fingerprint_clean",
-	"dialog_egress_sanitize",
+	"reasoning_mapping", "strict_tool_args", "prewarm_catalogs",
 	"max_request_bytes", "tool_result_max_chars", "history_max_chars", "history_max_messages",
 	"native_history_ratio", "text_history_ratio", "model_gateway", "web_api_base",
 	"checkin_auto", "checkin_auto_time", "checkin_ungrouped", "account_stagger_seconds",
 	"account_jitter_seconds", "schedule_jitter_minutes", "token_refresh_margin_hours", "keepalive_time",
 	"credit_refresh_times", "catalog_refresh_time", "ide_version", "ide_version_code",
 	"solo_version_code", "remote_version_code", "work_version_code",
-	"native_v5_stream_args", "native_v5_followup_continue", "native_v5_carry_history", "native_v5_skip_compaction",
+	"native_v5_followup_continue",
 	"native_history_chars", "native_history_ttl", "account_rotation_idle_seconds", "conversation_affinity_ttl",
-	"stream_heartbeat", "image_history_ttl", "media_retention_days",
+	"stream_heartbeat", "stream_heartbeat_failover", "image_history_ttl",
 }
 
 var settingsAllowed = map[string]bool{
 	"default_concurrency": true, "account_max_concurrency": true,
 	"account_cooldown": true, "account_cooldown_seconds": true, "account_failover_limit": true,
+	"credit_exhausted_cooldown_trae": true, "credit_exhausted_cooldown_xhx": true, "credit_exhausted_cooldown_buddy": true,
 	"min_account_credits": true, "prefer_expiring_credits": true, "refresh_device_info": true,
 	"token_refresh_enabled": true, "session_credit_share": true, "native_interval": true,
 	"native_retries": true, "first_token_timeout": true, "billing_window_seconds": true,
 	"billing_scan_seconds": true, "model_catalog_ttl": true, "refresh_interval": true,
-	"reasoning_as_content": true, "reasoning_mapping": true, "strict_tool_args": true, "native_early_tool_header": true,
+	"reasoning_as_content": true, "reasoning_mapping": true, "strict_tool_args": true,
 	"global_ide": true, "models_list_ide": true, "models_list_solo": true,
 	"models_list_remote": true, "models_list_work": true, "native_tools": true, "native_v5": true,
-	"native_v5_stream_args": true, "native_v5_followup_continue": true,
-	"native_v5_carry_history": true, "native_v5_skip_compaction": true,
-	"auto_update": true, "auto_update_scope": true, "prewarm_catalogs": true,
-	"fingerprint_clean": true, "dialog_egress_sanitize": true, "egress_sanitize": true, "max_request_bytes": true, "tool_result_max_chars": true,
+	"native_v5_followup_continue": true,
+	"auto_update":                 true, "auto_update_scope": true, "prewarm_catalogs": true,
+	"max_request_bytes": true, "tool_result_max_chars": true,
 	"history_max_chars": true, "history_max_messages": true, "native_history_ratio": true,
 	"text_history_ratio": true, "model_gateway": true, "web_api_base": true,
 	"checkin_auto": true, "checkin_auto_time": true, "checkin_ungrouped": true,
@@ -70,19 +69,19 @@ var settingsAllowed = map[string]bool{
 	"solo_version_code": true, "remote_version_code": true, "work_version_code": true,
 	"native_history_chars": true, "native_history_ttl": true,
 	"account_rotation_idle_seconds": true, "conversation_affinity_ttl": true,
-	"stream_heartbeat": true, "image_history_ttl": true, "media_retention_days": true,
+	"stream_heartbeat": true, "stream_heartbeat_failover": true, "image_history_ttl": true,
 }
 
 var settingsIntKeys = map[string]bool{
 	"default_concurrency": true, "account_max_concurrency": true, "account_cooldown": true,
 	"account_cooldown_seconds": true, "account_failover_limit": true, "first_token_timeout": true,
+	"credit_exhausted_cooldown_trae": true, "credit_exhausted_cooldown_xhx": true, "credit_exhausted_cooldown_buddy": true,
 	"billing_window_seconds": true, "billing_scan_seconds": true, "model_catalog_ttl": true,
 	"refresh_interval": true, "max_request_bytes": true, "tool_result_max_chars": true,
 	"history_max_chars": true, "history_max_messages": true, "account_stagger_seconds": true,
 	"account_jitter_seconds": true, "schedule_jitter_minutes": true, "token_refresh_margin_hours": true, "native_retries": true,
 	"native_history_chars": true, "native_history_ttl": true, "account_rotation_idle_seconds": true,
 	"conversation_affinity_ttl": true, "stream_heartbeat": true, "image_history_ttl": true,
-	"media_retention_days": true,
 }
 
 var settingsFloatKeys = map[string]bool{
@@ -96,31 +95,30 @@ var settingsPersistKeys = map[string]bool{
 	"ide_version_code": true, "solo_version_code": true, "remote_version_code": true,
 	"work_version_code": true, "native_tools": true, "native_v5": true, "auto_update": true,
 	"auto_update_scope": true, "default_concurrency": true, "account_cooldown": true,
+	"credit_exhausted_cooldown_trae": true, "credit_exhausted_cooldown_xhx": true, "credit_exhausted_cooldown_buddy": true,
 	"account_failover_limit": true, "min_account_credits": true, "prefer_expiring_credits": true,
 	"refresh_device_info": true, "token_refresh_enabled": true, "native_interval": true,
 	"native_retries": true, "account_rotation_credit_share": true, "first_token_timeout": true,
 	"billing_window_seconds": true, "billing_scan_seconds": true, "model_catalog_ttl": true,
 	"refresh_interval": true, "reasoning_as_content": true, "reasoning_mapping": true, "strict_tool_args": true,
-	"native_early_tool_header": true, "prewarm_catalogs": true, "fingerprint_clean": true, "dialog_egress_sanitize": true,
+	"prewarm_catalogs":  true,
 	"max_request_bytes": true, "tool_result_max_chars": true, "history_max_chars": true,
 	"history_max_messages": true, "native_history_ratio": true, "text_history_ratio": true,
 	"model_gateway": true, "web_api_base": true, "checkin_auto": true, "checkin_auto_time": true,
 	"checkin_ungrouped": true, "account_stagger_seconds": true, "account_jitter_seconds": true,
 	"schedule_jitter_minutes":    true,
 	"token_refresh_margin_hours": true, "keepalive_time": true, "credit_refresh_times": true,
-	"catalog_refresh_time":  true,
-	"native_v5_stream_args": true, "native_v5_followup_continue": true,
-	"native_v5_carry_history": true, "native_v5_skip_compaction": true,
-	"native_history_chars": true, "native_history_ttl": true,
+	"catalog_refresh_time":        true,
+	"native_v5_followup_continue": true,
+	"native_history_chars":        true, "native_history_ttl": true,
 	"account_rotation_idle_seconds": true, "conversation_affinity_ttl": true,
-	"stream_heartbeat": true, "image_history_ttl": true, "media_retention_days": true,
+	"stream_heartbeat": true, "stream_heartbeat_failover": true, "image_history_ttl": true,
 }
 
 var settingsPersistMap = map[string]string{
 	"account_max_concurrency":  "default_concurrency",
 	"account_cooldown_seconds": "account_cooldown",
 	"session_credit_share":     "account_rotation_credit_share",
-	"egress_sanitize":          "dialog_egress_sanitize",
 }
 
 type settingRangeRule struct {
@@ -130,36 +128,38 @@ type settingRangeRule struct {
 
 // settingsRangeRules 是 /settings PATCH 的范围校验表：越界返回 400，不再静默 clamp。
 var settingsRangeRules = map[string]settingRangeRule{
-	"default_concurrency":           {1, 0, "单账号并发数", ""},
-	"account_max_concurrency":       {1, 0, "单账号并发数", ""},
-	"account_cooldown":              {30, config.SecondsPerDay, "冷却时长", "秒"},
-	"account_cooldown_seconds":      {30, config.SecondsPerDay, "冷却时长", "秒"},
-	"account_failover_limit":        {0, 0, "最多换号次数", ""},
-	"first_token_timeout":           {10, 600, "首字超时", "秒"},
-	"min_account_credits":           {0, 1e9, "最低积分阈值", ""},
-	"session_credit_share":          {0, 100, "单会话消耗占比", "%"},
-	"billing_window_seconds":        {30, 900, "结算窗口", "秒"},
-	"billing_scan_seconds":          {1, 600, "轮询间隔", "秒"},
-	"model_catalog_ttl":             {10, 0, "模型目录缓存", "秒"},
-	"refresh_interval":              {30, 0, "刷新间隔", "秒"},
-	"max_request_bytes":             {1024, 0, "请求体上限", "字节"},
-	"tool_result_max_chars":         {1000, 1000000, "工具结果最大字符", ""},
-	"history_max_messages":          {0, 1000, "历史最大消息数", ""},
-	"native_interval":               {0, 120, "原生通道最小间隔", "秒"},
-	"native_retries":                {0, 10, "原生通道重试次数", ""},
-	"stream_heartbeat":              {0, 3600, "流式心跳间隔", "秒"},
-	"conversation_affinity_ttl":     {0, 30 * config.SecondsPerDay, "会话粘性时长", "秒"},
-	"account_rotation_idle_seconds": {0, 30 * config.SecondsPerDay, "账号轮换空闲时长", "秒"},
-	"account_stagger_seconds":       {0, 600, "账号间隔", "秒"},
-	"account_jitter_seconds":        {0, 3600, "随机抖动上限", "秒"},
-	"schedule_jitter_minutes":       {0, 180, "定时抖动", "分钟"},
-	"token_refresh_margin_hours":    {1, 336, "令牌刷新提前量", "小时"},
-	"native_history_chars":          {0, 10000000, "原生通道历史字符上限", ""},
-	"native_history_ttl":            {0, 30 * config.SecondsPerDay, "原生历史缓存时长", "秒"},
-	"image_history_ttl":             {0, 30 * config.SecondsPerDay, "图片历史保留时长", "秒"},
-	"media_retention_days":          {0, 3650, "媒体保留天数", "天"},
-	"native_history_ratio":          {0, 1, "原生通道历史占比", ""},
-	"text_history_ratio":            {0, 1, "文本通道历史占比", ""},
+	"default_concurrency":             {1, 0, "单账号并发数", ""},
+	"account_max_concurrency":         {1, 0, "单账号并发数", ""},
+	"account_cooldown":                {30, config.SecondsPerDay, "冷却时长", "秒"},
+	"account_cooldown_seconds":        {30, config.SecondsPerDay, "冷却时长", "秒"},
+	"credit_exhausted_cooldown_trae":  {60, 30 * config.SecondsPerDay, "Trae 积分用尽冷却", "秒"},
+	"credit_exhausted_cooldown_xhx":   {60, 30 * config.SecondsPerDay, "Xhx 积分用尽冷却", "秒"},
+	"credit_exhausted_cooldown_buddy": {60, 30 * config.SecondsPerDay, "Buddy 积分用尽冷却", "秒"},
+	"account_failover_limit":          {0, 0, "最多换号次数", ""},
+	"first_token_timeout":             {10, 600, "首字超时", "秒"},
+	"min_account_credits":             {0, 1e9, "最低积分阈值", ""},
+	"session_credit_share":            {0, 100, "单会话消耗占比", "%"},
+	"billing_window_seconds":          {30, 900, "结算窗口", "秒"},
+	"billing_scan_seconds":            {1, 600, "轮询间隔", "秒"},
+	"model_catalog_ttl":               {10, 0, "模型目录缓存", "秒"},
+	"refresh_interval":                {30, 0, "刷新间隔", "秒"},
+	"max_request_bytes":               {1024, 0, "请求体上限", "字节"},
+	"tool_result_max_chars":           {1000, 1000000, "工具结果最大字符", ""},
+	"history_max_messages":            {0, 1000, "历史最大消息数", ""},
+	"native_interval":                 {0, 120, "原生通道最小间隔", "秒"},
+	"native_retries":                  {0, 10, "原生通道重试次数", ""},
+	"stream_heartbeat":                {0, 3600, "流式心跳间隔", "秒"},
+	"conversation_affinity_ttl":       {0, 30 * config.SecondsPerDay, "会话粘性时长", "秒"},
+	"account_rotation_idle_seconds":   {0, 30 * config.SecondsPerDay, "账号轮换空闲时长", "秒"},
+	"account_stagger_seconds":         {0, 600, "账号间隔", "秒"},
+	"account_jitter_seconds":          {0, 3600, "随机抖动上限", "秒"},
+	"schedule_jitter_minutes":         {0, 180, "定时抖动", "分钟"},
+	"token_refresh_margin_hours":      {1, 336, "令牌刷新提前量", "小时"},
+	"native_history_chars":            {0, 10000000, "原生通道历史字符上限", ""},
+	"native_history_ttl":              {0, 30 * config.SecondsPerDay, "原生历史缓存时长", "秒"},
+	"image_history_ttl":               {0, 30 * config.SecondsPerDay, "图片历史保留时长", "秒"},
+	"native_history_ratio":            {0, 1, "原生通道历史占比", ""},
+	"text_history_ratio":              {0, 1, "文本通道历史占比", ""},
 }
 
 func formatRangeNumber(v float64) string {
@@ -197,13 +197,15 @@ func (a *Admin) settingsPayload() map[string]any {
 		"solo_version_code": cfg.SoloVersionCode, "remote_version_code": cfg.RemoteVersionCode,
 		"work_version_code": cfg.WorkVersionCode, "catalog_function": "chat_v3",
 		"allow_unknown_models": false, "native_tools": cfg.NativeTools, "native_v5": cfg.NativeV5,
-		"native_v5_stream_args": cfg.NativeV5StreamArgs, "native_v5_followup_continue": cfg.NativeV5FollowupContinue,
-		"native_v5_carry_history": cfg.NativeV5CarryHistory, "native_v5_skip_compaction": cfg.NativeV5SkipCompaction,
-		"auto_update": cfg.AutoUpdate, "auto_update_scope": cfg.AutoUpdateScope,
+		"native_v5_followup_continue": cfg.NativeV5FollowupContinue,
+		"auto_update":                 cfg.AutoUpdate, "auto_update_scope": cfg.AutoUpdateScope,
 		"send_max_tokens": false, "send_reasoning_effort": true, "sse_heartbeat": 0,
 		"model_cache_ttl": cfg.ModelCatalogTTL, "default_concurrency": cfg.DefaultConcurrency,
 		"account_max_concurrency": cfg.DefaultConcurrency, "account_cooldown_seconds": cfg.AccountCooldown,
-		"account_failover_limit": cfg.AccountFailoverLimit, "min_account_credits": cfg.MinAccountCredits,
+		"credit_exhausted_cooldown_trae":  cfg.CreditExhaustedCooldownTrae,
+		"credit_exhausted_cooldown_xhx":   cfg.CreditExhaustedCooldownXhx,
+		"credit_exhausted_cooldown_buddy": cfg.CreditExhaustedCooldownBuddy,
+		"account_failover_limit":          a.effectiveFailoverLimit(), "min_account_credits": cfg.MinAccountCredits,
 		"prefer_expiring_credits": cfg.PreferExpiringCredits, "refresh_device_info": cfg.RefreshDeviceInfo,
 		"session_credit_share": round1(cfg.AccountRotationCreditShare * 100),
 		"native_interval":      cfg.NativeInterval, "native_retries": cfg.NativeRetries,
@@ -212,18 +214,17 @@ func (a *Admin) settingsPayload() map[string]any {
 		"conversation_affinity_ttl":     cfg.ConversationAffinityTTL,
 		"account_rotation_idle_seconds": cfg.AccountRotationIdleSeconds,
 		"native_history_chars":          cfg.NativeHistoryChars, "native_history_ttl": cfg.NativeHistoryTTL,
-		"stream_heartbeat": cfg.StreamHeartbeat, "image_history_ttl": cfg.ImageHistoryTTL,
-		"media_retention_days":  cfg.MediaRetentionDays,
+		"stream_heartbeat": cfg.StreamHeartbeat, "stream_heartbeat_failover": cfg.StreamHeartbeatFailover,
+		"image_history_ttl":     cfg.ImageHistoryTTL,
 		"token_refresh_enabled": cfg.TokenRefreshEnabled, "token_refresh_margin": cfg.RefreshWindow,
 		"telemetry_retention_days": 30, "refresh_interval": cfg.RefreshInterval,
 		"reasoning_as_content": cfg.ReasoningAsContent, "reasoning_mapping": cfg.ReasoningMapping,
-		"strict_tool_args":         cfg.StrictToolArgs,
-		"native_early_tool_header": cfg.NativeEarlyToolHeader, "global_ide": cfg.GlobalIDE,
-		"models_list_ide": cfg.ModelsListIDE, "models_list_solo": cfg.ModelsListSolo,
+		"strict_tool_args": cfg.StrictToolArgs,
+		"global_ide":       cfg.GlobalIDE,
+		"models_list_ide":  cfg.ModelsListIDE, "models_list_solo": cfg.ModelsListSolo,
 		"models_list_remote": cfg.ModelsListRemote, "models_list_work": cfg.ModelsListWork,
-		"prewarm_catalogs": cfg.PrewarmCatalogs, "fingerprint_clean": cfg.FingerprintClean,
-		"dialog_egress_sanitize": cfg.DialogEgressSanitize,
-		"max_request_bytes":      cfg.MaxRequestBytes, "tool_result_max_chars": cfg.ToolResultMaxChars,
+		"prewarm_catalogs":  cfg.PrewarmCatalogs,
+		"max_request_bytes": cfg.MaxRequestBytes, "tool_result_max_chars": cfg.ToolResultMaxChars,
 		"history_max_chars": cfg.HistoryMaxChars, "history_max_messages": cfg.HistoryMaxMessages,
 		"native_history_ratio": cfg.NativeHistoryRatio, "text_history_ratio": cfg.TextHistoryRatio,
 		"model_gateway": cfg.ModelGateway, "auth_host": cfg.TraeAuthHost, "client_id": cfg.TraeClientID,
@@ -289,7 +290,10 @@ func (a *Admin) settingsResponse(r *http.Request) map[string]any {
 		"model_gateway": cfg.ModelGateway, "web_api_base": cfg.WebAPIBase, "auth_host": cfg.TraeAuthHost,
 		"refresh_window": cfg.RefreshWindow, "refresh_interval": cfg.RefreshInterval,
 		"default_concurrency": cfg.DefaultConcurrency, "account_cooldown": cfg.AccountCooldown,
-		"account_failover_limit": cfg.AccountFailoverLimit, "min_account_credits": cfg.MinAccountCredits,
+		"credit_exhausted_cooldown_trae":  cfg.CreditExhaustedCooldownTrae,
+		"credit_exhausted_cooldown_xhx":   cfg.CreditExhaustedCooldownXhx,
+		"credit_exhausted_cooldown_buddy": cfg.CreditExhaustedCooldownBuddy,
+		"account_failover_limit":          a.effectiveFailoverLimit(), "min_account_credits": cfg.MinAccountCredits,
 		"prefer_expiring_credits": cfg.PreferExpiringCredits, "refresh_device_info": cfg.RefreshDeviceInfo,
 		"token_refresh_enabled": cfg.TokenRefreshEnabled,
 		"session_credit_share":  round1(cfg.AccountRotationCreditShare * 100),
@@ -297,13 +301,11 @@ func (a *Admin) settingsResponse(r *http.Request) map[string]any {
 		"first_token_timeout": cfg.FirstTokenTimeout, "billing_window_seconds": cfg.BillingWindowSeconds,
 		"billing_scan_seconds": cfg.BillingScanSeconds, "model_catalog_ttl": cfg.ModelCatalogTTL,
 		"reasoning_as_content": cfg.ReasoningAsContent, "reasoning_mapping": cfg.ReasoningMapping,
-		"strict_tool_args":         cfg.StrictToolArgs,
-		"native_early_tool_header": cfg.NativeEarlyToolHeader, "global_ide": cfg.GlobalIDE,
-		"native_tools": cfg.NativeTools, "native_v5": cfg.NativeV5, "auto_update": cfg.AutoUpdate,
-		"native_v5_stream_args": cfg.NativeV5StreamArgs, "native_v5_followup_continue": cfg.NativeV5FollowupContinue,
-		"native_v5_carry_history": cfg.NativeV5CarryHistory, "native_v5_skip_compaction": cfg.NativeV5SkipCompaction,
-		"auto_update_scope": cfg.AutoUpdateScope, "prewarm_catalogs": cfg.PrewarmCatalogs,
-		"fingerprint_clean": cfg.FingerprintClean, "dialog_egress_sanitize": cfg.DialogEgressSanitize,
+		"strict_tool_args": cfg.StrictToolArgs,
+		"global_ide":       cfg.GlobalIDE,
+		"native_tools":     cfg.NativeTools, "native_v5": cfg.NativeV5, "auto_update": cfg.AutoUpdate,
+		"native_v5_followup_continue": cfg.NativeV5FollowupContinue,
+		"auto_update_scope":           cfg.AutoUpdateScope, "prewarm_catalogs": cfg.PrewarmCatalogs,
 		"max_request_bytes":     cfg.MaxRequestBytes,
 		"tool_result_max_chars": cfg.ToolResultMaxChars, "history_max_chars": cfg.HistoryMaxChars,
 		"history_max_messages": cfg.HistoryMaxMessages, "native_history_ratio": cfg.NativeHistoryRatio,
@@ -321,13 +323,14 @@ func (a *Admin) settingsResponse(r *http.Request) map[string]any {
 		"credit_refresh_times": cfg.CreditRefreshTimes, "catalog_refresh_time": cfg.CatalogRefreshTime,
 		"host": cfg.Host, "port": cfg.Port, "workers": cfg.Workers, "session_ttl": cfg.SessionTTL,
 		"import_code_ttl": cfg.ImportCodeTTL, "stream_heartbeat": cfg.StreamHeartbeat,
+		"stream_heartbeat_failover":     cfg.StreamHeartbeatFailover,
 		"conversation_affinity_ttl":     cfg.ConversationAffinityTTL,
 		"account_rotation_idle_seconds": cfg.AccountRotationIdleSeconds,
 		"account_rotation_credit_share": cfg.AccountRotationCreditShare,
 		"native_history_chars":          cfg.NativeHistoryChars, "native_history_ttl": cfg.NativeHistoryTTL,
-		"image_history_ttl":    cfg.ImageHistoryTTL,
-		"media_retention_days": cfg.MediaRetentionDays, "trae_web_origin": cfg.TraeWebOrigin,
-		"usage_api_host": cfg.UsageAPIHost, "login_app_version": cfg.LoginAppVersion,
+		"image_history_ttl": cfg.ImageHistoryTTL,
+		"trae_web_origin":   cfg.TraeWebOrigin,
+		"usage_api_host":    cfg.UsageAPIHost, "login_app_version": cfg.LoginAppVersion,
 		"native_app_version": cfg.NativeAppVersion, "public_base_url": cfg.PublicBaseURL,
 		"cookie_secure": cfg.CookieSecure, "trust_proxy": cfg.TrustProxy,
 		"disable_self_update": cfg.DisableSelfUpdate, "log_level": cfg.LogLevel,
@@ -485,6 +488,21 @@ func (a *Admin) patchSettings(w http.ResponseWriter, r *http.Request, userID str
 	})
 }
 
+// effectiveFailoverLimit 返回生效的最多换号次数：未显式配置（-1）时取账号池账号数 - 1。
+func (a *Admin) effectiveFailoverLimit() int {
+	limit := 0
+	if a != nil && a.cfg != nil {
+		limit = a.cfg.AccountFailoverLimit
+	}
+	if limit >= 0 {
+		return limit
+	}
+	if a == nil {
+		return 0
+	}
+	return max(a.db.AccountPoolSize(context.Background())-1, 0)
+}
+
 func (a *Admin) applySettingValue(key string, value any, sideEffects bool) (any, error) {
 	cfg := a.cfg
 	if cfg == nil {
@@ -542,20 +560,36 @@ func (a *Admin) applySettingValue(key string, value any, sideEffects bool) (any,
 		n = clampInt(n, 30, -1)
 		cfg.AccountCooldown = n
 		return n, nil
+	case "credit_exhausted_cooldown_trae":
+		n, err := intOf()
+		if err != nil {
+			return value, err
+		}
+		n = clampInt(n, 60, 30*config.SecondsPerDay)
+		cfg.CreditExhaustedCooldownTrae = n
+		return n, nil
+	case "credit_exhausted_cooldown_xhx":
+		n, err := intOf()
+		if err != nil {
+			return value, err
+		}
+		n = clampInt(n, 60, 30*config.SecondsPerDay)
+		cfg.CreditExhaustedCooldownXhx = n
+		return n, nil
+	case "credit_exhausted_cooldown_buddy":
+		n, err := intOf()
+		if err != nil {
+			return value, err
+		}
+		n = clampInt(n, 60, 30*config.SecondsPerDay)
+		cfg.CreditExhaustedCooldownBuddy = n
+		return n, nil
 	case "account_failover_limit":
 		n, err := intOf()
 		if err != nil {
 			return value, err
 		}
-		maxFailover := 0
-		if a.db != nil && a.db.Read() != nil {
-			var count int
-			_ = a.db.Read().QueryRow("SELECT COUNT(*) FROM accounts").Scan(&count)
-			maxFailover = count - 1
-			if maxFailover < 0 {
-				maxFailover = 0
-			}
-		}
+		maxFailover := max(a.db.AccountPoolSize(context.Background())-1, 0)
 		n = clampInt(n, 0, maxFailover)
 		cfg.AccountFailoverLimit = n
 		return n, nil
@@ -708,6 +742,9 @@ func (a *Admin) applySettingValue(key string, value any, sideEffects bool) (any,
 		}
 		cfg.StreamHeartbeat = clampInt(n, 0, 3600)
 		return cfg.StreamHeartbeat, nil
+	case "stream_heartbeat_failover":
+		cfg.StreamHeartbeatFailover = asBool(value)
+		return cfg.StreamHeartbeatFailover, nil
 	case "image_history_ttl":
 		n, err := intOf()
 		if err != nil {
@@ -715,13 +752,6 @@ func (a *Admin) applySettingValue(key string, value any, sideEffects bool) (any,
 		}
 		cfg.ImageHistoryTTL = clampInt(n, 0, 30*config.SecondsPerDay)
 		return cfg.ImageHistoryTTL, nil
-	case "media_retention_days":
-		n, err := intOf()
-		if err != nil {
-			return value, err
-		}
-		cfg.MediaRetentionDays = clampInt(n, 0, 3650)
-		return cfg.MediaRetentionDays, nil
 	case "native_history_ratio", "text_history_ratio":
 		f, err := floatOf()
 		if err != nil {
@@ -743,18 +773,9 @@ func (a *Admin) applySettingValue(key string, value any, sideEffects bool) (any,
 	case "native_v5":
 		cfg.NativeV5 = asBool(value)
 		return cfg.NativeV5, nil
-	case "native_v5_stream_args":
-		cfg.NativeV5StreamArgs = asBool(value)
-		return cfg.NativeV5StreamArgs, nil
 	case "native_v5_followup_continue":
 		cfg.NativeV5FollowupContinue = asBool(value)
 		return cfg.NativeV5FollowupContinue, nil
-	case "native_v5_carry_history":
-		cfg.NativeV5CarryHistory = asBool(value)
-		return cfg.NativeV5CarryHistory, nil
-	case "native_v5_skip_compaction":
-		cfg.NativeV5SkipCompaction = asBool(value)
-		return cfg.NativeV5SkipCompaction, nil
 	case "reasoning_as_content":
 		cfg.ReasoningAsContent = asBool(value)
 		return cfg.ReasoningAsContent, nil
@@ -764,9 +785,6 @@ func (a *Admin) applySettingValue(key string, value any, sideEffects bool) (any,
 	case "strict_tool_args":
 		cfg.StrictToolArgs = asBool(value)
 		return cfg.StrictToolArgs, nil
-	case "native_early_tool_header":
-		cfg.NativeEarlyToolHeader = asBool(value)
-		return cfg.NativeEarlyToolHeader, nil
 	case "models_list_ide":
 		cfg.ModelsListIDE = asBool(value)
 		return cfg.ModelsListIDE, nil
@@ -782,12 +800,6 @@ func (a *Admin) applySettingValue(key string, value any, sideEffects bool) (any,
 	case "prewarm_catalogs":
 		cfg.PrewarmCatalogs = asBool(value)
 		return cfg.PrewarmCatalogs, nil
-	case "fingerprint_clean":
-		cfg.FingerprintClean = asBool(value)
-		return cfg.FingerprintClean, nil
-	case "dialog_egress_sanitize", "egress_sanitize":
-		cfg.DialogEgressSanitize = asBool(value)
-		return cfg.DialogEgressSanitize, nil
 	case "model_gateway":
 		cfg.ModelGateway = strings.TrimRight(asString(value), "/")
 		return cfg.ModelGateway, nil
@@ -958,18 +970,6 @@ func (a *Admin) applyPersistedSettings(ctx context.Context) {
 			continue
 		}
 		_, _ = a.applySettingValue(key, value, false)
-	}
-	// 兼容旧配置键：新键缺失时读取旧的 config:egress_sanitize 并迁移到新键。
-	if _, ok, _ := a.db.GetSetting(ctx, "config:dialog_egress_sanitize"); !ok {
-		if raw, legacyOK, err := a.db.GetSetting(ctx, "config:egress_sanitize"); err == nil && legacyOK && strings.TrimSpace(raw) != "" {
-			var value any
-			if json.Unmarshal([]byte(raw), &value) == nil {
-				_, _ = a.applySettingValue("dialog_egress_sanitize", value, false)
-				if encoded, merr := json.Marshal(a.cfg.DialogEgressSanitize); merr == nil {
-					_ = a.db.SetSetting(ctx, "config:dialog_egress_sanitize", string(encoded))
-				}
-			}
-		}
 	}
 	if a.cfg.HistoryMaxChars == 1200000 {
 		a.cfg.HistoryMaxChars = 0

@@ -1123,6 +1123,12 @@ func StreamRawWithTranslatorOptions(ctx context.Context, client *http.Client, ep
 		}
 		resp, err = client.Do(req)
 		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				if errors.Is(ctxErr, context.DeadlineExceeded) {
+					return nil, &UpstreamError{Message: "upstream request timeout: " + err.Error(), Status: http.StatusGatewayTimeout, AccountFault: false}
+				}
+				return nil, &UpstreamError{Message: "upstream request cancelled: " + err.Error(), Status: model.StatusClientClosedRequest, Code: "client_disconnected", AccountFault: false}
+			}
 			return nil, &UpstreamError{Message: "upstream request failed: " + err.Error(), Status: http.StatusBadGateway}
 		}
 		if resp.StatusCode < http.StatusBadRequest {

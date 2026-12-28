@@ -5,7 +5,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
-	"runtime"
 	"strings"
 	"time"
 )
@@ -353,16 +352,18 @@ func isIPAddress(host string) bool {
 	return true
 }
 
-// clientPlatform 返回 X-Client-Platform 取值（windows/macos/linux）。
-func clientPlatform() string {
-	switch runtime.GOOS {
-	case "windows":
-		return "windows"
-	case "darwin":
-		return "macos"
-	default:
-		return "linux"
+// clientPlatform 返回本客户端出站自报的平台（X-Client-Platform）。
+// 配置了 ClientPlatform 时以配置为准；否则固定报 windows —— 本客户端模拟的是
+// Windows 桌面端 5.13.2（带设备令牌），官方 5.13.2 没有 Linux 版，在 Linux
+// 服务器上跑时不能按宿主 GOOS 报 linux，否则会形成「自称 linux 却带设备令牌」
+// 的不一致指纹，正是上游会判成「设备令牌缺失的可疑客户端」的那类。
+func (c *Client) clientPlatform() string {
+	if c != nil {
+		if v := strings.ToLower(strings.TrimSpace(c.cfg.ClientPlatform)); v != "" {
+			return v
+		}
 	}
+	return "windows"
 }
 
 // ChatUserAgent 返回对话请求使用的 User-Agent；未单独配置时回退到平台默认对话 UA。

@@ -17,43 +17,16 @@ import (
 const nativeSettingsKey = "backend:buddy:native"
 
 // nativeSettings 是设置页「上游配置」保存的原生上游参数；指针为 nil 表示未覆盖，沿用环境变量。
+// 客户端标识、设备/风控与等待预算等内部参数已固定为平台内置默认值，不再持久化。
 type nativeSettings struct {
-	Endpoint           *string   `json:"endpoint,omitempty"`
-	Endpoints          *[]string `json:"endpoints,omitempty"`
-	PrefixPath         *string   `json:"prefix_path,omitempty"`
-	Platform           *string   `json:"platform,omitempty"`
-	UserAgent          *string   `json:"user_agent,omitempty"`
-	IDEVersion         *string   `json:"ide_version,omitempty"`
-	AccountMinInterval *float64  `json:"account_min_interval,omitempty"`
-
-	// 客户端标识。
-	AuthType       *string `json:"auth_type,omitempty"`
-	IDEType        *string `json:"ide_type,omitempty"`
-	IDEName        *string `json:"ide_name,omitempty"`
-	Product        *string `json:"product,omitempty"`
-	ProductVersion *string `json:"product_version,omitempty"`
-	ClientProduct  *string `json:"client_product,omitempty"`
-	ClientVersion  *string `json:"client_version,omitempty"`
-	EnvID          *string `json:"env_id,omitempty"`
-
-	// 设备/风控。
-	Qimei36                   *string `json:"qimei36,omitempty"`
-	ClickID                   *string `json:"click_id,omitempty"`
-	MediaCode                 *string `json:"media_code,omitempty"`
-	DeviceName                *string `json:"device_name,omitempty"`
-	FallbackIP                *string `json:"fallback_ip,omitempty"`
-	TuringChannelID           *string `json:"turing_channel_id,omitempty"`
-	TuringOverseaChannelID    *string `json:"turing_oversea_channel_id,omitempty"`
-	TuringServerURL           *string `json:"turing_server_url,omitempty"`
-	HTTPDNSBootstrapIPs       *string `json:"httpdns_bootstrap_ips,omitempty"`
-	HTTPDNSToken              *string `json:"httpdns_token,omitempty"`
-	EnterpriseSkipDeviceToken *bool   `json:"enterprise_skip_device_token,omitempty"`
-
-	// 设备令牌等待预算（秒）。
-	DeviceWaitScenario *float64 `json:"device_wait_scenario,omitempty"`
-	DeviceWaitDefault  *float64 `json:"device_wait_default,omitempty"`
-	DeviceInitWait     *float64 `json:"device_init_wait,omitempty"`
-	DeviceTotalWait    *float64 `json:"device_total_wait,omitempty"`
+	Endpoint                  *string   `json:"endpoint,omitempty"`
+	Endpoints                 *[]string `json:"endpoints,omitempty"`
+	PrefixPath                *string   `json:"prefix_path,omitempty"`
+	Platform                  *string   `json:"platform,omitempty"`
+	UserAgent                 *string   `json:"user_agent,omitempty"`
+	IDEVersion                *string   `json:"ide_version,omitempty"`
+	AccountMinInterval        *float64  `json:"account_min_interval,omitempty"`
+	EnterpriseSkipDeviceToken *bool     `json:"enterprise_skip_device_token,omitempty"`
 }
 
 // loadNativeSettings 读取已保存的原生上游设置；没有记录时返回空设置。
@@ -133,74 +106,8 @@ func (p *Provider) effectiveNativeConfig(ctx context.Context) account.Config {
 	if saved.IDEVersion != nil {
 		cfg.IDEVersion = *saved.IDEVersion
 	}
-	if saved.AuthType != nil {
-		cfg.AuthType = *saved.AuthType
-	}
-	if saved.IDEType != nil {
-		cfg.IDEType = *saved.IDEType
-	}
-	if saved.IDEName != nil {
-		cfg.IDEName = *saved.IDEName
-	}
-	if saved.Product != nil {
-		cfg.Product = *saved.Product
-	}
-	if saved.ProductVersion != nil {
-		cfg.ProductVersion = *saved.ProductVersion
-	}
-	if saved.ClientProduct != nil {
-		cfg.ClientProduct = *saved.ClientProduct
-	}
-	if saved.ClientVersion != nil {
-		cfg.ClientVersion = *saved.ClientVersion
-	}
-	if saved.EnvID != nil {
-		cfg.EnvID = *saved.EnvID
-	}
-	if saved.Qimei36 != nil {
-		cfg.Qimei36 = *saved.Qimei36
-	}
-	if saved.ClickID != nil {
-		cfg.ClickID = *saved.ClickID
-	}
-	if saved.MediaCode != nil {
-		cfg.MediaCode = *saved.MediaCode
-	}
-	if saved.DeviceName != nil {
-		cfg.DeviceName = *saved.DeviceName
-	}
-	if saved.FallbackIP != nil {
-		cfg.FallbackIP = *saved.FallbackIP
-	}
-	if saved.TuringChannelID != nil {
-		cfg.TuringChannelID = *saved.TuringChannelID
-	}
-	if saved.TuringOverseaChannelID != nil {
-		cfg.TuringOverseaChannelID = *saved.TuringOverseaChannelID
-	}
-	if saved.TuringServerURL != nil {
-		cfg.TuringServerURL = *saved.TuringServerURL
-	}
-	if saved.HTTPDNSToken != nil {
-		cfg.HTTPDNSToken = *saved.HTTPDNSToken
-	}
-	if saved.HTTPDNSBootstrapIPs != nil {
-		cfg.HTTPDNSBootstrapIPs = splitListText(*saved.HTTPDNSBootstrapIPs)
-	}
 	if saved.EnterpriseSkipDeviceToken != nil {
 		cfg.EnterpriseSkipDeviceToken = *saved.EnterpriseSkipDeviceToken
-	}
-	if saved.DeviceWaitScenario != nil {
-		cfg.DeviceWaitScenario = secondsToDuration(*saved.DeviceWaitScenario)
-	}
-	if saved.DeviceWaitDefault != nil {
-		cfg.DeviceWaitDefault = secondsToDuration(*saved.DeviceWaitDefault)
-	}
-	if saved.DeviceInitWait != nil {
-		cfg.DeviceInitWait = secondsToDuration(*saved.DeviceInitWait)
-	}
-	if saved.DeviceTotalWait != nil {
-		cfg.DeviceTotalWait = secondsToDuration(*saved.DeviceTotalWait)
 	}
 	if saved.AccountMinInterval != nil {
 		cfg.AccountMinInterval = secondsToDuration(*saved.AccountMinInterval)
@@ -254,75 +161,4 @@ func (p *Provider) applyNativeSettings(ctx context.Context) {
 		return
 	}
 	p.acctClient.SetAccountMinInterval(secondsToDuration(p.effectiveMinIntervalSeconds(ctx)))
-}
-
-// nativeUpstreamPayload 返回设置页展示的原生上游信息（当前运行中的地址、候选来源与设备令牌状态）。
-func (p *Provider) nativeUpstreamPayload() map[string]any {
-	var cfg account.Config
-	if p != nil && p.acctClient != nil {
-		cfg = p.acctClient.Config()
-	} else {
-		cfg = accountConfigFromEnv().Normalize()
-	}
-	endpoints := append([]string(nil), cfg.Endpoints...)
-	accountMinInterval := cfg.AccountMinInterval
-	if p != nil && p.acctClient != nil {
-		accountMinInterval = p.acctClient.AccountMinInterval()
-	}
-	if accountMinInterval <= 0 {
-		accountMinInterval = account.DefaultAccountInterval
-	}
-	return map[string]any{
-		"endpoint":                     cfg.Endpoint,
-		"endpoints":                    endpoints,
-		"prefix_path":                  cfg.PrefixPath,
-		"platform":                     cfg.Platform,
-		"platform_kind":                string(account.PlatformKindOf(cfg.Platform)),
-		"auth_type":                    cfg.AuthType,
-		"user_agent":                   cfg.UserAgent,
-		"ide_version":                  cfg.IDEVersion,
-		"ide_type":                     cfg.IDEType,
-		"ide_name":                     cfg.IDEName,
-		"product":                      cfg.Product,
-		"product_version":              cfg.ProductVersion,
-		"client_product":               cfg.ClientProduct,
-		"client_version":               cfg.ClientVersion,
-		"env_id":                       cfg.EnvID,
-		"turing_channel_id":            cfg.TuringChannelID,
-		"turing_oversea_channel_id":    cfg.TuringOverseaChannelID,
-		"turing_server_url":            cfg.TuringServerURL,
-		"fallback_ip":                  cfg.FallbackIP,
-		"httpdns_bootstrap_ips":        cfg.HTTPDNSBootstrapIPs,
-		"httpdns_token_set":            cfg.HTTPDNSToken != "",
-		"qimei36_set":                  cfg.Qimei36 != "",
-		"click_id":                     cfg.ClickID,
-		"media_code":                   cfg.MediaCode,
-		"device_name":                  cfg.DeviceName,
-		"device_wait_scenario":         cfg.DeviceWaitScenario.Seconds(),
-		"device_wait_default":          cfg.DeviceWaitDefault.Seconds(),
-		"device_init_wait":             cfg.DeviceInitWait.Seconds(),
-		"device_total_wait":            cfg.DeviceTotalWait.Seconds(),
-		"enterprise_skip_device_token": enterpriseSkipDeviceToken(cfg),
-		"account_min_interval":         accountMinInterval.Seconds(),
-		"device_token_set":             cfg.DeviceToken != "" || cfg.DeviceTokenFile != "",
-		"device_token_unavailable":     cfg.DeviceTokenUnavailable,
-		"device_id":                    cfg.DeviceID,
-		"device_id_file":               cfg.DeviceIDFile,
-		"capabilities":                 p.capabilitiesPayload(cfg),
-	}
-}
-
-// capabilitiesPayload 返回平台能力配置（模型/工具/agent 数量、设备令牌策略与错误码）。
-func (p *Provider) capabilitiesPayload(cfg account.Config) map[string]any {
-	c := account.NewClient(cfg, nil)
-	caps := c.PlatformCapabilities()
-	return map[string]any{
-		"model_count":                  caps.ModelCount,
-		"tool_count":                   caps.ToolCount,
-		"agent_count":                  caps.AgentCount,
-		"enterprise_skip_device_token": caps.EnterpriseSkipDeviceToken,
-		"device_init_wait_seconds":     caps.DeviceInitWait.Seconds(),
-		"device_total_wait_seconds":    caps.DeviceTotalWait.Seconds(),
-		"device_token_error_codes":     caps.DeviceTokenErrorCodes,
-	}
 }

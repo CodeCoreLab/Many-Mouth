@@ -435,11 +435,11 @@ func TestV5CarryPlanRejectsOtherAccount(t *testing.T) {
 		{Role: model.RoleAssistant, Content: []model.ContentPart{{Type: "text", Text: "answer"}}},
 		{Role: model.RoleUser, Content: []model.ContentPart{{Type: "text", Text: "next"}}},
 	}
-	src, tail := v5CarryPlan("acct-B", []*upstream.NativeSession{source}, messages)
+	src, tail := v5CarryPlan("acct-B", []*upstream.NativeSession{source}, messages, nil)
 	if src != nil || len(tail) != 0 {
 		t.Fatalf("cross-account carry = %+v tail=%d, want nil", src, len(tail))
 	}
-	src, tail = v5CarryPlan("acct-A", []*upstream.NativeSession{source}, messages)
+	src, tail = v5CarryPlan("acct-A", []*upstream.NativeSession{source}, messages, nil)
 	if src == nil || src.AccountID != "acct-A" || len(tail) != 1 {
 		t.Fatalf("same-account carry = %+v tail=%d, want acct-A with 1 tail", src, len(tail))
 	}
@@ -477,5 +477,34 @@ func TestPruneExpiredNativeSessions(t *testing.T) {
 	}
 	if len(list) != 1 || list[0].ConversationID != "conv-fresh" {
 		t.Fatalf("sessions after prune = %+v, want only conv-fresh", list)
+	}
+}
+
+func TestNativeSessionListMetaSkipsHistories(t *testing.T) {
+	db := newTestDB(t)
+	st := upstream.NewNativeSessionStore(db)
+	ctx := context.Background()
+	if err := st.Save(ctx, &upstream.NativeSession{
+		ConversationKey: "meta-conv", ConversationID: "conv-1", AccountID: "acct-1",
+		Protocol: "v5", ContextID: "ctx-1", HistoryIDs: []string{"h1"},
+		Histories: []map[string]any{{"history_id": "h1", "source": "user_input"}},
+	}); err != nil {
+		t.Fatalf("save: %v", err)
+	}
+	meta, err := st.ListMeta(ctx, "meta-conv")
+	if err != nil || len(meta) != 1 {
+		t.Fatalf("list meta = %v err=%v", meta, err)
+	}
+	if len(meta[0].Histories) != 0 {
+		t.Fatalf("ListMeta decoded histories: %d", len(meta[0].Histories))
+	}
+	if err := st.EnsureHistories(ctx, meta[0]); err != nil {
+		t.Fatalf("ensure: %v", err)
+	}
+	if len(meta[0].Histories) != 1 || meta[0].Histories[0]["history_id"] != "h1" {
+		t.Fatalf("histories after ensure = %#v", meta[0].Histories)
+	}
+	if err := st.EnsureHistories(ctx, meta[0]); err != nil || len(meta[0].Histories) != 1 {
+		t.Fatalf("second ensure = %v len=%d", err, len(meta[0].Histories))
 	}
 }

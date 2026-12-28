@@ -80,10 +80,9 @@ func (row catalogRow) toModel() model.Model {
 	if row.contextWindow > row.maxOutput {
 		out.PromptMaxTokens = row.contextWindow - row.maxOutput
 	}
-	if row.credits > 0 {
-		cost := row.credits
-		out.UsageCost = &cost
-	}
+	// 倍率 0 表示官方标注免费，同样下发 usage_cost，让管理台显示为 0 而不是空白。
+	cost := row.credits
+	out.UsageCost = &cost
 	return out
 }
 

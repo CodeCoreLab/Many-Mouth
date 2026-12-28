@@ -24,7 +24,12 @@ const SYSTEM_SEGMENTS = new Set([
 
 /** 全局用量接口：用量页固定看全后端，不跟随顶部后端前缀。 */
 function isGlobalUsagePath(path: string): boolean {
-	return path === "/usage" || path.startsWith("/usage/overview") || path.startsWith("/usage/trend");
+	return (
+		path === "/usage" ||
+		path.startsWith("/usage/overview") ||
+		path.startsWith("/usage/live") ||
+		path.startsWith("/usage/trend")
+	);
 }
 
 /** 全局功能接口：模型映射 / 网络代理所有后端共用一份，不跟随顶部后端切换。 */

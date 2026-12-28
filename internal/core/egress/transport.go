@@ -54,6 +54,18 @@ func WithPool(ctx context.Context, providerID, poolID string) context.Context {
 	return context.WithValue(ctx, routeCtxKey{}, routeInfo{provider: strings.ToLower(providerID), poolID: poolID})
 }
 
+// PoolFrom 返回上下文里直接标记的账号池 ID；没有标记时返回空串。
+func PoolFrom(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	info, ok := ctx.Value(routeCtxKey{}).(routeInfo)
+	if !ok {
+		return ""
+	}
+	return info.poolID
+}
+
 // TransportDeriver 是可选接口：基础传输层（如可热更新超时的 DynamicTransport）用它派生出同配置的新 Transport。
 // 返回的 Transport 必须可被调用方修改（独立实例）。
 type TransportDeriver interface {
@@ -226,6 +238,24 @@ func applyProfile(tr *http.Transport, p Profile) error {
 		return fmt.Errorf("unsupported egress type %q", p.Type)
 	}
 	return nil
+}
+
+// NewClientForProfile 返回经指定出口访问外网的 http.Client（用于令牌签发等非账号请求链路）；
+// 调用方用完应关闭其空闲连接。
+func NewClientForProfile(p Profile, timeout time.Duration) (*http.Client, error) {
+	p, err := NormalizeProfile(p)
+	if err != nil {
+		return nil, err
+	}
+	tr := &http.Transport{}
+	if def, ok := http.DefaultTransport.(*http.Transport); ok {
+		tr = def.Clone()
+	}
+	if err := applyProfile(tr, p); err != nil {
+		tr.CloseIdleConnections()
+		return nil, err
+	}
+	return &http.Client{Transport: tr, Timeout: timeout}, nil
 }
 
 // TestResult 是出口连通性测试结果。

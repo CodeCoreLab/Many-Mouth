@@ -5,6 +5,7 @@ import (
 	"runtime"
 	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -24,6 +25,7 @@ const (
 	nifMessage = 0x00000001
 	nifIcon    = 0x00000002
 	nifTip     = 0x00000004
+	nifGuid    = 0x00000020
 
 	imageIcon      = 1
 	lrLoadFromFile = 0x00000010
@@ -82,11 +84,21 @@ type trayIconHost struct {
 	hwnd       uintptr
 	icon       uintptr
 	visible    bool
-	click      func()
+	click      func(right bool, at time.Time)
 	taskbarMsg uint32
 }
 
 var trayHost trayIconHost
+
+// trayIconGUID 固定托盘图标的身份标识。
+// 不设 GUID 时资源管理器按隐藏窗口句柄 + uID 记图标，托盘宿主每次重启（更新 / 重启网关）
+// 句柄都会变，系统就当成了新图标，用户拖动的位置也随之重置；用固定 GUID 可以保留位置。
+var trayIconGUID = [16]byte{
+	0x2E, 0x1C, 0x3F, 0x7A, // Data1 小端
+	0x4D, 0x5B, // Data2 小端
+	0x6F, 0x4E, // Data3 小端
+	0x9A, 0x8B, 0x0C, 0x1D, 0x2E, 0x3F, 0x4A, 0x5B,
+}
 
 func ensureTrayHostClass() {
 	trayHostClassOnce.Do(func() {
@@ -102,7 +114,7 @@ func ensureTrayHostClass() {
 }
 
 // initTrayHost 创建隐藏的消息窗口并启动消息循环；click 为单击 / 右键托盘图标时的回调。
-func initTrayHost(click func()) {
+func initTrayHost(click func(right bool, at time.Time)) {
 	trayHost.mu.Lock()
 	trayHost.click = click
 	if trayHost.ready {
@@ -160,7 +172,7 @@ func trayHostWindowProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 			click := trayHost.click
 			trayHost.mu.Unlock()
 			if click != nil {
-				go click()
+				go click(uint32(lParam) == wmTrayRButtonUp, time.Now())
 			}
 		}
 		return 0
@@ -189,9 +201,10 @@ func trayNotifyData(hwnd, icon uintptr) notifyIconDataW {
 	var nid notifyIconDataW
 	nid.cbSize = uint32(unsafe.Sizeof(nid))
 	nid.hWnd = hwnd
-	nid.uID = 1
+	nid.uID = 0
 	nid.hIcon = icon
-	nid.uFlags = nifMessage | nifIcon | nifTip
+	nid.uFlags = nifMessage | nifIcon | nifTip | nifGuid
+	nid.guidItem = trayIconGUID
 	nid.uCallbackMessage = wmTrayCallback
 	tip, _ := syscall.UTF16FromString("Many Mouth")
 	copy(nid.szTip[:], tip)
@@ -251,7 +264,8 @@ func (h *trayIconHost) hide() {
 		return
 	}
 	nid := trayNotifyData(h.hwnd, h.icon)
-	nid.uFlags = 0
+	// 用 GUID 注册的图标删除时也要带 NIF_GUID，否则删不掉旧图标。
+	nid.uFlags = nifGuid
 	pTrayShellNotifyIcon.Call(nimDelete, uintptr(unsafe.Pointer(&nid)))
 	h.visible = false
 }

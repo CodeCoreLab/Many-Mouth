@@ -32,11 +32,11 @@ func (p *Provider) ResolveSessionKey(ctx context.Context, externalID, namespace 
 		return scoped
 	}
 	if scoped != "" {
-		if list, err := st.List(ctx, scoped); err == nil && len(list) > 0 {
+		if list, err := st.ListMeta(ctx, scoped); err == nil && len(list) > 0 {
 			return scoped
 		}
 	}
-	if list, err := st.List(ctx, external); err == nil && len(list) > 0 {
+	if list, err := st.ListMeta(ctx, external); err == nil && len(list) > 0 {
 		return external
 	}
 	if scoped != "" {
@@ -91,7 +91,7 @@ func (p *Provider) ClearSessions(ctx context.Context, conversationKey string) (i
 		return 0, nil
 	}
 	deleted := 0
-	if sessions, err := st.List(ctx, conversationKey); err == nil {
+	if sessions, err := st.ListMeta(ctx, conversationKey); err == nil {
 		deleted = len(sessions)
 	}
 	if err := st.Clear(ctx, conversationKey, ""); err != nil {
@@ -113,7 +113,7 @@ func (p *Provider) StopSession(ctx context.Context, conversationKey, branchID, a
 	if st == nil {
 		return nil, model.NewAPIError(http.StatusNotFound, "not_found", "session not found")
 	}
-	sessions, err := st.List(ctx, conversationKey)
+	sessions, err := st.ListMeta(ctx, conversationKey)
 	if err != nil {
 		return nil, model.NewAPIError(http.StatusInternalServerError, "internal_error", err.Error())
 	}

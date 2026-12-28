@@ -10,7 +10,7 @@ import (
 )
 
 // TestXhxCreditExhaustedZerosBalance 覆盖积分耗尽适配：业务码 1000007 或文本「积分不足」
-// 都把统一积分快照压到 0、写入 credit_exhausted 事件，并冷却到次日 0:05。
+// 都把统一积分快照压到 0、写入 credit_exhausted 事件，并固定冷却 7 天。
 func TestXhxCreditExhaustedZerosBalance(t *testing.T) {
 	db, cfg := adminTestStore(t)
 	p := New(cfg, db).(*Provider)
@@ -33,8 +33,8 @@ func TestXhxCreditExhaustedZerosBalance(t *testing.T) {
 	}
 	now := float64(time.Now().UnixNano()) / 1e9
 	st := p.statFor("u1")
-	if left := st.cooldownLeft(now); left < 24*3600-5 || left > 24*3600+5 {
-		t.Fatalf("cooldown left = %d, want 86400 (fixed one day)", left)
+	if left := st.cooldownLeft(now); left < 7*24*3600-5 || left > 7*24*3600+5 {
+		t.Fatalf("cooldown left = %d, want 604800 (fixed 7 days)", left)
 	}
 	events, _, _, err := p.store.accountEvents(ctx, "u1", "credit", 20, 0)
 	if err != nil {

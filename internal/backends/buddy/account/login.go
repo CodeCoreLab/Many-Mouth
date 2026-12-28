@@ -10,7 +10,6 @@ import (
 	"net/url"
 	"slices"
 	"strings"
-	"sync/atomic"
 	"time"
 )
 
@@ -107,6 +106,10 @@ type Config struct {
 	EnvID          string
 	DeviceToken    string
 
+	// ClientPlatform 是 X-Client-Platform 自报的平台（windows/macos/linux）。
+	// 留空时：UA 含 windows 则报 windows，否则按宿主 GOOS 推断。
+	ClientPlatform string
+
 	// 以下都是可选项。
 	// Endpoints 是故障转移的候选来源（含首选），留空时只有 Endpoint。
 	Endpoints []string
@@ -134,10 +137,22 @@ type Config struct {
 	TuringChannelID        string
 	TuringOverseaChannelID string
 	TuringServerURL        string
-	DeviceWaitScenario     time.Duration
-	DeviceWaitDefault      time.Duration
-	DeviceInitWait         time.Duration
-	DeviceTotalWait        time.Duration
+	// TuringSDKDir / TuringNode / TuringProductVersion / TuringDeviceToken 控制运行时通过官方
+	// turing-sdk 动态签发真实 X-Device-Token：SDK 目录与 node 命令默认自动发现，TuringDeviceToken
+	// 由 provider.go 按环境变量默认开启。
+	TuringSDKDir         string
+	TuringNode           string
+	TuringProductVersion string
+	TuringDeviceToken    bool
+	// TuringEngine 为空或 native 时用纯 Go 链路签发设备令牌；wine 才走旧的子进程链路。
+	TuringEngine string
+	// DeviceBucketOf 把账号映射到设备桶（虚拟机器）：桶内账号共用设备画像与令牌；
+	// 为空时退回按账号隔离（每个账号一台虚拟机器）。
+	DeviceBucketOf     func(accountID string) DeviceBucket
+	DeviceWaitScenario time.Duration
+	DeviceWaitDefault  time.Duration
+	DeviceInitWait     time.Duration
+	DeviceTotalWait    time.Duration
 	// EnterpriseSkipDeviceToken 强制企业账号跳过设备令牌；CodeBuddy 平台默认开启。
 	EnterpriseSkipDeviceToken bool
 	// AccountMinInterval 是同一账号两次上游调用的最小间隔，零值使用默认 1 秒。
@@ -352,8 +367,6 @@ type Client struct {
 	pacer  *Pacer
 	tokens *deviceTokenSource
 	device *deviceIdentity
-	// dialogEgress 是对话出站脱敏开关；开启时登录建态使用独立的随机设备标识头。
-	dialogEgress atomic.Bool
 }
 
 // NewClient 构造客户端；httpClient 为 nil 时使用 30 秒超时的默认客户端。
@@ -368,6 +381,7 @@ func NewClient(cfg Config, httpClient *http.Client) *Client {
 	c.router = NewRouter(cfg.Circuit)
 	c.pacer = NewPacer(cfg.AccountMinInterval)
 	tokens := newDeviceTokenSource(cfg.DeviceToken, cfg.DeviceTokenFile)
+	tokens.turing = turingSourceFromConfig(cfg)
 	device := newDeviceIdentity(cfg.DeviceID, cfg.DeviceIDFile)
 	c.tokens, c.device = &tokens, &device
 	return c
@@ -496,13 +510,13 @@ func (c *Client) readEnvelope(ctx context.Context, method string, target *url.UR
 			base[key] = value
 		}
 		base[headerClientVersion] = c.cfg.ClientVersion
-		base[headerClientPlatform] = clientPlatform()
+		base[headerClientPlatform] = c.clientPlatform()
 		base[headerClientProduct] = c.cfg.ClientProduct
 	} else {
 		// WorkBuddy 非对话请求动态实测：统一带 X-Request-ID、X-Client-* 与 X-Product，不发 X-IDE-Version。
 		base[headerRequestID] = DialogEgressRandomHex32()
 		base[headerClientVersion] = c.cfg.ClientVersion
-		base[headerClientPlatform] = clientPlatform()
+		base[headerClientPlatform] = c.clientPlatform()
 		base[headerClientProduct] = c.cfg.ClientProduct
 		base[headerProduct] = c.cfg.Product
 	}

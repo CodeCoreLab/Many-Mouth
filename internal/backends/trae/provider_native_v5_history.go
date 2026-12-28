@@ -195,7 +195,7 @@ func v5FirstUserText(history map[string]any) string {
 	return ""
 }
 
-func v5CarryPlan(accountID string, sources []*upstream.NativeSession, messages []model.Message) (*upstream.NativeSession, []model.Message) {
+func v5CarryPlan(accountID string, sources []*upstream.NativeSession, messages []model.Message, load func(*upstream.NativeSession)) (*upstream.NativeSession, []model.Message) {
 	sorted := append([]*upstream.NativeSession(nil), sources...)
 	sort.SliceStable(sorted, func(i, j int) bool {
 		if sorted[i] == nil {
@@ -215,7 +215,13 @@ func v5CarryPlan(accountID string, sources []*upstream.NativeSession, messages [
 		}
 	}
 	for _, source := range sources {
-		if source == nil || source.AccountID != accountID || len(source.Histories) == 0 || len(source.HistoryIDs) == 0 {
+		if source == nil || source.AccountID != accountID {
+			continue
+		}
+		if load != nil {
+			load(source)
+		}
+		if len(source.Histories) == 0 || len(source.HistoryIDs) == 0 {
 			continue
 		}
 		pendingIDs := map[string]bool{}

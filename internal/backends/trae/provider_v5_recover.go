@@ -184,7 +184,7 @@ func pruneReplacedV5Sessions(p *Provider, ctx context.Context, convKey, accountI
 	if p == nil || p.nativeSessions == nil || convKey == "" {
 		return
 	}
-	list, err := p.nativeSessions.List(ctx, convKey)
+	list, err := p.nativeSessions.ListMeta(ctx, convKey)
 	if err != nil {
 		return
 	}

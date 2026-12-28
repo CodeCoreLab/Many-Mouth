@@ -8,7 +8,6 @@ import (
 	"testing"
 
 	"github.com/many-mouth/many-mouth/internal/backends/buddy/account"
-	"github.com/many-mouth/many-mouth/internal/core/config"
 	"github.com/many-mouth/many-mouth/internal/core/model"
 )
 
@@ -95,9 +94,10 @@ func TestBuildRequestBodyDialogEgressShape(t *testing.T) {
 
 func buildDialogEgressBody(t *testing.T, p *Provider, req *model.ChatRequest, dialogEgress bool, accountID string) *openAIChatRequest {
 	t.Helper()
-	body, err := p.buildRequestBodyWithDialogEgress(req, true, "", dialogEgress, accountID)
+	_ = dialogEgress // 请求体形状不再随开关变化
+	body, err := p.buildRequestBody(req, true, accountID)
 	if err != nil {
-		t.Fatalf("buildRequestBodyWithDialogEgress: %v", err)
+		t.Fatalf("buildRequestBody: %v", err)
 	}
 	return body
 }
@@ -109,7 +109,7 @@ func asStringValue(v any) string {
 	return ""
 }
 
-// TestNativeChatDialogEgressSanitizePerAccount 覆盖原生对话开启对话出站脱敏后的完整头/体：
+// TestNativeChatDialogEgressSanitizePerAccount 覆盖原生对话的完整头/体：
 // 同账号同会话会话 id 稳定，不同账号会话 id 不同，每请求标识与追踪标识随机且不折叠。
 func TestNativeChatDialogEgressSanitizePerAccount(t *testing.T) {
 	t.Setenv("BUDDY_ACCOUNT_MIN_INTERVAL", "1ms")
@@ -117,7 +117,6 @@ func TestNativeChatDialogEgressSanitizePerAccount(t *testing.T) {
 	t.Setenv("BUDDY_EXTRA_VARS", "")
 	srv, requests := newNativeUpstream(t, nil)
 	p, _, _ := newAuthTestProvider(t, srv.URL)
-	p.ApplyConfig(&config.Config{DialogEgressSanitize: true})
 	seedAccount(t, p, "u-a", srv.URL)
 	seedAccount(t, p, "u-b", srv.URL)
 	for _, accountID := range []string{"u-a", "u-a", "u-b"} {
@@ -198,61 +197,5 @@ func TestNativeChatDialogEgressSanitizePerAccount(t *testing.T) {
 	}
 	if !strings.Contains(a1.Body, `"cache_retention":"long"`) || !strings.Contains(a1.Body, `"harnessMetadata"`) {
 		t.Fatalf("unexpected dialog egress body: %s", a1.Body)
-	}
-}
-
-// TestNativeChatDialogEgressOffDynamicShape 覆盖开关关闭时按动态实测形状发送：会话 id 仍做派生隔离，
-// 请求级标识拆分（Request-ID==Message-ID、Conversation-Request-ID 独立、主请求 Root==Conversation-Request-ID），
-// 不再发送父会话/压缩头，请求体带 stream_options 与动态默认字段且不注入 extra_fields._meta。
-func TestNativeChatDialogEgressOffDynamicShape(t *testing.T) {
-	t.Setenv("BUDDY_ACCOUNT_MIN_INTERVAL", "1ms")
-	srv, requests := newNativeUpstream(t, nil)
-	p, _, _ := newAuthTestProvider(t, srv.URL)
-	seedAccount(t, p, "u-off", srv.URL)
-	for i := 0; i < 2; i++ {
-		stream, err := openNative(p, "u-off", "conv-1")
-		if err != nil {
-			t.Fatalf("chat %d: %v", i, err)
-		}
-		readNativeStream(t, stream)
-	}
-	seen := requests()
-	head := seen[0].Headers
-	messageID := head.Get("X-Conversation-Message-ID")
-	convRequestID := head.Get("X-Conversation-Request-ID")
-	if head.Get("X-Conversation-ID") != account.ConversationHeaderIDForAccount("u-off", "conv-1") {
-		t.Fatalf("default conversation id=%q, want account-scoped sha256-derived", head.Get("X-Conversation-ID"))
-	}
-	if head.Get("X-Conversation-ID") == account.ConversationHeaderIDForAccount("u-other", "conv-1") {
-		t.Fatalf("default conversation id must be isolated per upstream account: %q", head.Get("X-Conversation-ID"))
-	}
-	if messageID == "" || strings.Contains(messageID, "-") || convRequestID == "" || convRequestID == messageID ||
-		head.Get("X-Request-ID") != messageID || head.Get("X-Root-Request-ID") != convRequestID {
-		t.Fatalf("default request ids mismatch: message=%q conv=%q req=%q root=%q",
-			messageID, convRequestID, head.Get("X-Request-ID"), head.Get("X-Root-Request-ID"))
-	}
-	if head.Get("X-Parent-Conversation-ID") != "" || head.Get("X-Compaction") != "" || head.Get("X-Context-Compacted") != "" {
-		t.Fatalf("default parent/compaction headers must be omitted: %v", head)
-	}
-	if head.Get("X-Agent-Runtime") != account.DefaultAgentRuntime {
-		t.Fatalf("default runtime=%q, want %q", head.Get("X-Agent-Runtime"), account.DefaultAgentRuntime)
-	}
-	if head.Get("X-Feature-Module") != account.DefaultFeatureModule || head.Get("X-Private-Data") != account.DefaultPrivateData {
-		t.Fatalf("default feature/private headers mismatch: %v", head)
-	}
-	if seen[0].Body != seen[1].Body {
-		t.Fatalf("same conversation body must be stable for prompt cache:\n%s\n%s", seen[0].Body, seen[1].Body)
-	}
-	body := seen[0].Body
-	for _, field := range []string{
-		`"stream":true`, `"stream_options":{"include_usage":true}`, `"cache_retention":"long"`,
-		`"temperature":0.9`, `"max_tokens":64000`, `"verbosity":"high"`, `"reasoning_summary":"auto"`, `"harnessMetadata"`,
-	} {
-		if !strings.Contains(body, field) {
-			t.Fatalf("default body missing %s: %s", field, body)
-		}
-	}
-	if strings.Contains(body, `"extra_fields"`) || strings.Contains(body, `"_meta"`) {
-		t.Fatalf("default body must not inject extra_fields/_meta: %s", body)
 	}
 }

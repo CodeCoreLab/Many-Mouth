@@ -266,15 +266,6 @@ func (p *Provider) importAccount(ctx context.Context, imported *account.Imported
 	if err != nil {
 		return nil, err
 	}
-	// 导入共享真实设备时按账号隔离，禁止多个账号直接复用同一个原始 device.DeviceID。
-	if rec != nil && p.accounts.DeviceSharedWithOther(ctx, rec.ID, device.DeviceID, device.MachineID) {
-		isolated := isolateDialogEgressDevice(rec.ID, device)
-		if err := p.accounts.SetDevice(ctx, rec.ID, isolated); err == nil {
-			imported.Device = isolated
-			imported.Profile.Device = &isolated
-			device = isolated
-		}
-	}
 	// 所有导入路径都在注册设备前统一落账号池，后续抖动与补注册按池内账号判断。
 	if opts.poolID != "" {
 		if err := p.accounts.SetPool(ctx, rec.ID, opts.poolID); err == nil {
@@ -594,8 +585,7 @@ func (p *Provider) RefreshAccountCredits(ctx context.Context, accountID string) 
 		return nil, errors.New("account has no token")
 	}
 	device, _ := p.accounts.Device(ctx, accountID)
-	device = p.isolateDevice(accountID, device)
-	opts := p.activityOptionsFor(accountID)
+	opts := p.activityOptions()
 	res := upstream.CreditUsage(ctx, p.client, opts, secrets.Token, device)
 	if !res.OK || res.Raw == nil {
 		_ = p.accounts.LogEvent(ctx, accountID, "credit_refresh_failed", res.Message)
@@ -635,7 +625,6 @@ func (p *Provider) TestAccount(ctx context.Context, accountID string) (map[strin
 		d := p.buildDevice(rec.UserID)
 		device = &d
 	}
-	device = p.isolateDevice(accountID, device)
 	webNames, webErr := upstream.WebModelNames(ctx, p.client, p.cfg, p.endpoints, secrets.Token, rec.UserID)
 	detail, ideErr := upstream.IDEDetailParam(ctx, p.client, p.endpoints, secrets.Token, rec.UserID, *device, "chat_v3")
 	web := map[string]any{"ok": webErr == nil, "models": webNames}
@@ -772,7 +761,6 @@ func (p *Provider) catalogRefreshForAccount(ctx context.Context, rec *account.Ac
 		d := p.buildDevice(rec.UserID)
 		device = &d
 	}
-	device = p.isolateDevice(rec.ID, device)
 	payload := upstream.FetchCatalog(ctx, p.endpoints, secrets.Token, rec.UserID, *device, upstream.CatalogFetchOptions{
 		IncludeWeb: true, IncludeIDE: true, Client: p.client, Config: p.cfg,
 	})
@@ -876,14 +864,13 @@ func (p *Provider) RefreshCatalogForAccount(ctx context.Context, accountID strin
 		d := p.buildDevice(rec.UserID)
 		device = &d
 	}
-	device = p.isolateDevice(rec.ID, device)
 	payload := upstream.FetchCatalog(ctx, p.endpoints, secrets.Token, rec.UserID, *device, upstream.CatalogFetchOptions{
 		IncludeWeb: needWeb, IncludeIDE: needIDE, Client: p.client, Config: p.cfg,
 	})
 	if needIDE {
 		// get_mode_info 是官方模型/目录侧的实际调用；失败不影响目录刷新。
 		modeCtx, modeCancel := context.WithTimeout(ctx, 15*time.Second)
-		_ = upstream.GetModeInfo(modeCtx, p.client, p.activityOptionsFor(rec.ID), secrets.Token, device, map[string]any{"function": "chat_v3"})
+		_ = upstream.GetModeInfo(modeCtx, p.client, p.activityOptions(), secrets.Token, device, map[string]any{"function": "chat_v3"})
 		modeCancel()
 	}
 	groups, _ := payload["groups"].(map[string]any)
@@ -1297,14 +1284,6 @@ func (p *Provider) MediaFile(ctx context.Context, jobID string, poster bool) str
 		return ""
 	}
 	return p.media.MediaPath(ctx, jobID, poster)
-}
-
-// MediaCleanup 清理过期媒体任务。
-func (p *Provider) MediaCleanup(ctx context.Context, days int) int {
-	if p.media == nil {
-		return 0
-	}
-	return p.media.CleanupExpired(ctx, days)
 }
 
 // --- Playground ---

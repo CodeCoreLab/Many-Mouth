@@ -79,6 +79,7 @@ func New(cfg *config.Config, db *store.DB, reg *provider.Registry, info *runtime
 	egress.Load(ctx, db, a.box)
 	fingerprint.Load(ctx, db)
 	a.applyPersistedSettings(ctx)
+	a.loadGitHubToken()
 	a.notifyProvidersConfig()
 	if db != nil && db.Read() != nil {
 		if rev, _, err := db.GetSetting(ctx, "config:__revision"); err == nil {
@@ -270,7 +271,7 @@ func providerScope(r *http.Request) string {
 func isSystemOnlyPath(rest string) bool {
 	switch rest {
 	case "/status", "/setup", "/login", "/logout", "/me", "/password",
-		"/update", "/update/apply", "/update/import", "/update/status",
+		"/update", "/update/apply", "/update/import", "/update/status", "/update/token",
 		"/restart", "/audit", "/instance":
 		return true
 	}
@@ -301,6 +302,11 @@ func (a *Admin) dispatchRequest(w http.ResponseWriter, r *http.Request, path, us
 	}
 	if rest, id, ok := a.providerPath(rel); ok {
 		scoped := r.WithContext(context.WithValue(r.Context(), adminProviderContextKey{}, id))
+		// 请求指纹清洗配置按后端命名空间提供，三端共用同一套接口。
+		if rest == "/features/fingerprint-rules" {
+			a.handleFingerprintRules(w, scoped, userID)
+			return
+		}
 		if id == "trae" {
 			if isSystemOnlyPath(rest) {
 				writeAdminError(w, http.StatusNotFound, "not found")
@@ -363,6 +369,9 @@ func (a *Admin) dispatchSystem(w http.ResponseWriter, r *http.Request, path, use
 	case "/update/status":
 		a.handleUpdateStatus(w, r)
 		return
+	case "/update/token":
+		a.handleUpdateToken(w, r, userID)
+		return
 	case "/restart":
 		a.handleRestart(w, r, userID)
 		return
@@ -395,6 +404,9 @@ func (a *Admin) dispatchSystem(w http.ResponseWriter, r *http.Request, path, use
 		return
 	case "/usage", "/usage/overview":
 		a.handleUsageOverview(w, r)
+		return
+	case "/usage/live":
+		a.handleUsageLive(w, r)
 		return
 	case "/usage/trend":
 		a.handleUsageTrend(w, r)
@@ -540,6 +552,9 @@ func (a *Admin) dispatch(w http.ResponseWriter, r *http.Request, path, userID st
 	case "/update/status":
 		a.handleUpdateStatus(w, r)
 		return
+	case "/update/token":
+		a.handleUpdateToken(w, r, userID)
+		return
 	case "/restart":
 		a.handleRestart(w, r, userID)
 		return
@@ -557,6 +572,9 @@ func (a *Admin) dispatch(w http.ResponseWriter, r *http.Request, path, userID st
 		return
 	case "/usage/overview":
 		a.handleUsageOverview(w, r)
+		return
+	case "/usage/live":
+		a.handleUsageLive(w, r)
 		return
 	case "/usage/trend":
 		a.handleUsageTrend(w, r)

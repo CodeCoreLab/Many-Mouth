@@ -37,7 +37,7 @@ func TestV5AdaptBareUnsupportedToolRepliesOnBehalf(t *testing.T) {
 	}))
 	defer server.Close()
 
-	cfg := &config.Config{ModelGateway: server.URL, UsageAPIHost: server.URL, NativeV5SkipCompaction: true}
+	cfg := &config.Config{ModelGateway: server.URL, UsageAPIHost: server.URL}
 	ep := Endpoints{ModelGateway: server.URL}
 	turn := &NativeTurn{ConversationID: "conv-bare", Protocol: "v5", UserMessageID: "m1", RequestSeq: 1}
 	body := map[string]any{"input": map[string]any{"user_message": map[string]any{"messages": []any{}}}}

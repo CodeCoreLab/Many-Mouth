@@ -53,7 +53,7 @@ func TestV5CancelMidStreamDropsDirtySession(t *testing.T) {
 	}))
 	defer server.Close()
 
-	p := newTestProvider(t, &config.Config{ModelGateway: server.URL, NativeTools: true, NativeV5: true, NativeV5SkipCompaction: true, NativeRetries: 0}, newTestDB(t))
+	p := newTestProvider(t, &config.Config{ModelGateway: server.URL, NativeTools: true, NativeV5: true, NativeRetries: 0}, newTestDB(t))
 	p.billing = nil
 	ctx := context.Background()
 	convKey := "conv-v5-cancel-clean"
@@ -141,7 +141,7 @@ func runV5Late409Recovery(t *testing.T, busy bool) {
 	}))
 	defer server.Close()
 	db := newTestDB(t)
-	p := newTestProvider(t, &config.Config{ModelGateway: server.URL, UsageAPIHost: server.URL, NativeTools: true, NativeV5: true, NativeV5SkipCompaction: true, NativeRetries: 0, FirstTokenTimeout: 30}, db)
+	p := newTestProvider(t, &config.Config{ModelGateway: server.URL, UsageAPIHost: server.URL, NativeTools: true, NativeV5: true, NativeRetries: 0, FirstTokenTimeout: 30}, db)
 	p.billing = nil
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()

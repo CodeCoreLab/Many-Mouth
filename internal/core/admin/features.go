@@ -62,18 +62,27 @@ func (a *Admin) handleModelAliases(w http.ResponseWriter, r *http.Request, userI
 	}
 }
 
+// handleFingerprintRules 读写当前后端命名空间的请求指纹清洗配置。
+// 路径 /admin/api/<provider>/features/fingerprint-rules；未带后端前缀时按 trae 处理。
 func (a *Admin) handleFingerprintRules(w http.ResponseWriter, r *http.Request, userID string) {
-	enabled := a.cfg != nil && a.cfg.FingerprintClean
+	provider := providerScope(r)
+	if !fingerprint.ValidProvider(provider) {
+		writeAdminError(w, http.StatusBadRequest, "unsupported provider")
+		return
+	}
+	writeView := func(view fingerprint.RulesView) {
+		adminapi.WriteJSON(w, http.StatusOK, map[string]any{
+			"ok": true, "provider": view.Provider, "enabled": view.Enabled,
+			"builtin": view.Builtin, "custom": view.Custom, "effective": view.Effective,
+		})
+	}
 	switch r.Method {
 	case http.MethodGet:
-		view := fingerprint.ListRules()
-		adminapi.WriteJSON(w, http.StatusOK, map[string]any{
-			"ok": true, "enabled": enabled, "builtin": view.Builtin,
-			"custom": view.Custom, "effective": view.Effective,
-		})
+		writeView(fingerprint.ListRulesFor(provider))
 	case http.MethodPost:
 		var body struct {
-			Items []map[string]any `json:"items"`
+			Enabled *bool            `json:"enabled"`
+			Items   []map[string]any `json:"items"`
 		}
 		if err := decodeJSON(r, &body); err != nil {
 			writeAdminError(w, http.StatusBadRequest, "invalid JSON body")
@@ -85,7 +94,11 @@ func (a *Admin) handleFingerprintRules(w http.ResponseWriter, r *http.Request, u
 				Source: asString(raw["source"]), Target: asString(raw["target"]), Disabled: asBool(raw["disabled"]),
 			})
 		}
-		view, err := fingerprint.Save(r.Context(), a.db, items)
+		enabled := fingerprint.EnabledFor(provider)
+		if body.Enabled != nil {
+			enabled = *body.Enabled
+		}
+		view, err := fingerprint.SaveFor(r.Context(), a.db, provider, enabled, items)
 		if err != nil {
 			var ruleErr *fingerprint.RuleError
 			if errors.As(err, &ruleErr) {
@@ -95,11 +108,8 @@ func (a *Admin) handleFingerprintRules(w http.ResponseWriter, r *http.Request, u
 			}
 			return
 		}
-		a.audit(userID, "feature_fingerprint_rules", fmt.Sprintf("%d rules", len(view.Custom)))
-		adminapi.WriteJSON(w, http.StatusOK, map[string]any{
-			"ok": true, "enabled": enabled, "builtin": view.Builtin,
-			"custom": view.Custom, "effective": view.Effective,
-		})
+		a.audit(userID, "feature_fingerprint_rules", fmt.Sprintf("%s: %d rules", provider, len(view.Custom)))
+		writeView(view)
 	default:
 		writeAdminError(w, http.StatusMethodNotAllowed, "method not allowed")
 	}

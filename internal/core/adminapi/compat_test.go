@@ -42,10 +42,6 @@ func (f *fakeRelayProvider) Capabilities() model.ProviderCapabilities {
 
 func (f *fakeRelayProvider) Models(context.Context) ([]model.Model, error) { return nil, nil }
 
-func (f *fakeRelayProvider) ConfigSnapshot() RelayConfig { return RelayConfig{} }
-
-func (f *fakeRelayProvider) ApplyRelayConfig(RelayConfig) {}
-
 func (f *fakeRelayStatsProvider) AccountStatusSummary(context.Context) AccountStatusSummary {
 	return f.summary
 }

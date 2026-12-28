@@ -341,11 +341,11 @@ func (p *Provider) estimateStaleUsageCredits(ctx context.Context) {
 	cutoff := time.Now().Unix() - int64(buddyUsageEstimateDelay.Seconds())
 	rows, err := p.db.Read().QueryContext(ctx,
 		"SELECT request_id, model, prompt_tokens, completion_tokens, cached_tokens FROM usage_events "+
-			"WHERE COALESCE(NULLIF(provider,''),'trae') = ? AND account_id <> '' AND account_id <> ? "+
+			"WHERE COALESCE(NULLIF(provider,''),'trae') = ? AND account_id <> '' "+
 			"AND COALESCE(transport, '') <> 'playground' "+
 			"AND status >= 200 AND status < 300 AND billing_type = 'unknown' "+
 			"AND (prompt_tokens > 0 OR completion_tokens > 0) AND created_at <= ? ORDER BY id LIMIT ?",
-		providerID, relayAccountID, cutoff, buddyUsageEstimateLimit)
+		providerID, cutoff, buddyUsageEstimateLimit)
 	if err != nil {
 		return
 	}

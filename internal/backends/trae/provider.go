@@ -103,14 +103,15 @@ func NewProvider(cfg *config.Config, db *store.DB) *Provider {
 		log.Printf("[trae] single-process gateway with %d workers: router inflight leases stay in memory (DB lease disabled)", cfg.Workers)
 	}
 	router := account.NewRouter(st, account.RouterOptions{
-		AffinityTTL:         affinity,
-		CooldownSeconds:     int64(cfg.AccountCooldown),
-		DefaultConcurrency:  cfg.DefaultConcurrency,
-		MinCredits:          cfg.MinAccountCredits,
-		PreferExpiring:      cfg.PreferExpiringCredits,
-		ExpiringWindow:      7 * config.SecondsPerDay,
-		RotationIdleSeconds: int64(cfg.AccountRotationIdleSeconds),
-		RotationCreditShare: cfg.AccountRotationCreditShare,
+		AffinityTTL:            affinity,
+		CooldownSeconds:        int64(cfg.AccountCooldown),
+		CreditsCooldownSeconds: int64(cfg.CreditExhaustedCooldownFor(providerID)),
+		DefaultConcurrency:     cfg.DefaultConcurrency,
+		MinCredits:             cfg.MinAccountCredits,
+		PreferExpiring:         cfg.PreferExpiringCredits,
+		ExpiringWindow:         7 * config.SecondsPerDay,
+		RotationIdleSeconds:    int64(cfg.AccountRotationIdleSeconds),
+		RotationCreditShare:    cfg.AccountRotationCreditShare,
 		// 单进程多核共享内存 Router 即可，不再每次 Acquire/Release 写 SQLite 租约；
 		// Shared=true 仅用于多进程部署共享数据库租约。
 		Shared: false,
@@ -236,15 +237,16 @@ func (p *Provider) ApplyConfig(cfg *config.Config) {
 		}
 		// 单进程不再使用 SQLite 在途租约，多核并发由内存计数与 Router 锁保证。
 		p.router.Configure(account.RouterOptions{
-			AffinityTTL:         affinity,
-			CooldownSeconds:     int64(next.AccountCooldown),
-			DefaultConcurrency:  next.DefaultConcurrency,
-			MinCredits:          next.MinAccountCredits,
-			PreferExpiring:      next.PreferExpiringCredits,
-			ExpiringWindow:      7 * config.SecondsPerDay,
-			RotationIdleSeconds: int64(next.AccountRotationIdleSeconds),
-			RotationCreditShare: next.AccountRotationCreditShare,
-			Shared:              false,
+			AffinityTTL:            affinity,
+			CooldownSeconds:        int64(next.AccountCooldown),
+			CreditsCooldownSeconds: int64(next.CreditExhaustedCooldownFor(providerID)),
+			DefaultConcurrency:     next.DefaultConcurrency,
+			MinCredits:             next.MinAccountCredits,
+			PreferExpiring:         next.PreferExpiringCredits,
+			ExpiringWindow:         7 * config.SecondsPerDay,
+			RotationIdleSeconds:    int64(next.AccountRotationIdleSeconds),
+			RotationCreditShare:    next.AccountRotationCreditShare,
+			Shared:                 false,
 		})
 	}
 	if p.refresher != nil {
@@ -448,8 +450,6 @@ func (p *Provider) OpenChat(ctx context.Context, req *model.ChatRequest, acct *m
 	if err != nil {
 		return nil, model.NewAPIError(http.StatusInternalServerError, "account_device_failed", err.Error())
 	}
-	dialogEgress := p.dialogEgressSanitizeEnabled()
-	device = p.isolateDevice(acct.ID, device)
 	catalog, err := p.loadCatalog(ctx)
 	if err != nil {
 		return nil, model.NewAPIError(http.StatusInternalServerError, "catalog_load_failed", err.Error())
@@ -473,15 +473,15 @@ func (p *Provider) OpenChat(ctx context.Context, req *model.ChatRequest, acct *m
 		return p.bindAfterSuccess(webStream, req.ConversationID, acct.ID), nil
 	}
 	textFallback := func() (model.ChatStream, error) {
-		sessionID := requestUpstreamSessionID(req)
-		if dialogEgress {
-			// 对话出站脱敏：会话 id 按账号隔离并保持同一会话内稳定，避免每请求随机导致跨账号关联。
-			convKey := strings.TrimSpace(req.ConversationID)
-			if convKey == "" {
-				convKey = strings.TrimSpace(req.ConversationFamily)
-			}
-			sessionID = dialogEgressSessionUUID(acct.ID, convKey)
+		// 文本通道会话 ID 固定按账号与会话键派生：同一会话稳定复用（对齐官方客户端并保缓存），
+		// 不同账号互不相同。
+		convKey := strings.TrimSpace(req.ConversationID)
+		if convKey == "" {
+			convKey = strings.TrimSpace(req.ConversationFamily)
 		}
+		sessionID := textSessionUUID(acct.ID, convKey)
+		// 同步写回 UpstreamSessionID，保证文本通道账单回查使用上游实际会话 ID。
+		req.UpstreamSessionID = sessionID
 		hasToolResult := false
 		for _, msg := range req.Messages {
 			if msg.Role == model.RoleTool {
@@ -532,7 +532,6 @@ func (p *Provider) OpenChat(ctx context.Context, req *model.ChatRequest, acct *m
 		if p.cfg != nil {
 			trOpts.ReasoningAsContent = p.cfg.ReasoningAsContent
 			trOpts.StrictToolArgs = p.cfg.StrictToolArgs
-			trOpts.StreamToolArgs = p.cfg.NativeV5StreamArgs
 		}
 		trOpts.RatioKey = textHistoryRatioKey(req)
 		if len(req.Tools) > 0 && req.ToolChoice != nil && req.ToolChoice.Mode == "required" && !hasToolResult {
@@ -607,16 +606,6 @@ func textHistoryRatioKey(req *model.ChatRequest) string {
 		return key
 	}
 	return strings.TrimSpace(req.RequestID)
-}
-
-// requestUpstreamSessionID 返回文本通道会话 ID：优先使用网关分配的每请求独立 ID，缺失时生成 UUID。
-func requestUpstreamSessionID(req *model.ChatRequest) string {
-	if req != nil {
-		if id := strings.TrimSpace(req.UpstreamSessionID); id != "" {
-			return id
-		}
-	}
-	return uuid4()
 }
 
 func uuid4() string {
@@ -832,11 +821,7 @@ func (p *Provider) ensureLocalDevice(ctx context.Context, accountID string) (*ac
 	marker := p.accounts.GetSetting(ctx, "device:mode:"+accountID)
 	if marker == "imported" && device != nil {
 		device.PrivateKeyPEM = privateKey
-		// 共享真实设备（多账号导入同一设备）在请求侧也按账号隔离，不直接使用原始 device.DeviceID。
-		if p.accounts.DeviceSharedWithOther(ctx, accountID, device.DeviceID, device.MachineID) {
-			isolated := isolateDialogEgressDevice(accountID, *device)
-			device = &isolated
-		}
+		// 导入账号的 device_id 可能是合法已注册号，直接沿用，不派生替换（避免未注册设备号触发 4011）。
 		return device, nil
 	}
 	if marker != "simulate" || !isSimulatedDevice(device) {
@@ -1258,14 +1243,6 @@ func (p *Provider) activityOptions() upstream.ActivityOptions {
 	opts.IDEVersion = profile.IDEVersion
 	opts.IDEVersionCode = profile.IDEVersionCode
 	opts.AppID = profile.AppID
-	return opts
-}
-
-// activityOptionsFor 返回绑定账号与脱敏开关的活动/签到接口选项，供上游活动头按账号隔离设备。
-func (p *Provider) activityOptionsFor(accountID string) upstream.ActivityOptions {
-	opts := p.activityOptions()
-	opts.AccountID = accountID
-	opts.DialogEgressSanitize = p.dialogEgressSanitizeEnabled()
 	return opts
 }
 

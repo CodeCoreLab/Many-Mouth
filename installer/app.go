@@ -62,10 +62,9 @@ type App struct {
 	updateState string
 	updateURL   string
 
-	trayOnce      sync.Once
-	clickMu       sync.Mutex
-	clickTimer    *time.Timer
-	lastMenuClose time.Time
+	trayOnce   sync.Once
+	clickMu    sync.Mutex
+	clickTimer *time.Timer
 }
 
 // NewApp 创建应用对象：根据已安装状态与本机启动参数判定安装/更新/卸载模式。
@@ -440,8 +439,10 @@ func (a *App) startTray() {
 
 func (a *App) startTrayWatcher() {
 	a.trayOnce.Do(func() {
+		initToastAppData()
 		initTrayHost(a.onTrayClick)
 		go a.watchGateway()
+		a.startAutoUpdateCheck()
 	})
 }
 
@@ -483,18 +484,13 @@ func (a *App) watchGateway() {
 }
 
 // openTrayMenu 弹出系统原生托盘菜单；选中项的动作在菜单内部执行。
-// 菜单刚被点击托盘图标关掉时，延迟到来的打开请求直接忽略，避免关掉又弹回来。
-func (a *App) openTrayMenu() {
-	a.clickMu.Lock()
-	recentlyClosed := time.Since(a.lastMenuClose) < 350*time.Millisecond
-	a.clickMu.Unlock()
-	if recentlyClosed {
+// at 是触发这次弹出的托盘点击时间：菜单仍在弹出，或菜单是在这次点击之后才关闭的，
+// 说明这次点击只是把已打开的菜单关掉，直接忽略，避免菜单关掉又弹回来。
+func (a *App) openTrayMenu(at time.Time) {
+	if trayMenuIsShowing() || !trayMenuClosedBefore(at) {
 		return
 	}
 	showNativeTrayMenu(a.trayMenuItems)
-	a.clickMu.Lock()
-	a.lastMenuClose = time.Now()
-	a.clickMu.Unlock()
 }
 
 func (a *App) trayMenuItems() []trayMenuEntry {
@@ -502,13 +498,13 @@ func (a *App) trayMenuItems() []trayMenuEntry {
 	auto := a.autostart
 	a.mu.Unlock()
 	return []trayMenuEntry{
-		{Label: "启动网关", Action: func() { a.StartGateway() }},
+		{Label: "启动网关", Icon: trayIconPlay, Action: func() { a.StartGateway() }},
 		a.updateMenuEntry(),
 		{Separator: true},
-		{Label: "开机启动", Checked: auto, KeepOpen: true, Action: func() { a.ToggleAutostart() }},
+		{Label: "开机启动", Toggle: true, Checked: auto, KeepOpen: true, Action: func() { a.ToggleAutostart() }},
 		{Separator: true},
 		a.restartMenuEntry(),
-		{Label: "关闭网关", Action: func() { a.StopGateway() }},
+		{Label: "关闭网关", Icon: trayIconPower, Danger: true, Action: func() { a.StopGateway() }},
 	}
 }
 
@@ -519,11 +515,11 @@ func (a *App) restartMenuEntry() trayMenuEntry {
 	a.mu.Unlock()
 	switch {
 	case restarting:
-		return trayMenuEntry{Label: "重启中...", KeepOpen: true}
+		return trayMenuEntry{Label: "重启中...", Icon: trayIconRestart, KeepOpen: true}
 	case time.Now().Before(okUntil):
-		return trayMenuEntry{Label: "重启成功", KeepOpen: true}
+		return trayMenuEntry{Label: "重启成功", Icon: trayIconRestart, KeepOpen: true}
 	default:
-		return trayMenuEntry{Label: "重启网关", KeepOpen: true, Action: func() { a.startRestartGateway() }}
+		return trayMenuEntry{Label: "重启网关", Icon: trayIconRestart, KeepOpen: true, Action: func() { a.startRestartGateway() }}
 	}
 }
 
@@ -531,19 +527,22 @@ func (a *App) updateMenuEntry() trayMenuEntry {
 	a.updateMu.Lock()
 	state, url := a.updateState, a.updateURL
 	a.updateMu.Unlock()
-	entry := trayMenuEntry{KeepOpen: true}
+	entry := trayMenuEntry{KeepOpen: true, Icon: trayIconDownload}
 	switch state {
 	case updateChecking:
 		entry.Label = "检查中..."
+		entry.Icon = trayIconClock
 	case updateAvailable:
 		entry.Label = "下载更新"
 		entry.KeepOpen = false
 		entry.Action = func() { a.openUpdateURL(url) }
 	case updateUpToDate:
 		entry.Label = "没有更新"
+		entry.Icon = trayIconCheck
 		entry.Action = func() { a.startUpdateCheck() }
 	case updateTimeout:
 		entry.Label = "连接超时"
+		entry.Icon = trayIconClock
 		entry.Action = func() { a.startUpdateCheck() }
 	default:
 		entry.Label = "检查更新"
@@ -552,7 +551,7 @@ func (a *App) updateMenuEntry() trayMenuEntry {
 	return entry
 }
 
-// openUpdateURL 用默认浏览器打开更新安装包的下载地址。
+// openUpdateURL 用默认浏览器打开 Release 页面。
 func (a *App) openUpdateURL(url string) {
 	if url == "" || a.ctx == nil {
 		return
@@ -560,12 +559,22 @@ func (a *App) openUpdateURL(url string) {
 	runtime.BrowserOpenURL(a.ctx, url)
 }
 
-// onTrayClick 托盘左键单击：延迟弹出菜单（双击不再打开网关，只会弹一次菜单）。
-func (a *App) onTrayClick() {
+// onTrayClick 托盘点击：右键立即弹出菜单；左键延迟 260ms 合并双击（双击只弹一次菜单）。
+// 左键等待期间再次点击不重新计时，避免连续点击把菜单一直往后推。
+func (a *App) onTrayClick(right bool, at time.Time) {
+	if right {
+		a.openTrayMenu(at)
+		return
+	}
 	a.clickMu.Lock()
 	defer a.clickMu.Unlock()
 	if a.clickTimer != nil {
-		a.clickTimer.Stop()
+		return
 	}
-	a.clickTimer = time.AfterFunc(260*time.Millisecond, a.openTrayMenu)
+	a.clickTimer = time.AfterFunc(260*time.Millisecond, func() {
+		a.clickMu.Lock()
+		a.clickTimer = nil
+		a.clickMu.Unlock()
+		a.openTrayMenu(at)
+	})
 }

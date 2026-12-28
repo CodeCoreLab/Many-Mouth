@@ -24,7 +24,7 @@ func TestV5AdaptDeferExecuteToolRoundTrip(t *testing.T) {
 	}))
 	defer server.Close()
 
-	cfg := &config.Config{ModelGateway: server.URL, UsageAPIHost: server.URL, NativeV5SkipCompaction: true}
+	cfg := &config.Config{ModelGateway: server.URL, UsageAPIHost: server.URL}
 	ep := Endpoints{ModelGateway: server.URL}
 	turn := &NativeTurn{ConversationID: "conv-1", Protocol: "v5", UserMessageID: "m1", RequestSeq: 1}
 	body := map[string]any{"input": map[string]any{"user_message": map[string]any{"messages": []any{}}}}
@@ -65,7 +65,7 @@ func TestV5AdaptCompactionRequiredFallsBackWithoutPrompt(t *testing.T) {
 		fmt.Fprint(w, "event: request_completion\ndata: {\"status\":\"compaction_required\",\"compact_history_ids\":[\"h1\"]}\n\n")
 	}))
 	defer server.Close()
-	cfg := &config.Config{ModelGateway: server.URL, UsageAPIHost: server.URL, NativeV5SkipCompaction: true}
+	cfg := &config.Config{ModelGateway: server.URL, UsageAPIHost: server.URL}
 	ep := Endpoints{ModelGateway: server.URL}
 	turn := &NativeTurn{ConversationID: "conv-1", Protocol: "v5", UserMessageID: "m1", RequestSeq: 1}
 	body := map[string]any{"input": map[string]any{"user_message": map[string]any{"messages": []any{}}}}

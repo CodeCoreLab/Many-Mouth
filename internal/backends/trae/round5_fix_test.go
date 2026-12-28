@@ -50,7 +50,7 @@ func TestV5DelayedFallbackToV3KeepsV3Hint(t *testing.T) {
 	db := newTestDB(t)
 	p := newTestProvider(t, &config.Config{
 		ModelGateway: server.URL, UsageAPIHost: server.URL, NativeTools: true, NativeV5: true,
-		NativeV5SkipCompaction: true, NativeRetries: 0,
+		NativeRetries: 0,
 	}, db)
 	p.billing = nil
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)

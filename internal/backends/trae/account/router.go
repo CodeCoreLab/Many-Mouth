@@ -20,17 +20,16 @@ import (
 var ErrNoAccount = errors.New("trae: no available account")
 
 const (
-	// 积分耗尽（1008/4008）冷却一天。
-	creditsCooldown = config.SecondsPerDay
 	// 对话粘性默认保留 24 小时。
 	defaultAffinityTTL = config.SecondsPerDay
 )
 
 // RouterOptions 控制选号策略。
 type RouterOptions struct {
-	AffinityTTL        int64
-	CooldownSeconds    int64
-	DefaultConcurrency int
+	AffinityTTL            int64
+	CooldownSeconds        int64
+	CreditsCooldownSeconds int64
+	DefaultConcurrency     int
 	// MinCredits 低于它不再接新请求；没有余额记录的账号不受限。
 	MinCredits float64
 	// PreferExpiring 新对话优先挑有临期积分的账号。
@@ -65,6 +64,9 @@ func NewRouter(store *Store, opts RouterOptions) *Router {
 	}
 	if opts.CooldownSeconds <= 0 {
 		opts.CooldownSeconds = 120
+	}
+	if opts.CreditsCooldownSeconds <= 0 {
+		opts.CreditsCooldownSeconds = int64(config.DefaultCreditExhaustedCooldownSeconds)
 	}
 	if opts.DefaultConcurrency <= 0 {
 		opts.DefaultConcurrency = 3
@@ -160,6 +162,9 @@ func (r *Router) Configure(opts RouterOptions) {
 	}
 	if opts.CooldownSeconds <= 0 {
 		opts.CooldownSeconds = 120
+	}
+	if opts.CreditsCooldownSeconds <= 0 {
+		opts.CreditsCooldownSeconds = int64(config.DefaultCreditExhaustedCooldownSeconds)
 	}
 	if opts.DefaultConcurrency <= 0 {
 		opts.DefaultConcurrency = 3
@@ -564,7 +569,7 @@ func (r *Router) MarkFailure(ctx context.Context, accountID string, err error) {
 	if creditsExhausted(code, reason) {
 		_ = r.store.MarkCreditsSpent(ctx, accountID)
 		_ = r.store.LogEvent(ctx, accountID, "credit_exhausted", truncate(reason, 500))
-		_ = r.store.SetStatus(ctx, accountID, StatusCooldown, truncate(reason, 500), r.now()+creditsCooldown)
+		_ = r.store.SetStatus(ctx, accountID, StatusCooldown, truncate(reason, 500), r.now()+r.opts.CreditsCooldownSeconds)
 		return
 	}
 	switch {

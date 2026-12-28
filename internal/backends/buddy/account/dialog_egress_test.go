@@ -26,14 +26,14 @@ func decodeUserinfo(t *testing.T, raw string) map[string]string {
 	return out
 }
 
-// TestChatHeadersDialogEgressSanitize 覆盖对话出站脱敏开启后的对话头：会话 id 原样使用、请求级标识拆分随机、
+// TestChatHeadersDialogEgressSanitize 覆盖对话头：会话 id 原样使用、请求级标识拆分随机、
 // 条件头按需发送、追踪头随机 4 段 b3、Userinfo 与动态 Agent 默认值符合官方抓包。
 func TestChatHeadersDialogEgressSanitize(t *testing.T) {
 	c := NewClient(Config{Endpoint: "https://www.example.invalid"}, nil)
 	in := ChatHeadersInput{
 		AccessToken: "AT-fake", UID: "u-1", EnterpriseID: "ent-1", Domain: "www.workbuddy.cn",
 		IDSource: "uid", AuthMethod: "bearer", ConversationID: "sess-raw-1",
-		ParentConversationID: "sess-raw-1", DialogEgressSanitize: true,
+		ParentConversationID: "sess-raw-1",
 	}
 	first := headerMap(c.ChatHeaders(in))
 	if first["X-Conversation-ID"] != "sess-raw-1" {
@@ -59,7 +59,7 @@ func TestChatHeadersDialogEgressSanitize(t *testing.T) {
 		t.Fatalf("X-Root-Request-ID=%q must equal X-Conversation-Request-ID=%q", rootRequestID, convRequestID)
 	}
 	// 辅助请求不发 X-Root-Request-ID。
-	aux := headerMap(c.ChatHeaders(ChatHeadersInput{AccessToken: "AT", UID: "u-1", ConversationID: "sess-raw-1", DialogEgressSanitize: true, Auxiliary: true}))
+	aux := headerMap(c.ChatHeaders(ChatHeadersInput{AccessToken: "AT", UID: "u-1", ConversationID: "sess-raw-1", Auxiliary: true}))
 	if _, ok := aux["X-Root-Request-ID"]; ok {
 		t.Fatalf("auxiliary request must omit X-Root-Request-ID: %q", aux["X-Root-Request-ID"])
 	}
@@ -125,7 +125,7 @@ func TestChatHeadersDialogEgressSanitize(t *testing.T) {
 func TestDialogEgressUserinfoOfficialSemantics(t *testing.T) {
 	c := NewClient(Config{Endpoint: "https://www.example.invalid"}, nil)
 	personal := headerMap(c.ChatHeaders(ChatHeadersInput{
-		AccessToken: "AT", UID: "u-personal", AuthMethod: "bearer", ConversationID: "sess-1", DialogEgressSanitize: true,
+		AccessToken: "AT", UID: "u-personal", AuthMethod: "bearer", ConversationID: "sess-1",
 	}))
 	got := decodeUserinfo(t, personal["X-Userinfo"])
 	if len(got) != 2 || got["uin"] != "u-personal" || got["token_source"] != "bearer" {
@@ -135,7 +135,7 @@ func TestDialogEgressUserinfoOfficialSemantics(t *testing.T) {
 		t.Fatal("X-Userinfo must be sent when uid and auth method exist")
 	}
 	noIdentity := headerMap(c.ChatHeaders(ChatHeadersInput{
-		AccessToken: "AT", UID: "u-only", ConversationID: "sess-1", DialogEgressSanitize: true,
+		AccessToken: "AT", UID: "u-only", ConversationID: "sess-1",
 	}))
 	only := decodeUserinfo(t, noIdentity["X-Userinfo"])
 	if len(only) != 2 || only["uin"] != "u-only" || only["token_source"] != DefaultTokenSource {

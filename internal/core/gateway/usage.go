@@ -577,7 +577,7 @@ func (g *Gateway) writeUsageBatchDB(records []usageRecord, timeout time.Duration
 		if rec.EstimateFailure && estimateAppliesTo(rec.Provider, rec.AccountID) {
 			estimateFailures = append(estimateFailures, rec)
 		}
-		if billingOK == 1 && credits > 0 && rec.AccountID != "" && rec.AccountID != "buddy-relay" {
+		if billingOK == 1 && credits > 0 && rec.AccountID != "" {
 			if err := credit.DebitTx(ctx, tx, provider, rec.AccountID, credits, rec.RequestID); err != nil {
 				return err
 			}
@@ -743,22 +743,18 @@ func (g *Gateway) estimateFailedBilling(ctx context.Context, db *sql.DB, request
 }
 
 // estimateAppliesTo 判断一条请求是否参与本地积分估算，provider 为空时按 trae 处理。
-// xhx 的积分由真实账单回写；buddy 原生账号的积分以同步快照为准，
-// 只有中转模式的虚拟账号 buddy-relay 保留估算。
+// xhx 的积分由真实账单回写；buddy 的积分以同步快照为准，两端都不走本地估算。
 func estimateAppliesTo(provider, accountID string) bool {
+	_ = accountID
 	provider = strings.ToLower(strings.TrimSpace(provider))
 	if provider == "" {
 		provider = "trae"
 	}
-	if provider == "xhx" {
-		return false
-	}
-	return provider != "buddy" || strings.TrimSpace(accountID) == "buddy-relay"
+	return provider != "xhx" && provider != "buddy"
 }
 
 // estimateAppliesSQL 是 estimateAppliesTo 的 SQL 写法。
-const estimateAppliesSQL = "(COALESCE(NULLIF(provider,''),'trae') <> 'xhx' AND " +
-	"NOT (COALESCE(NULLIF(provider,''),'trae') = 'buddy' AND COALESCE(account_id,'') <> 'buddy-relay'))"
+const estimateAppliesSQL = "COALESCE(NULLIF(provider,''),'trae') NOT IN ('xhx','buddy')"
 
 func boolInt(v bool) int {
 	if v {

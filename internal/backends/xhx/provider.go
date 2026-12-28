@@ -128,6 +128,10 @@ func xhxPoolResolver(db *store.DB) func(string) string {
 
 func (p *Provider) ID() string          { return p.id }
 func (p *Provider) DisplayName() string { return p.displayName }
+
+// ModelIDSeparator 声明管理接口里的模型 ID 使用 xhx- 前缀（与 /v1/models 一致），不使用 xhx/。
+func (p *Provider) ModelIDSeparator() string { return "-" }
+
 func (p *Provider) Capabilities() model.ProviderCapabilities {
 	return model.ProviderCapabilities{
 		Tools: true, Multimodal: true, NativeTools: true,
@@ -310,9 +314,8 @@ func (p *Provider) Models(ctx context.Context) ([]model.Model, error) {
 			MaxOutput: item.MaxTokens, PromptMaxTokens: xhxPromptMaxTokens(item.ContextWindow, item.MaxTokens),
 			Multimodal: item.Vision, ToolsSupported: true, MaxMode: xhxMaxMode(item.ContextWindow),
 		}
-		if item.Multiplier > 0 {
-			cost := item.Multiplier
-			m.UsageCost = &cost
+		if cost := item.UsageCost(); cost != nil {
+			m.UsageCost = cost
 		}
 		if item.Thinking != nil {
 			m.ReasoningLevels = append([]string(nil), item.Thinking.Levels...)
@@ -356,9 +359,9 @@ func xhxMaxMode(contextWindow int) bool {
 	return contextWindow >= 950_000
 }
 
-func xhxUsageCost(multiplier float64) any {
-	if multiplier > 0 {
-		return multiplier
+func xhxUsageCost(item catalogModel) any {
+	if cost := item.UsageCost(); cost != nil {
+		return *cost
 	}
 	return nil
 }
@@ -712,7 +715,7 @@ func (p *Provider) ReportFailure(accountID string, err error) {
 			_ = credit.SetZero(context.Background(), p.db, credit.ProviderXhx, accountID)
 		}
 		p.updateBalance(accountID, 0, nil, nil)
-		rule.Kind, rule.Seconds, rule.Penalize = "积分不足", creditsCooldownSeconds, true
+		rule.Kind, rule.Seconds, rule.Penalize = "积分不足", p.creditExhaustedCooldownSeconds(), true
 		if p.store != nil {
 			p.store.addEvent(context.Background(), "credit", accountID, "exhausted", message)
 		}
@@ -728,8 +731,13 @@ func (p *Provider) ReportFailure(accountID string, err error) {
 	}
 }
 
-// creditsCooldownSeconds 是积分耗尽后的固定冷却时长：一天。
-const creditsCooldownSeconds = config.SecondsPerDay
+// creditExhaustedCooldownSeconds 返回积分耗尽后的冷却秒数，取通用设置里的 Xhx 配置，未配置回退默认值。
+func (p *Provider) creditExhaustedCooldownSeconds() int64 {
+	p.mu.RLock()
+	cfg := p.appCfg
+	p.mu.RUnlock()
+	return int64(cfg.CreditExhaustedCooldownFor(providerID))
+}
 
 // isXhxCreditsExhausted 判断错误是否表示账号积分耗尽：业务码 1000007 或文本命中积分不足/余额不足。
 func isXhxCreditsExhausted(code, message string) bool {
@@ -1082,7 +1090,7 @@ func floatFromAnyDefault(v any, def float64) float64 {
 	return def
 }
 
-func (p *Provider) pollLoginQR(ctx context.Context, code string) (map[string]any, error) {
+func (p *Provider) pollLoginQR(ctx context.Context, code, poolID string) (map[string]any, error) {
 	deviceID := newUUID()
 	data, err := p.api.pollLoginQR(ctx, code)
 	if err != nil {
@@ -1119,6 +1127,12 @@ func (p *Provider) pollLoginQR(ctx context.Context, code string) (map[string]any
 	acc, err = p.commitAccount(ctx, acc, "wechat")
 	if err != nil {
 		return nil, err
+	}
+	if strings.TrimSpace(poolID) != "" {
+		if err := p.store.setPoolID(ctx, acc.AccountID, strings.TrimSpace(poolID)); err != nil {
+			return nil, err
+		}
+		acc.PoolID = strings.TrimSpace(poolID)
 	}
 	p.recordAccountEvent(ctx, acc.AccountID, "wechat")
 	return map[string]any{"status": "success", "account": p.accountView(acc)}, nil
@@ -1994,7 +2008,7 @@ func (p *Provider) testAccount(ctx context.Context, accountID, modelName string)
 		}
 	}
 	modelName = strings.TrimSpace(modelName)
-	// 管理接口的模型 ID 带 xhx/ 前缀，发给上游前去掉，兼容裸 ID。
+	// 管理接口的模型 ID 带 xhx- 前缀，发给上游前去掉，兼容裸 ID。
 	modelName = strings.TrimPrefix(modelName, providerID+"/")
 	modelName = strings.TrimPrefix(modelName, providerID+"-")
 	if modelName == "" {
@@ -2007,10 +2021,9 @@ func (p *Provider) testAccount(ctx context.Context, accountID, modelName string)
 		"max_tokens": 8,
 	}
 	sessionID, turnID, title := sessionMeta([]map[string]any{{"role": "user", "content": "ping"}})
-	if p.dialogEgressSanitizeEnabled() {
-		sessionID = xhxDialogEgressSessionID(acc.AccountID, "xhx-test:"+acc.AccountID)
-		turnID = xhxTurnIDFor(acc.AccountID, "xhx-test:"+newUUID(), true)
-	}
+	// 测试请求同样按账号派生稳定 session、每请求派生 turn，与正式对话保持一致。
+	sessionID = xhxSessionIDFor(acc.AccountID, "xhx-test:"+acc.AccountID)
+	turnID = xhxTurnIDFor(acc.AccountID, "xhx-test:"+newUUID())
 	payload, err := p.api.chat(ctx, acc.AccessToken, body, sessionID, turnID, title, orgCodeForAccount(acc), firstNonEmptyString(systemOSVersion(), virtualDeviceOSVersion(acc.AccountID)))
 	if err != nil {
 		rule := classifyError(err)
@@ -2113,8 +2126,8 @@ func (p *Provider) modelsData(r *http.Request, refresh bool) map[string]any {
 		}
 		displayName := firstNonEmptyString(strings.TrimSpace(item.DisplayName), item.Name)
 		modelID := item.Name
-		if !strings.HasPrefix(modelID, providerID+"/") {
-			modelID = providerID + "/" + modelID
+		if !strings.HasPrefix(modelID, providerID+"-") {
+			modelID = providerID + "-" + modelID
 		}
 		models = append(models, map[string]any{
 			"id": modelID, "raw_id": item.Name, "name": displayName, "provider": providerID, "series": providerID,
@@ -2124,7 +2137,7 @@ func (p *Provider) modelsData(r *http.Request, refresh bool) map[string]any {
 			"is_default":     item.Default,
 			"context_window": item.ContextWindow, "max_context": item.ContextWindow,
 			"max_output": item.MaxTokens, "prompt_max_tokens": xhxPromptMaxTokens(item.ContextWindow, item.MaxTokens),
-			"max_tokens": item.MaxTokens, "multiplier": item.Multiplier, "usage_cost": xhxUsageCost(item.Multiplier),
+			"max_tokens": item.MaxTokens, "multiplier": item.Multiplier, "usage_cost": xhxUsageCost(item),
 			"points_multiplier": item.PointsMultiplier, "billing_multiplier": item.BillingMultiplier,
 			"billing_effective_multiplier": item.BillingEffectiveMultiplier, "billing_status": item.BillingStatus,
 			"billing_discounts": item.BillingDiscounts, "upgrade_pricing": item.UpgradePricing, "free_pricing": item.FreePricing,

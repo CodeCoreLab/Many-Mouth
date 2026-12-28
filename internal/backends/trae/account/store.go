@@ -359,37 +359,6 @@ FROM account_devices WHERE account_id = ?`, accountID).Scan(
 	return &d, nil
 }
 
-// DeviceSharedWithOther 判断该设备标识（DeviceID 或 MachineID）是否已被其他账号使用，
-// 用于导入共享真实设备时按账号隔离，避免跨账号复用原始 device.DeviceID。
-func (s *Store) DeviceSharedWithOther(ctx context.Context, accountID, deviceID, machineID string) bool {
-	if s == nil {
-		return false
-	}
-	db, err := s.reader()
-	if err != nil {
-		return false
-	}
-	deviceID = strings.TrimSpace(deviceID)
-	machineID = strings.TrimSpace(machineID)
-	if deviceID != "" {
-		var n int
-		if err := db.QueryRowContext(ctx,
-			"SELECT COUNT(1) FROM account_devices WHERE device_id = ? AND account_id <> ?",
-			deviceID, accountID).Scan(&n); err == nil && n > 0 {
-			return true
-		}
-	}
-	if machineID != "" {
-		var n int
-		if err := db.QueryRowContext(ctx,
-			"SELECT COUNT(1) FROM account_devices WHERE machine_id = ? AND account_id <> ?",
-			machineID, accountID).Scan(&n); err == nil && n > 0 {
-			return true
-		}
-	}
-	return false
-}
-
 // PoolAccountIDs 返回池内全部账号 ID。
 func (s *Store) PoolAccountIDs(ctx context.Context, poolID string) (map[string]struct{}, error) {
 	out := map[string]struct{}{}

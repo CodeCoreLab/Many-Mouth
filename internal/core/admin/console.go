@@ -360,12 +360,9 @@ func (a *Admin) handleModels(w http.ResponseWriter, r *http.Request) {
 							}
 						}
 					}
-					if cost, ok := numVal(entry["usage_cost"]); ok && cost > 0 {
-						current := 0.0
-						if cv, ok := numVal(item["usage_cost"]); ok {
-							current = cv
-						}
-						if cost > current {
+					if cost, ok := numVal(entry["usage_cost"]); ok {
+						current, hasCurrent := numVal(item["usage_cost"])
+						if !hasCurrent || cost > current {
 							item["usage_cost"] = cost
 						}
 					}

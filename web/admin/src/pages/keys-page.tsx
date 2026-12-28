@@ -603,12 +603,13 @@ function CreateKeyDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent>
-        <DialogHeader>
+      <DialogContent className="flex max-h-[85vh] flex-col overflow-y-hidden">
+        <DialogHeader className="shrink-0">
           <DialogTitle>创建密钥</DialogTitle>
           <DialogDescription>创建后可在列表中重复复制完整密钥。</DialogDescription>
         </DialogHeader>
-        <form onSubmit={submit} className="flex flex-col gap-4">
+        <form onSubmit={submit} className="flex min-h-0 flex-1 flex-col gap-4">
+          <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto overscroll-contain pr-1">
           <FormField label="名称" htmlFor="key-name">
             <Input
               id="key-name"
@@ -634,7 +635,7 @@ function CreateKeyDialog({
           <FormField
             label="服务后端"
             htmlFor="key-backend"
-            hint="全部：返回并可使用所有后端模型；指定后端：仅返回并使用该后端模型"
+            hint="选择全部后端可使用所有后端模型，指定后端则仅使用该后端模型"
           >
             <ServiceBackendSelect
               id="key-backend"
@@ -725,7 +726,8 @@ function CreateKeyDialog({
               <p className="text-xs text-muted">配额为 0 表示不限制。</p>
             </div>
           </details>
-          <DialogFooter>
+          </div>
+          <DialogFooter className="shrink-0">
             <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
               取消
             </Button>
@@ -1014,7 +1016,7 @@ function KeyBackendDialog({
         <DialogHeader>
           <DialogTitle>服务后端</DialogTitle>
           <DialogDescription>
-            「{keyRecord?.name || "未命名"}」使用的后端；全部：返回并使用所有后端模型；指定：仅使用该后端模型。
+            服务后端决定该密钥可用的模型范围：全部后端可使用所有后端模型，指定后端则仅使用该后端模型。
           </DialogDescription>
         </DialogHeader>
         <ServiceBackendSelect value={serviceBackend} onChange={setServiceBackend} />
@@ -1049,6 +1051,7 @@ function AccessDialog({
       title="接入入口"
       description="业务密钥在「密钥」页创建；以下地址使用同源服务。"
       className="max-w-2xl"
+      scrollBody
       footer={
         <Button variant="outline" onClick={() => onOpenChange(false)}>
           关闭

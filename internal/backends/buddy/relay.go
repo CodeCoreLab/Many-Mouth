@@ -2,7 +2,6 @@ package buddy
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -18,73 +17,12 @@ import (
 	"github.com/many-mouth/many-mouth/internal/core/model"
 )
 
-// OpenChat 按账号选择转发方式：中转模式的虚拟账号请求中转地址，
-// 原生账号则用该账号的令牌直接请求官方对话接口。
+// OpenChat 用选中账号的令牌直接请求官方对话接口。
 func (p *Provider) OpenChat(ctx context.Context, req *model.ChatRequest, acct *model.AccountRef) (model.ChatStream, error) {
-	if acct != nil && acct.ID != "" && acct.ID != relayAccountID {
-		return p.openNativeChat(ctx, req, acct)
+	if acct == nil || acct.ID == "" {
+		return nil, model.NewAPIError(http.StatusServiceUnavailable, "no_account", "no active account")
 	}
-	return p.openRelayChat(ctx, req)
-}
-
-// openRelayChat 将统一请求转换为 OpenAI Chat Completions 请求并转发到中转上游。
-func (p *Provider) openRelayChat(ctx context.Context, req *model.ChatRequest) (model.ChatStream, error) {
-	p.mu.RLock()
-	baseURL, apiKey := p.baseURL, p.apiKey
-	p.mu.RUnlock()
-	if baseURL == "" {
-		return nil, model.NewAPIError(http.StatusServiceUnavailable, p.id+"_unconfigured",
-			fmt.Sprintf("%s provider is not configured: set %sBASE_URL", p.id, strings.ToUpper(p.id)+"_"))
-	}
-	if req == nil {
-		return nil, model.NewAPIError(http.StatusBadRequest, "invalid_request", "request is nil")
-	}
-
-	body, err := p.buildRequest(req)
-	if err != nil {
-		return nil, model.NewAPIError(http.StatusBadRequest, "invalid_request", err.Error())
-	}
-	payload, err := json.Marshal(body)
-	if err != nil {
-		return nil, model.NewAPIError(http.StatusInternalServerError, p.id+"_encode_error", err.Error())
-	}
-
-	url := relayChatURL(baseURL, p.platformKind())
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(payload))
-	if err != nil {
-		return nil, model.NewAPIError(http.StatusBadGateway, p.id+"_request_error", err.Error())
-	}
-	httpReq.Header.Set("Content-Type", "application/json")
-	// 动态实测：对话请求（含流式）均使用 Accept: application/json。
-	httpReq.Header.Set("Accept", "application/json")
-	if apiKey != "" {
-		httpReq.Header.Set("Authorization", "Bearer "+apiKey)
-	}
-	if p.dialogEgressSanitizeEnabled() {
-		httpReq.Header.Set("X-Request-Id", account.DialogEgressRandomHex32())
-	} else if req.RequestID != "" {
-		httpReq.Header.Set("X-Request-Id", req.RequestID)
-	}
-
-	resp, err := p.client.Do(httpReq)
-	if err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return nil, model.NewAPIError(http.StatusGatewayTimeout, p.id+"_timeout", err.Error())
-		}
-		return nil, model.NewAPIError(http.StatusBadGateway, p.id+"_upstream_unreachable", err.Error())
-	}
-
-	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		defer resp.Body.Close()
-		return nil, p.decodeHTTPError(resp)
-	}
-
-	if req.Stream {
-		p.inflight.Add(1)
-		return &inflightStream{ChatStream: newSSEStream(p.id, resp.Body), provider: p}, nil
-	}
-	defer resp.Body.Close()
-	return p.decodeNonStream(resp.Body)
+	return p.openNativeChat(ctx, req, acct)
 }
 
 type inflightStream struct {
@@ -110,27 +48,10 @@ func (s *inflightStream) Close() error {
 	return s.ChatStream.Close()
 }
 
-// buildRequest 将统一 IR 请求转换为中转模式的 OpenAI Chat Completions 请求体。
-func (p *Provider) buildRequest(req *model.ChatRequest) (*openAIChatRequest, error) {
-	p.mu.RLock()
-	modelPrefix := p.modelPrefix
-	p.mu.RUnlock()
-	return p.buildRequestBodyWithDialogEgress(req, req.Stream, modelPrefix, p.dialogEgressSanitizeEnabled(), relayAccountID)
-}
-
-// buildRequestBody 将统一 IR 请求转换为 OpenAI Chat Completions 请求体（默认行为，对话出站脱敏关闭）。
-func (p *Provider) buildRequestBody(req *model.ChatRequest, stream bool, modelPrefix string) (*openAIChatRequest, error) {
-	return p.buildRequestBodyWithDialogEgress(req, stream, modelPrefix, false, "")
-}
-
-// buildRequestBodyWithDialogEgress 将统一 IR 请求转换为 OpenAI Chat Completions 请求体；
-// stream 决定是否向上游请求流式响应，modelPrefix 非空时补在模型名前。
-// dialogEgress 开启时按动态抓包结论调整 cache_retention、extra_vars 与 extra_fields._meta 形状。
-func (p *Provider) buildRequestBodyWithDialogEgress(req *model.ChatRequest, stream bool, modelPrefix string, dialogEgress bool, accountID string) (*openAIChatRequest, error) {
+// buildRequestBody 将统一 IR 请求转换为官方对话接口的请求体；
+// stream 决定是否向上游请求流式响应，accountID 用于按账号隔离会话上下文标识。
+func (p *Provider) buildRequestBody(req *model.ChatRequest, stream bool, accountID string) (*openAIChatRequest, error) {
 	modelName := req.Model
-	if modelPrefix != "" && modelName != "" && !strings.HasPrefix(modelName, modelPrefix) {
-		modelName = modelPrefix + modelName
-	}
 
 	reasoningEffort := reasoningEffortFor(modelName, req.ReasoningEffort)
 	switch strings.ToLower(strings.TrimSpace(req.ReasoningEffort)) {
@@ -147,7 +68,7 @@ func (p *Provider) buildRequestBodyWithDialogEgress(req *model.ChatRequest, stre
 		TopP:             req.TopP,
 		ReasoningEffort:  reasoningEffort,
 		ReasoningSummary: "auto",
-		CacheRetention:   cacheRetentionForDialogEgress(req, dialogEgress),
+		CacheRetention:   cacheRetentionFor(req),
 	}
 	if !auxiliary {
 		// 动态实测主对话请求默认值：temperature 0.9、max_tokens 64000、verbosity high；辅助请求不带这些字段。
@@ -199,26 +120,9 @@ func (p *Provider) buildRequestBodyWithDialogEgress(req *model.ChatRequest, stre
 	return out, nil
 }
 
-// relayChatURL 按平台拼接中转对话路径：官方根地址统一用 /v2/chat/completions；
-// 已带 /v1 或 /v2 的地址（常见第三方镜像）保留前缀只补 /chat/completions。
-func relayChatURL(baseURL string, kind account.PlatformKind) string {
-	_ = kind
-	base := strings.TrimRight(baseURL, "/")
-	if strings.HasSuffix(base, "/v1") || strings.HasSuffix(base, "/v2") {
-		return base + "/chat/completions"
-	}
-	return base + "/v2/chat/completions"
-}
-
-// cacheRetentionFor 返回请求的缓存保留策略（short/long），可由 BUDDY_CACHE_RETENTION 覆盖。
+// cacheRetentionFor 按动态实测默认使用 long，可由 BUDDY_CACHE_RETENTION 覆盖为 short/long。
 func cacheRetentionFor(req *model.ChatRequest) string {
-	return cacheRetentionForDialogEgress(req, false)
-}
-
-// cacheRetentionForDialogEgress 按动态实测默认使用 long，可由 BUDDY_CACHE_RETENTION 覆盖为 short/long。
-func cacheRetentionForDialogEgress(req *model.ChatRequest, dialogEgress bool) string {
 	_ = req
-	_ = dialogEgress
 	if raw := strings.ToLower(strings.TrimSpace(os.Getenv("BUDDY_CACHE_RETENTION"))); raw == "short" || raw == "long" {
 		return raw
 	}
@@ -398,103 +302,6 @@ func convertToolChoice(tc *model.ToolChoice) any {
 	}
 }
 
-// decodeHTTPError 将非 2xx 响应解析为统一 APIError。
-func (p *Provider) decodeHTTPError(resp *http.Response) *model.APIError {
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
-	msg := strings.TrimSpace(string(raw))
-	code := p.id + "_upstream_error"
-
-	var env struct {
-		Error   *openAIError `json:"error"`
-		Message string       `json:"message"`
-	}
-	if json.Unmarshal(raw, &env) == nil {
-		if env.Error != nil && env.Error.Message != "" {
-			msg = env.Error.Message
-			if env.Error.Code != nil {
-				if s := fmt.Sprint(env.Error.Code); s != "" && s != "<nil>" {
-					code = s
-				}
-			}
-		} else if env.Message != "" {
-			msg = env.Message
-		}
-	}
-	if msg == "" {
-		msg = resp.Status
-	}
-	status := resp.StatusCode
-	if status < http.StatusBadRequest {
-		status = http.StatusBadGateway
-	}
-	return model.NewAPIError(status, code, msg)
-}
-
-// decodeNonStream 将非流式 JSON 响应转换为事件流。
-func (p *Provider) decodeNonStream(body io.Reader) (model.ChatStream, error) {
-	raw, err := io.ReadAll(body)
-	if err != nil {
-		return nil, model.NewAPIError(http.StatusBadGateway, p.id+"_read_error", err.Error())
-	}
-	var resp openAIChatResponse
-	if err := json.Unmarshal(raw, &resp); err != nil {
-		return nil, model.NewAPIError(http.StatusBadGateway, p.id+"_invalid_response", "invalid upstream response: "+err.Error())
-	}
-	if resp.Error != nil {
-		return nil, p.errorFromUpstream(resp.Error, http.StatusBadGateway)
-	}
-
-	events := make([]model.ChatEvent, 0, 8)
-	if len(resp.Choices) > 0 {
-		choice := resp.Choices[0]
-		if r := firstNonEmpty(choice.Message.ReasoningContent, choice.Message.Reasoning); r != "" {
-			events = append(events, model.ChatEvent{Type: model.EventReasoningDelta, Reasoning: r})
-		}
-		if choice.Message.Content != "" {
-			events = append(events, model.ChatEvent{Type: model.EventTextDelta, Text: choice.Message.Content})
-		}
-		for i, tc := range choice.Message.ToolCalls {
-			delta := &model.ToolCallDelta{
-				Index:     i,
-				ID:        tc.ID,
-				Name:      tc.Function.Name,
-				Arguments: tc.Function.Arguments,
-			}
-			events = append(events, model.ChatEvent{Type: model.EventToolCallDelta, ToolCall: delta})
-			done := *delta
-			done.Done = true
-			events = append(events, model.ChatEvent{Type: model.EventToolCallDone, ToolCall: &done})
-		}
-		if resp.Usage != nil {
-			events = append(events, model.ChatEvent{Type: model.EventUsage, Usage: resp.Usage.toModel()})
-		}
-		finish := choice.FinishReason
-		if finish == "" {
-			finish = "stop"
-		}
-		events = append(events, model.ChatEvent{Type: model.EventFinish, FinishReason: finish})
-	} else if resp.Usage != nil {
-		events = append(events, model.ChatEvent{Type: model.EventUsage, Usage: resp.Usage.toModel()})
-	}
-	return &sliceStream{events: events}, nil
-}
-
-func (p *Provider) errorFromUpstream(e *openAIError, fallbackStatus int) *model.APIError {
-	code := p.id + "_upstream_error"
-	if e.Code != nil {
-		if s := fmt.Sprint(e.Code); s != "" && s != "<nil>" {
-			code = s
-		}
-	} else if e.Type != "" {
-		code = e.Type
-	}
-	msg := e.Message
-	if msg == "" {
-		msg = "upstream error"
-	}
-	return model.NewAPIError(fallbackStatus, code, msg)
-}
-
 func firstNonEmpty(values ...string) string {
 	for _, v := range values {
 		if v != "" {
@@ -503,23 +310,6 @@ func firstNonEmpty(values ...string) string {
 	}
 	return ""
 }
-
-// sliceStream 用于非流式响应，一次性预置事件列表。
-type sliceStream struct {
-	events []model.ChatEvent
-	idx    int
-}
-
-func (s *sliceStream) Next(ctx context.Context) (model.ChatEvent, error) {
-	if s.idx >= len(s.events) {
-		return model.ChatEvent{}, io.EOF
-	}
-	ev := s.events[s.idx]
-	s.idx++
-	return ev, nil
-}
-
-func (s *sliceStream) Close() error { return nil }
 
 // sseStream 逐行解析上游 SSE 并产出统一事件。
 type sseStream struct {
@@ -702,14 +492,12 @@ func (s *sseStream) flushFinal() {
 
 func newUpstreamError(id string, e *openAIError, fallbackStatus int) *model.APIError {
 	code := id + "_upstream_error"
-	if e.Code != nil {
-		if s := fmt.Sprint(e.Code); s != "" && s != "<nil>" {
-			code = s
-		}
-	} else if e.Type != "" {
+	if c := e.codeText(); c != "" {
+		code = c
+	} else if e != nil && e.Type != "" {
 		code = e.Type
 	}
-	msg := e.Message
+	msg := e.messageText()
 	if msg == "" {
 		msg = "upstream error"
 	}
@@ -784,9 +572,50 @@ type openAIFunctionDef struct {
 }
 
 type openAIError struct {
-	Message string `json:"message"`
-	Type    string `json:"type"`
+	Message string           `json:"message"`
+	Type    string           `json:"type"`
+	Code    any              `json:"code"`
+	Msg     string           `json:"msg"`
+	Data    *openAIErrorData `json:"data"`
+}
+
+// openAIErrorData 是部分上游把错误业务码包在 error.data 里的嵌套结构：
+// {"error":{"data":{"code":14018,"msg":"..."}}}。
+type openAIErrorData struct {
 	Code    any    `json:"code"`
+	Msg     string `json:"msg"`
+	Message string `json:"message"`
+}
+
+// codeText 返回错误里的业务码文本：优先 error.data.code，其次 error.code。
+func (e *openAIError) codeText() string {
+	if e == nil {
+		return ""
+	}
+	if e.Data != nil && e.Data.Code != nil {
+		if s := fmt.Sprint(e.Data.Code); s != "" && s != "<nil>" {
+			return s
+		}
+	}
+	if e.Code != nil {
+		if s := fmt.Sprint(e.Code); s != "" && s != "<nil>" {
+			return s
+		}
+	}
+	return ""
+}
+
+// messageText 返回错误提示：优先 error.data.msg/message，其次 error.msg/message。
+func (e *openAIError) messageText() string {
+	if e == nil {
+		return ""
+	}
+	if e.Data != nil {
+		if msg := firstNonEmpty(e.Data.Msg, e.Data.Message); msg != "" {
+			return msg
+		}
+	}
+	return firstNonEmpty(e.Msg, e.Message)
 }
 
 type openAIUsage struct {
@@ -908,18 +737,4 @@ type openAIChunk struct {
 	// 官方接口的错误信封字段：业务码非 0 表示出错。
 	Code *int   `json:"code"`
 	Msg  string `json:"msg"`
-}
-
-type openAIChatResponse struct {
-	Choices []struct {
-		Message struct {
-			Content          string                `json:"content"`
-			ReasoningContent string                `json:"reasoning_content"`
-			Reasoning        string                `json:"reasoning"`
-			ToolCalls        []openAIToolCallDelta `json:"tool_calls"`
-		} `json:"message"`
-		FinishReason string `json:"finish_reason"`
-	} `json:"choices"`
-	Usage *openAIUsage `json:"usage"`
-	Error *openAIError `json:"error"`
 }

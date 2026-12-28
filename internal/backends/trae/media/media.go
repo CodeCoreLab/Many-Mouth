@@ -1028,11 +1028,7 @@ func (s *MediaService) accountHeaders(ctx context.Context, acct *account.Account
 			_ = s.Accounts.SetSetting(ctx, "device:registered:"+acct.ID, "0")
 		}
 	}
-	headersDevice := dev
-	if s.Config != nil && s.Config.DialogEgressSanitize {
-		headersDevice = account.IsolateDevice(acct.ID, dev)
-	}
-	headers := upstream.IDEHeaders(s.Ep, secrets.Token, acct.UserID, headersDevice, "chat_v3", "", "")
+	headers := upstream.IDEHeaders(s.Ep, secrets.Token, acct.UserID, dev, "chat_v3", "", "")
 	headers["Accept"] = accept
 	return headers, dev, secrets.Token, nil
 }

@@ -96,6 +96,36 @@ func IsQuotaExhaustedCode(code int) bool {
 	return false
 }
 
+// creditsExhaustedMarkers 是积分/额度耗尽的文案特征：上游只给提示文本、没有可识别业务码时用它兜底。
+var creditsExhaustedMarkers = []string{
+	"积分不足", "积分耗尽", "积分已耗尽", "积分已用完", "积分已用尽", "积分用完", "积分用尽",
+	"额度不足", "额度耗尽", "额度已耗尽", "额度已用完", "额度已用尽", "额度用完", "额度用尽",
+	"配额不足", "配额耗尽", "配额已耗尽", "配额已用完", "配额用尽",
+	"余额不足", "余额耗尽", "余额已耗尽", "余额已用完", "余额已用尽", "余额用完", "余额用尽", "欠费",
+	"exceeded the quota", "quota exceeded", "insufficient quota", "insufficient_quota",
+	"insufficient credit", "insufficient credits", "insufficient_points",
+	"insufficient balance", "insufficient funds", "balance insufficient",
+	"no credit", "no credits", "credit exhausted", "credits exhausted", "credits have been exhausted",
+	"balance exhausted", "quota exhausted", "quota_balance_exhausted",
+}
+
+// IsCreditsExhausted 判断错误是否表示积分/额度耗尽：已知耗尽业务码，或文案命中耗尽提示。
+func IsCreditsExhausted(code int, message string) bool {
+	if IsQuotaExhaustedCode(code) {
+		return true
+	}
+	text := strings.ToLower(strings.TrimSpace(message))
+	if text == "" {
+		return false
+	}
+	for _, marker := range creditsExhaustedMarkers {
+		if strings.Contains(text, marker) {
+			return true
+		}
+	}
+	return false
+}
+
 // IsModelRateLimitCode 判断业务码是否属于账号×模型用量/ token 频控（6000-6004）。
 // 这类限流只影响当前账号×模型，不冷却整个账号。
 func IsModelRateLimitCode(code int) bool {

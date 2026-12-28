@@ -33,8 +33,8 @@ wails build -s -skipbindings -trimpath -o ManyMouth-Setup.exe
 - 安装目录（默认 `%LOCALAPPDATA%\Programs\ManyMouth`）：`ManyMouth.exe`、`VERSION`、`install_mode`（内容 `exe`，网关据此禁用网页端自更新）、`ManyMouth.ico`、`ManyMouth-Setup.exe`、`data/`。
 - 注册表：`HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 的值 `ManyMouth`（开机自启）、`HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\ManyMouth`（卸载项）。
 - 快捷方式：桌面 `Many Mouth.lnk`（可在界面关掉）、开始菜单 `ManyMouth.lnk`，目标均为 `ManyMouth.exe -root <安装目录> -open`。
-- 托盘宿主：网关启动时拉起 `ManyMouth-Setup.exe --tray`（单实例互斥，已有安装器实例时直接退出）；托盘图标只在网关运行时显示，网关退出后宿主退出。托盘菜单：启动网关 / 检查更新 / 开机启动（勾选）/ 重启网关 / 关闭网关。
-- 检查更新：请求 GitHub `taylorpelisse/Many-Mouth` 的 `releases/latest`（60 秒超时）比较版本；有新版本时点「下载更新」用默认浏览器打开 Release 资产下载地址。
+- 托盘宿主：网关启动时拉起 `ManyMouth-Setup.exe --tray`（单实例互斥，已有安装器实例时直接退出）；托盘图标只在网关运行时显示，网关退出后宿主退出。右键菜单是自绘卡片（黑白风格、左侧 lucide 图标，支持悬停 / 键盘 / 右键或点击外部关闭）：启动网关 / 检查更新 / 开机启动（开关状态用绿色、红色对勾图标表示）/ 重启网关 / 关闭网关；托盘图标固定位置，网关重启或更新后不变。
+- 检查更新：请求 GitHub `taylorpelisse/Many-Mouth` 的 `releases/latest`（60 秒超时）比较版本；有新版本时点「下载更新」用默认浏览器打开 Release 页面。托盘宿主启动时会注册 Windows 通知发送方（应用名与图标），并自动检查一次，之后每小时检查一次，发现新版本时弹 Windows 系统通知（点击通知打开 Release 页面，每次检查到新版本都会提醒）。
 
 ## 注意
 

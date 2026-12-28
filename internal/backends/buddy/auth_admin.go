@@ -1,6 +1,8 @@
 package buddy
 
 import (
+	"errors"
+	"io"
 	"net/http"
 	"strings"
 
@@ -31,12 +33,32 @@ func (p *Provider) authHandler() http.Handler {
 }
 
 // handleAuthLoginStart 建态并返回登录页地址；浏览器登录由调用方完成。
+// 请求体可选 {"pool_id":"..."}：登录请求经该号池绑定的出口发出，登录成功后账号进该池。
 func (p *Provider) handleAuthLoginStart(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		adminapi.WriteError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	sess, err := p.auth.Start(r.Context())
+	var body struct {
+		PoolID string `json:"pool_id"`
+	}
+	if err := adminapi.DecodeJSON(r, &body); err != nil && !errors.Is(err, io.EOF) {
+		adminapi.WriteError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	poolID := strings.TrimSpace(body.PoolID)
+	if poolID != "" {
+		pool, err := p.getPool(r.Context(), poolID)
+		if err != nil {
+			adminapi.WriteError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if pool == nil {
+			adminapi.WriteError(w, http.StatusNotFound, "账号池不存在")
+			return
+		}
+	}
+	sess, err := p.auth.Start(r.Context(), poolID)
 	if err != nil {
 		adminapi.WriteError(w, http.StatusBadGateway, err.Error())
 		return
@@ -44,6 +66,7 @@ func (p *Provider) handleAuthLoginStart(w http.ResponseWriter, r *http.Request) 
 	adminapi.WriteJSON(w, http.StatusOK, map[string]any{
 		"ok": true, "state": sess.State, "auth_url": sess.AuthURL,
 		"endpoint": sess.Endpoint, "status": sess.Status, "expires_at": sess.ExpiresAt,
+		"pool_id": sess.PoolID,
 	})
 }
 

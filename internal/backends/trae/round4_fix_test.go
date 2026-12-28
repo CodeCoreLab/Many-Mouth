@@ -428,7 +428,7 @@ func TestV5FallbackStopsContextAndClearsSession(t *testing.T) {
 	db := newTestDB(t)
 	p := newTestProvider(t, &config.Config{
 		ModelGateway: server.URL, NativeTools: true, NativeV5: true,
-		NativeV5SkipCompaction: true, NativeRetries: 0,
+		NativeRetries: 0,
 	}, db)
 	p.billing = nil
 	ctx := context.Background()
@@ -492,7 +492,7 @@ func TestNativeUnsupportedCacheSkipsNativeChannel(t *testing.T) {
 	db := newTestDB(t)
 	p := newTestProvider(t, &config.Config{
 		ModelGateway: server.URL, NativeTools: true, NativeV5: true,
-		NativeV5SkipCompaction: true, NativeRetries: 0,
+		NativeRetries: 0,
 	}, db)
 	p.billing = nil
 	ctx := context.Background()
@@ -626,7 +626,7 @@ func TestV5RewriteReusesExistingContext(t *testing.T) {
 	db := newTestDB(t)
 	p := newTestProvider(t, &config.Config{
 		ModelGateway: server.URL, NativeTools: true, NativeV5: true,
-		NativeV5SkipCompaction: true, NativeRetries: 0,
+		NativeRetries: 0,
 	}, db)
 	p.billing = nil
 	ctx := context.Background()
@@ -1018,7 +1018,7 @@ func TestV5DelayedFallbackUsesTextBridge(t *testing.T) {
 	db := newTestDB(t)
 	p := newTestProvider(t, &config.Config{
 		ModelGateway: server.URL, UsageAPIHost: server.URL, NativeTools: true, NativeV5: true,
-		NativeV5SkipCompaction: true, NativeRetries: 0,
+		NativeRetries: 0,
 	}, db)
 	p.billing = nil
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -1113,7 +1113,7 @@ data: {"status":"completed","finish_reason":"stop"}
 	db := newTestDB(t)
 	p := newTestProvider(t, &config.Config{
 		ModelGateway: server.URL, UsageAPIHost: server.URL, NativeTools: true, NativeV5: true,
-		NativeV5SkipCompaction: true, NativeRetries: 3,
+		NativeRetries: 3,
 	}, db)
 	p.billing = nil
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)

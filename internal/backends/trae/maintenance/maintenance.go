@@ -626,14 +626,6 @@ func (m *AccountMaintenance) act(ctx context.Context, action string, rec account
 			devPtr = device
 		}
 		opts := m.activityOptions()
-		opts.AccountID = rec.ID
-		if m.Config != nil {
-			opts.DialogEgressSanitize = m.Config.DialogEgressSanitize
-		}
-		if opts.DialogEgressSanitize && devPtr != nil {
-			isolated := account.IsolateDevice(rec.ID, *devPtr)
-			devPtr = &isolated
-		}
 		res := upstream.CreditUsage(ctx, m.HTTPClient, opts, secrets.Token, devPtr)
 		if !res.OK || res.Data == nil {
 			_ = m.Accounts.LogEvent(ctx, rec.ID, "credit_refresh_failed", res.Message)

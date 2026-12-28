@@ -191,7 +191,7 @@ export function PoolManageDialog({
               号池管理
             </DialogTitle>
             <DialogDescription>
-              管理当前后端的号池：支持新增、重命名、停用/启用与删除；「全部账号」「未分组」为固定项，不可修改。出口连续 10 次报错将自动停用，重新启用后恢复。临期积分按 7 天内提醒。
+              按号池给账号分组：支持新增、重命名、停用/启用与删除；停用后池内账号不再参与模型请求。「全部账号」「未分组」为固定项，不可修改。
             </DialogDescription>
           </DialogHeader>
 

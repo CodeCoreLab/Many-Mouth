@@ -1,7 +1,6 @@
 package account
 
 import (
-	"crypto/sha256"
 	"encoding/hex"
 	"strings"
 )
@@ -58,15 +57,10 @@ type ChatHeadersInput struct {
 	ConversationID string
 	// ParentConversationID 是父会话标识；仅在显式提供且不等于当前会话时发送。
 	ParentConversationID string
-	// MessageID 是本次请求的标识，同时作为 X-Conversation-Message-ID 与 X-Request-ID；留空时生成。
-	MessageID string
 	// FeatureModule 覆盖默认的 X-Feature-Module 取值。
 	FeatureModule string
 	// Auxiliary 标记辅助请求（如会话标题生成）：使用辅助用途，不发根请求 ID。
 	Auxiliary bool
-	// DialogEgressSanitize 开启对话出站脱敏：按官方动态抓包语义拆分并随机化请求级标识，
-	// 会话标识直接使用调用方传入的按账号隔离的原始会话 id（不再做 sha256 改写）。
-	DialogEgressSanitize bool
 	// Compaction / ContextCompacted 仅在压缩场景由调用方提供；非空时才发送。
 	Compaction       string
 	ContextCompacted string
@@ -104,7 +98,7 @@ func (c *Client) ChatHeaders(in ChatHeadersInput) []Header {
 		clientVersion, clientProduct = DefaultCodeBuddyChatClientVersion, DefaultCodeBuddyChatClientProduct
 	}
 	add(headerClientVersion, clientVersion)
-	add(headerClientPlatform, clientPlatform())
+	add(headerClientPlatform, c.clientPlatform())
 	add(headerClientProduct, clientProduct)
 
 	agentIntent, agentPurpose, agentRuntime, agentType, agentCore := DefaultAgentIntent, DefaultAgentPurpose, DefaultAgentRuntime, DefaultAgentType, DefaultAgentCore
@@ -160,22 +154,15 @@ func (c *Client) ChatHeaders(in ChatHeadersInput) []Header {
 
 	// 4. 会话与追踪头。
 	conversationID := strings.TrimSpace(in.ConversationID)
-	if in.DialogEgressSanitize {
-		// 对话出站脱敏：会话 id 由调用方按账号隔离后传入，原样使用。
-		if !isSafeHeaderValue(conversationID) {
-			conversationID = newUUID()
-		}
-	} else {
-		conversationID = ConversationHeaderIDForAccount(in.AccountID, conversationID)
+	// 会话 id 由调用方按账号隔离后传入，原样使用。
+	if !isSafeHeaderValue(conversationID) {
+		conversationID = newUUID()
 	}
 	add(headerConversationID, conversationID)
 	// 官方动态语义：Request-ID == Conversation-Message-ID，Conversation-Request-ID 独立，
-	// 主请求的 Root-Request-ID 等于 Conversation-Request-ID，辅助请求不发 Root。
-	// 脱敏开启时请求级标识全部按请求随机；默认时 Message-ID 取调用方消息标识。
-	messageID := MessageHeaderID(in.MessageID)
-	if in.DialogEgressSanitize {
-		messageID = DialogEgressRandomHex32()
-	}
+	// 主请求的 Root-Request-ID 等于 Conversation-Request-ID，辅助请求不发 Root；
+	// 请求级标识全部按请求随机。
+	messageID := DialogEgressRandomHex32()
 	convRequestID := DialogEgressRandomHex32()
 	for convRequestID == messageID {
 		convRequestID = DialogEgressRandomHex32()
@@ -186,14 +173,10 @@ func (c *Client) ChatHeaders(in ChatHeadersInput) []Header {
 	if !in.Auxiliary {
 		add(headerRootRequestID, convRequestID)
 	}
-	// 父会话与压缩标记只在显式提供时发送；默认也按账号混入派生，避免跨账号复用。
+	// 父会话与压缩标记只在显式提供时发送。
 	if parent := strings.TrimSpace(in.ParentConversationID); parent != "" {
-		if in.DialogEgressSanitize {
-			if parent != conversationID && isSafeHeaderValue(parent) {
-				add(headerParentConvID, parent)
-			}
-		} else if parentHeader := ConversationHeaderIDForAccount(in.AccountID, parent); parentHeader != conversationID {
-			add(headerParentConvID, parentHeader)
+		if parent != conversationID && isSafeHeaderValue(parent) {
+			add(headerParentConvID, parent)
 		}
 	}
 	add(headerCompaction, strings.TrimSpace(in.Compaction))
@@ -214,37 +197,6 @@ func (c *Client) ChatHeaders(in ChatHeadersInput) []Header {
 	add("X-B3-Sampled", "1")
 	add("X-Trace-ID", traceID)
 	return out
-}
-
-// ConversationHeaderID 由下游会话标识派生稳定的 X-Conversation-ID：同一会话得到同一个值，
-// 下游传来的原值不会透给上游。没有会话标识时生成新的标识。
-func ConversationHeaderID(conversationID string) string {
-	return ConversationHeaderIDForAccount("", conversationID)
-}
-
-// ConversationHeaderIDForAccount 按上游账号与会话标识派生 X-Conversation-ID：
-// 同一账号同一会话保持稳定，不同账号（failover 换号）不复用同一值。
-func ConversationHeaderIDForAccount(accountID, conversationID string) string {
-	conversationID = strings.TrimSpace(conversationID)
-	if conversationID == "" {
-		return newUUID()
-	}
-	seed := "buddy-conversation\x00"
-	if accountID = strings.TrimSpace(accountID); accountID != "" {
-		seed += accountID + "\x00"
-	}
-	sum := sha256.Sum256([]byte(seed + conversationID))
-	return formatUUID(sum[:16])
-}
-
-// MessageHeaderID 返回本次请求的消息标识：优先用调用方给的（去掉连字符，与官方 randomUUID 的处理一致），
-// 缺失或含不安全字符时生成新的。
-func MessageHeaderID(id string) string {
-	id = strings.ReplaceAll(strings.TrimSpace(id), "-", "")
-	if !isSafeHeaderValue(id) {
-		id = strings.ReplaceAll(newUUID(), "-", "")
-	}
-	return id
 }
 
 // formatUUID 把 16 字节排成 8-4-4-4-12 的写法。

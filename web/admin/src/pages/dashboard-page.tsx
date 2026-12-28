@@ -1359,7 +1359,7 @@ function TraeDashboardPage() {
 
       <SectionCard
         title="积分收支"
-        description="收入来自签到与奖励，支出按每日积分消耗统计（Asia/Shanghai）"
+        description="收入来自新账号积分、签到与奖励等，支出按每日积分消耗统计（Asia/Shanghai）"
         actions={
           <SegmentedControl
             ariaLabel="统计区间"

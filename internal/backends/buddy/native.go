@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"strconv"
@@ -19,8 +18,6 @@ import (
 )
 
 const (
-	// relayAccountID 是中转模式的虚拟账号；原生账号的 ID 就是 buddy_accounts.id。
-	relayAccountID = providerID + "-relay"
 	// nativeChatPath 是官方对话接口，相对账号的接口地址。
 	nativeChatPath = "/v2/chat/completions"
 	// nativeConversationTTL 是同一会话沿用同一账号的时长。
@@ -70,7 +67,7 @@ func (p *Provider) openNativeChat(ctx context.Context, req *model.ChatRequest, a
 	if rec == nil {
 		return nil, model.NewAPIError(http.StatusServiceUnavailable, "no_account", "account not found")
 	}
-	body, err := p.buildRequestBodyWithDialogEgress(req, true, "", p.dialogEgressSanitizeEnabled(), rec.ID)
+	body, err := p.buildRequestBody(req, true, rec.ID)
 	if err != nil {
 		return nil, model.NewAPIError(http.StatusBadRequest, "invalid_request", err.Error())
 	}
@@ -116,8 +113,11 @@ func (p *Provider) nativeClient() *account.Client {
 	if p.acctClient != nil {
 		return p.acctClient
 	}
-	client := account.NewClient(accountConfigFromEnv(), p.client)
-	client.SetDialogEgressSanitize(p.dialogEgressSanitizeEnabled())
+	cfg := accountConfigFromEnv()
+	if resolver := buddyDeviceBucketResolver(p.db, buddyDeviceBucketShards()); resolver != nil {
+		cfg.DeviceBucketOf = resolver
+	}
+	client := account.NewClient(cfg, p.client)
 	return client
 }
 
@@ -187,24 +187,15 @@ func (p *Provider) doNativeChat(ctx context.Context, rec *account.Record, req *m
 	if domain == "" {
 		domain = client.Domain()
 	}
-	messageID := req.UpstreamSessionID
-	if messageID == "" {
-		messageID = req.RequestID
-	}
-	dialogEgress := p.dialogEgressSanitizeEnabled()
 	conversationKey := firstNonEmpty(req.ConversationID, req.ConversationFamily)
-	conversationID := conversationKey
-	if dialogEgress {
-		// 对话出站脱敏：会话 id 按账号隔离并保持同一会话内稳定；父会话无元数据时不发。
-		conversationID = account.DialogEgressSessionID(rec.ID, conversationKey)
-	}
+	// 会话 id 按账号隔离并保持同一会话内稳定；父会话无元数据时不发。
+	conversationID := account.DialogEgressSessionID(rec.ID, conversationKey)
 	headers := client.ChatHeaders(account.ChatHeadersInput{
 		AccessToken: tokens.AccessToken, UID: rec.UID, UIN: rec.UID,
 		EnterpriseID: rec.EnterpriseID, Domain: domain,
 		DepartmentFullName: rec.DepartmentFullName, IDSource: rec.IDSource, AuthMethod: rec.AuthMethod,
-		AccountID: rec.ID, Model: req.Model, ConversationID: conversationID, MessageID: messageID,
-		Auxiliary:            requestAuxiliary(req),
-		DialogEgressSanitize: dialogEgress,
+		AccountID: rec.ID, Model: req.Model, ConversationID: conversationID,
+		Auxiliary: requestAuxiliary(req),
 	})
 	// 首选账号保存的接口地址；没有时用最近一次正常应答的来源。
 	endpoint := strings.TrimRight(strings.TrimSpace(rec.Endpoint), "/")
@@ -247,7 +238,8 @@ func (p *Provider) retryAfterFor(accountID string) int64 {
 }
 
 // decodeNativeError 把官方对话接口的错误响应转换为统一 APIError。
-// 错误信封形如 {"code":11101,"msg":"..."}；兼容 OpenAI 的 error 结构。
+// 错误信封形如 {"code":11101,"msg":"..."}；兼容 OpenAI 的 error 结构
+// 与 {"error":{"data":{"code":14018,"msg":"..."}}} 嵌套信封。
 func (p *Provider) decodeNativeError(resp *http.Response) *model.APIError {
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
@@ -263,10 +255,12 @@ func (p *Provider) decodeNativeError(resp *http.Response) *model.APIError {
 		if env.Code != nil {
 			code = strconv.Itoa(*env.Code)
 		}
-		if env.Error != nil && env.Error.Message != "" {
-			msg = env.Error.Message
-			if env.Error.Code != nil {
-				code = fmt.Sprint(env.Error.Code)
+		if env.Error != nil {
+			if m := env.Error.messageText(); m != "" {
+				msg = m
+			}
+			if c := env.Error.codeText(); c != "" {
+				code = c
 			}
 		}
 	}
@@ -301,7 +295,7 @@ func isAuthStatus(status int) bool {
 
 // releaseNativeAccount 释放选号时占用的在途计数。
 func (p *Provider) releaseNativeAccount(accountID string) {
-	if accountID == "" || accountID == relayAccountID {
+	if accountID == "" {
 		return
 	}
 	p.nativeMu.Lock()
@@ -317,7 +311,7 @@ func (p *Provider) releaseNativeAccount(accountID string) {
 // 许可席位已满 / 许可过期 / 试用到期属于停用类，直接标记停用。
 // 额度耗尽（14001 等）与 Trae 积分耗尽一致：把积分快照压到 0，并写一条 credit_exhausted 事件。
 func (p *Provider) reportNativeFailure(ctx context.Context, accountID string, err error) {
-	if !p.nativeReady() || accountID == "" || accountID == relayAccountID || err == nil {
+	if !p.nativeReady() || accountID == "" || err == nil {
 		return
 	}
 	apiErr, ok := err.(*model.APIError)
@@ -334,6 +328,16 @@ func (p *Provider) reportNativeFailure(ctx context.Context, accountID string, er
 		_ = p.accounts.LogEvent(ctx, accountID, "model_rate_limited", reason)
 		return
 	}
+	if account.IsCreditsExhausted(code, apiErr.Message) {
+		// 积分/额度耗尽：余额压 0、写 credit_exhausted 事件、固定冷却一天（与 Trae 一致）。
+		if p.db != nil {
+			_ = credit.SetZero(ctx, p.db, credit.ProviderBuddy, accountID)
+		}
+		p.saveZeroBilling(ctx, accountID)
+		_ = p.accounts.LogEvent(ctx, accountID, "credit_exhausted", reason)
+		_ = p.accounts.SetStatus(ctx, accountID, account.StatusCooldown, reason, time.Now().Unix()+p.creditExhaustedCooldownSeconds())
+		return
+	}
 	kind, accountWide := account.ClassifyFailure(apiErr.Status, code)
 	if !accountWide {
 		return
@@ -346,16 +350,6 @@ func (p *Provider) reportNativeFailure(ctx context.Context, accountID string, er
 	case account.FailureAuthExpired, account.FailureAuthForbidden:
 		p.recoverNativeAuth(ctx, accountID, reason)
 	case account.FailureRateLimit, account.FailureQuotaExhausted:
-		if kind == account.FailureQuotaExhausted && account.IsQuotaExhaustedCode(code) {
-			// 积分/额度耗尽：余额压 0、写 credit_exhausted 事件、固定冷却一天（与 Trae 一致）。
-			if p.db != nil {
-				_ = credit.SetZero(ctx, p.db, credit.ProviderBuddy, accountID)
-			}
-			p.saveZeroBilling(ctx, accountID)
-			_ = p.accounts.LogEvent(ctx, accountID, "credit_exhausted", reason)
-			_ = p.accounts.SetStatus(ctx, accountID, account.StatusCooldown, reason, time.Now().Unix()+creditsCooldownSeconds)
-			return
-		}
 		fallback := nativeCooldown
 		if kind == account.FailureQuotaExhausted {
 			fallback = nativeQuotaCooldown
@@ -399,8 +393,16 @@ func (p *Provider) saveZeroBilling(ctx context.Context, accountID string) {
 	_ = p.accounts.SaveBilling(ctx, accountID, *snap)
 }
 
-// creditsCooldownSeconds 是积分耗尽后的固定冷却时长：一天（与 Trae 一致）。
-const creditsCooldownSeconds = config.SecondsPerDay
+// creditExhaustedCooldownSeconds 返回积分耗尽后的冷却秒数，取通用设置里的 Buddy 配置，未配置回退默认值。
+func (p *Provider) creditExhaustedCooldownSeconds() int64 {
+	if p == nil {
+		return int64(config.DefaultCreditExhaustedCooldownSeconds)
+	}
+	p.mu.RLock()
+	cfg := p.cfg
+	p.mu.RUnlock()
+	return int64(cfg.CreditExhaustedCooldownFor(providerID))
+}
 
 // recoverNativeAuth 处理对话链路的鉴权类失败：先强制换票，再用账号列表复核登录态；
 // 只有复核明确不通过才标记需要重新登录，复核请求本身失败时不改状态。

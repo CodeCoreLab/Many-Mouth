@@ -68,7 +68,7 @@ func TestNativeModelServiceUnavailableDoesNotFallbackText(t *testing.T) {
 			db := newTestDB(t)
 			p := newTestProvider(t, &config.Config{
 				ModelGateway: server.URL, UsageAPIHost: server.URL, NativeTools: true, NativeV5: tc.v5,
-				NativeV5SkipCompaction: true, NativeRetries: 0,
+				NativeRetries: 0,
 			}, db)
 			p.billing = nil
 			ctx := context.Background()

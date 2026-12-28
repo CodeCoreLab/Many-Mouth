@@ -49,7 +49,7 @@ func TestV5AdaptCompactionEventMarksUsageAndPreservesRealTokens(t *testing.T) {
 	}))
 	defer server.Close()
 
-	cfg := &config.Config{ModelGateway: server.URL, UsageAPIHost: server.URL, NativeV5SkipCompaction: true}
+	cfg := &config.Config{ModelGateway: server.URL, UsageAPIHost: server.URL}
 	ep := Endpoints{ModelGateway: server.URL}
 	turn := &NativeTurn{ConversationID: "conv-comp-event-1", ContextID: "ctx-comp-1", Protocol: "v5", UserMessageID: "m1", RequestSeq: 1}
 	events := runV5CompactionSSE(t, cfg, ep, server.Client(), turn)
@@ -78,7 +78,7 @@ func TestV5AdaptNormalTurnDoesNotMarkCompaction(t *testing.T) {
 	}))
 	defer server.Close()
 
-	cfg := &config.Config{ModelGateway: server.URL, UsageAPIHost: server.URL, NativeV5SkipCompaction: true}
+	cfg := &config.Config{ModelGateway: server.URL, UsageAPIHost: server.URL}
 	ep := Endpoints{ModelGateway: server.URL}
 	turn := &NativeTurn{ConversationID: "conv-normal-" + fmt.Sprint(time.Now().UnixNano()), ContextID: "ctx-normal", Protocol: "v5", UserMessageID: "m1", RequestSeq: 1}
 	events := runV5CompactionSSE(t, cfg, ep, server.Client(), turn)
@@ -107,7 +107,7 @@ func TestV5AdaptCrossTurnPromptDropMarksCompaction(t *testing.T) {
 	}))
 	defer server.Close()
 
-	cfg := &config.Config{ModelGateway: server.URL, UsageAPIHost: server.URL, NativeV5SkipCompaction: true}
+	cfg := &config.Config{ModelGateway: server.URL, UsageAPIHost: server.URL}
 	ep := Endpoints{ModelGateway: server.URL}
 	convID := fmt.Sprintf("conv-drop-%d", time.Now().UnixNano())
 	ctxID := "ctx-" + convID

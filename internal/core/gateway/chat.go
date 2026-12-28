@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -124,10 +125,6 @@ func (g *Gateway) prepareAndServe(w http.ResponseWriter, r *http.Request, req *m
 				fmt.Sprintf("tool_choice references undeclared tool '%s'", req.ToolChoice.Name)))
 			return
 		}
-	}
-	// 请求指纹清洗放在会话键计算之前，同一会话每次请求看到的内容才一致。
-	if g.cfg != nil && g.cfg.FingerprintClean {
-		req = cleanRequestFingerprint(req)
 	}
 	// 内部 request_id 每次生成新值，不采用客户端传入的 X-Request-Id。
 	req.RequestID = newRequestID()
@@ -289,6 +286,10 @@ func (g *Gateway) prepareAndServe(w http.ResponseWriter, r *http.Request, req *m
 		}
 	}
 	req.Provider = providerID
+	// 请求指纹清洗按最终选中的后端取开关与规则：Trae/Xhx 走基础内置与自定义，Buddy 额外带系统维护的增强规则。
+	if fingerprint.EnabledFor(providerID) {
+		req = cleanRequestFingerprint(req, providerID)
+	}
 	if opts.resolved != nil {
 		opts.contextWindow = modelContextWindow(opts.resolved.Entry)
 	}
@@ -420,8 +421,13 @@ func (g *Gateway) serveChat(
 		basePolicy.AllowedAccounts = []string{requestedAccount}
 	}
 	failovers := 0
-	if g.cfg != nil && g.cfg.AccountFailoverLimit > 0 {
-		failovers = g.cfg.AccountFailoverLimit
+	if g.cfg != nil {
+		if g.cfg.AccountFailoverLimit >= 0 {
+			failovers = g.cfg.AccountFailoverLimit
+		} else {
+			// 未显式配置时按账号池账号数 - 1 自动计算。
+			failovers = max(g.db.AccountPoolSize(r.Context())-1, 0)
+		}
 	}
 	maxAttempts := failovers + 1
 	if requestedAccount != "" {
@@ -438,6 +444,56 @@ func (g *Gateway) serveChat(
 	const detachedLimit = 10
 	const nativeTransientAttemptLimit = 2
 	refreshed := map[string]bool{}
+	// 流式请求在换号重试期间提前进入 SSE 并以心跳保活，避免客户端长时间收不到数据而报错。
+	respW := w
+	var hb *sseHeartbeatWriter
+	activateHeartbeat := func() {}
+	stopHeartbeat := func() {}
+	if req.Stream && (g.cfg == nil || g.cfg.StreamHeartbeatFailover) {
+		hb = newSSEHeartbeatWriter(w)
+		respW = hb
+		active := make(chan struct{})
+		var activateOnce sync.Once
+		activateHeartbeat = func() {
+			activateOnce.Do(func() {
+				hb.Ping()
+				close(active)
+			})
+		}
+		stop := make(chan struct{})
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			ticker := time.NewTicker(g.heartbeatInterval())
+			defer ticker.Stop()
+			activeCh := active
+			activated := false
+			for {
+				select {
+				case <-stop:
+					return
+				case <-r.Context().Done():
+					return
+				case <-activeCh:
+					activated = true
+					activeCh = nil
+				case <-ticker.C:
+					if activated {
+						hb.Ping()
+					}
+				}
+			}
+		}()
+		var stopOnce sync.Once
+		stopHeartbeat = func() {
+			stopOnce.Do(func() {
+				hb.Stop()
+				close(stop)
+				<-done
+			})
+		}
+		defer stopHeartbeat()
+	}
 	type failureSignature struct {
 		status  int
 		message string
@@ -506,6 +562,9 @@ func (g *Gateway) serveChat(
 attemptLoop:
 	for attempts < maxAttempts {
 		attempts++
+		if attempts > 1 {
+			activateHeartbeat()
+		}
 		policy := basePolicy
 		policy.ExcludeAccounts = append([]string(nil), exclude...)
 		acct, err := prov.PickAccount(r.Context(), req, policy)
@@ -745,11 +804,12 @@ attemptLoop:
 				opts.transport = "raw"
 				opts.channel = "text"
 			}
-			g.setResponseHeaders(w, req, providerID, acct.ID, attempts, opts)
+			stopHeartbeat()
+			g.setResponseHeaders(respW, req, providerID, acct.ID, attempts, opts)
 			if req.Stream {
-				g.streamResponse(w, r, req, prov, providerID, acct, stream, firstEv, started, auth, opts, attempts)
+				g.streamResponse(respW, r, req, prov, providerID, acct, stream, firstEv, started, auth, opts, attempts)
 			} else {
-				g.nonStreamResponse(w, r, req, prov, acct, stream, firstEv, started, auth, opts, attempts)
+				g.nonStreamResponse(respW, r, req, prov, acct, stream, firstEv, started, auth, opts, attempts)
 			}
 			return
 		}
@@ -759,7 +819,12 @@ attemptLoop:
 		apiErr = model.NewAPIError(http.StatusServiceUnavailable, "no_account", "all accounts failed")
 	}
 	g.metrics.ErrorsTotal.Add(1)
-	g.writeError(w, r, apiErr)
+	stopHeartbeat()
+	if hb != nil && hb.Committed() {
+		g.writeStreamError(hb, req, opts, apiErr)
+	} else {
+		g.writeError(w, r, apiErr)
+	}
 	g.recordUsage(usageRecord{
 		RequestID: req.RequestID, APIKeyID: auth.KeyID, AccountID: lastAccountID, Provider: req.Provider,
 		Model:    opts.responseModel,
@@ -919,34 +984,65 @@ func explicitConversationValue(req *model.ChatRequest, r *http.Request, extras m
 	return ""
 }
 
-// cleanRequestFingerprint 在上游转发前改写系统提示与工具描述中的客户端指纹。
-// 放在会话键计算之前执行，避免不同请求看到的内容不一致。
-func cleanRequestFingerprint(req *model.ChatRequest) *model.ChatRequest {
+// cleanRequestFingerprint 在上游转发前按后端改写客户端指纹。
+// Trae/Xhx 沿用基础范围（system/developer 正文、工具描述与 schema）；Buddy 还覆盖所有角色正文、
+// 思维链、工具调用参数，并清洗 assistant/思维链里复述的注入身份句。
+func cleanRequestFingerprint(req *model.ChatRequest, provider string) *model.ChatRequest {
 	if req == nil {
 		return nil
 	}
-	rules := fingerprint.EffectiveRules(nil)
-	if len(rules) == 0 {
-		return req
-	}
+	rewrite := fingerprint.NewTextRewriter(provider)
+	scope := fingerprint.ScopeFor(provider)
 	changed := false
 	copyReq := *req
 	copyReq.Messages = make([]model.Message, len(req.Messages))
 	for i, msg := range req.Messages {
 		copyMsg := msg
 		role := strings.ToLower(string(msg.Role))
-		if role == "system" || role == "developer" {
-			copyMsg.Content = make([]model.ContentPart, len(msg.Content))
+		processContent := scope.AllMessages || role == "system" || role == "developer"
+		if processContent && len(msg.Content) > 0 {
+			content := make([]model.ContentPart, len(msg.Content))
 			for j, part := range msg.Content {
 				copyPart := part
 				if part.Type == "text" || part.Type == "input_text" || part.Type == "" {
-					text := fingerprint.Rewrite(part.Text, rules)
+					text := rewrite(part.Text)
+					if scope.ScrubAssistantIdentity && role == "assistant" {
+						text = fingerprint.ScrubInjectedIdentity(text)
+					}
 					if text != part.Text {
 						copyPart.Text = text
 						changed = true
 					}
 				}
-				copyMsg.Content[j] = copyPart
+				content[j] = copyPart
+			}
+			copyMsg.Content = content
+		}
+		if scope.AllMessages {
+			if msg.Reasoning != "" {
+				reasoning := rewrite(msg.Reasoning)
+				if scope.ScrubAssistantIdentity {
+					reasoning = fingerprint.ScrubInjectedIdentity(reasoning)
+				}
+				if reasoning != msg.Reasoning {
+					copyMsg.Reasoning = reasoning
+					changed = true
+				}
+			}
+			if len(msg.ToolCalls) > 0 {
+				calls := make([]model.ToolCall, len(msg.ToolCalls))
+				for j, tc := range msg.ToolCalls {
+					copyTC := tc
+					if tc.Function.Arguments != "" {
+						args := rewrite(tc.Function.Arguments)
+						if args != tc.Function.Arguments {
+							copyTC.Function.Arguments = args
+							changed = true
+						}
+					}
+					calls[j] = copyTC
+				}
+				copyMsg.ToolCalls = calls
 			}
 		}
 		copyReq.Messages[i] = copyMsg
@@ -954,7 +1050,7 @@ func cleanRequestFingerprint(req *model.ChatRequest) *model.ChatRequest {
 	copyReq.Tools = make([]model.Tool, len(req.Tools))
 	for i, tool := range req.Tools {
 		copyTool := tool
-		desc := fingerprint.Rewrite(tool.Function.Description, rules)
+		desc := rewrite(tool.Function.Description)
 		if desc != tool.Function.Description {
 			copyTool.Function.Description = desc
 			changed = true
@@ -962,7 +1058,7 @@ func cleanRequestFingerprint(req *model.ChatRequest) *model.ChatRequest {
 		if len(tool.Function.Parameters) > 0 {
 			var schema any
 			if json.Unmarshal(tool.Function.Parameters, &schema) == nil {
-				if rewriteFingerprintSchema(schema, rules) {
+				if rewriteFingerprintSchema(schema, rewrite) {
 					if raw, err := json.Marshal(schema); err == nil {
 						copyTool.Function.Parameters = raw
 						changed = true
@@ -978,25 +1074,25 @@ func cleanRequestFingerprint(req *model.ChatRequest) *model.ChatRequest {
 	return &copyReq
 }
 
-func rewriteFingerprintSchema(node any, rules []fingerprint.EffectiveRule) bool {
+func rewriteFingerprintSchema(node any, rewrite func(string) string) bool {
 	changed := false
 	switch v := node.(type) {
 	case map[string]any:
 		if desc, ok := v["description"].(string); ok {
-			rewritten := fingerprint.Rewrite(desc, rules)
+			rewritten := rewrite(desc)
 			if rewritten != desc {
 				v["description"] = rewritten
 				changed = true
 			}
 		}
 		for _, child := range v {
-			if rewriteFingerprintSchema(child, rules) {
+			if rewriteFingerprintSchema(child, rewrite) {
 				changed = true
 			}
 		}
 	case []any:
 		for _, child := range v {
-			if rewriteFingerprintSchema(child, rules) {
+			if rewriteFingerprintSchema(child, rewrite) {
 				changed = true
 			}
 		}
@@ -1224,6 +1320,99 @@ var (
 	streamFlushBytes    = 4096
 	streamFlushInterval = 16 * time.Millisecond
 )
+
+// sseHeartbeatWriter 允许在正式响应写出前提前提交 SSE 响应并发送注释心跳，
+// 用于换号重试期间保活连接；提交后后续写入沿用同一个 SSE 响应。
+type sseHeartbeatWriter struct {
+	mu        sync.Mutex
+	w         http.ResponseWriter
+	flusher   http.Flusher
+	committed bool
+	stopped   bool
+}
+
+func newSSEHeartbeatWriter(w http.ResponseWriter) *sseHeartbeatWriter {
+	flusher, _ := w.(http.Flusher)
+	return &sseHeartbeatWriter{w: w, flusher: flusher}
+}
+
+func (h *sseHeartbeatWriter) Header() http.Header { return h.w.Header() }
+
+func (h *sseHeartbeatWriter) WriteHeader(status int) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.committed {
+		return
+	}
+	h.committed = true
+	h.w.WriteHeader(status)
+}
+
+func (h *sseHeartbeatWriter) Write(p []byte) (int, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !h.committed {
+		h.committed = true
+		h.w.WriteHeader(http.StatusOK)
+	}
+	return h.w.Write(p)
+}
+
+func (h *sseHeartbeatWriter) Flush() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.flusher != nil {
+		h.flusher.Flush()
+	}
+}
+
+// Ping 在首次调用时提交 SSE 响应头，随后写入注释心跳并立即 Flush。
+func (h *sseHeartbeatWriter) Ping() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.stopped {
+		return
+	}
+	if !h.committed {
+		header := h.w.Header()
+		header.Set("Content-Type", "text/event-stream; charset=utf-8")
+		header.Set("Cache-Control", "no-cache")
+		header.Set("Connection", "keep-alive")
+		header.Set("X-Accel-Buffering", "no")
+		h.committed = true
+		h.w.WriteHeader(http.StatusOK)
+	}
+	_, _ = h.w.Write([]byte(": ping\n\n"))
+	if h.flusher != nil {
+		h.flusher.Flush()
+	}
+}
+
+func (h *sseHeartbeatWriter) Stop() {
+	h.mu.Lock()
+	h.stopped = true
+	h.mu.Unlock()
+}
+
+func (h *sseHeartbeatWriter) Committed() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.committed
+}
+
+// writeStreamError 在已经提交 SSE 响应后，用协议对应的错误事件收尾。
+func (g *Gateway) writeStreamError(w http.ResponseWriter, req *model.ChatRequest, opts chatOptions, apiErr *model.APIError) {
+	enc := newStreamEncoder(req, opts)
+	if b, err := enc.Encode(model.ChatEvent{Type: model.EventError, Err: apiErr}); err == nil {
+		_, _ = w.Write(b)
+	}
+	if b, err := enc.Finish(); err == nil {
+		_, _ = w.Write(b)
+	}
+	if flusher, ok := w.(http.Flusher); ok {
+		flusher.Flush()
+	}
+}
 
 func (g *Gateway) streamResponse(
 	w http.ResponseWriter,

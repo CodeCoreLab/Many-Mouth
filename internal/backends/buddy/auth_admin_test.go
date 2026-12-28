@@ -112,10 +112,6 @@ func assertAnonymous(t *testing.T, req recordedRequest) {
 
 func newAuthTestProvider(t *testing.T, endpoint string) (*Provider, *store.DB, adminapi.Deps) {
 	t.Helper()
-	t.Setenv("BUDDY_BASE_URL", "")
-	t.Setenv("BUDDY_API_KEY", "")
-	t.Setenv("BUDDY_MODELS", "")
-	t.Setenv("BUDDY_MODEL_PREFIX", "")
 	t.Setenv("BUDDY_ENDPOINT", endpoint)
 	// 关闭后台轮询，测试内手工推进，避免竞态。
 	t.Setenv("BUDDY_LOGIN_POLL_INTERVAL", "3600")

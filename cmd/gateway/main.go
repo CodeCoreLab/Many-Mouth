@@ -306,26 +306,6 @@ func startLoops(ctx context.Context, wg *sync.WaitGroup, cfg *config.Config, db 
 			}
 		}
 	})
-	// 媒体过期清理：启动即跑一次，之后每 6 小时
-	spawn(func() {
-		run := func() {
-			if p == nil || cfg == nil {
-				return
-			}
-			p.MediaCleanup(ctx, cfg.MediaRetentionDays)
-		}
-		run()
-		ticker := time.NewTicker(6 * time.Hour)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				run()
-			}
-		}
-	})
 	// 原生会话过期清理：启动即跑一次，之后每小时按 NativeHistoryTTL 清理过期会话与历史图片。
 	spawn(func() {
 		run := func() {

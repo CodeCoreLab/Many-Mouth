@@ -83,7 +83,7 @@ func (c *Client) refreshHeaders(refreshToken string, session RefreshSession) []H
 	base[headerRequestID] = DialogEgressRandomHex32()
 	base[headerProduct] = c.cfg.Product
 	base[headerClientVersion] = c.cfg.ClientVersion
-	base[headerClientPlatform] = clientPlatform()
+	base[headerClientPlatform] = c.clientPlatform()
 	base[headerClientProduct] = c.cfg.ClientProduct
 	if token := strings.TrimSpace(session.AccessToken); token != "" {
 		base["Authorization"] = "Bearer " + token

@@ -33,7 +33,7 @@ func TestCatalogReasoningLevels(t *testing.T) {
 			t.Fatalf("%s is missing reasoning levels: %+v", m.ID, m)
 		}
 	}
-	// 没有原生账号、也没有配置中转时不展示内置目录。
+	// 没有原生账号时不展示内置目录。
 	models, err := New(nil, nil).Models(context.Background())
 	if err != nil {
 		t.Fatalf("Models error: %v", err)

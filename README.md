@@ -34,7 +34,7 @@ Many Mouth 是用 Go 重写的多上游统一 API 网关。它对下游提供 Op
 
 ![账号 - Trae](docs/screenshots/02-accounts-trae.jpg)
 
-号池管理、刷新积分、刷新令牌、每日签到、设备注册、账号出入（OAuth 登录助手 / 本机导入 / JSON 导入），下方按账号池、名称/备注/UID 和状态筛选。
+号池管理、刷新积分、刷新令牌、每日签到、设备注册、账号出入（OAuth 登录助手 / 本机导入 / JSON 导入），下方按账号池、名称/备注/UID 和状态筛选。账号出入弹窗底部可先选「新账号加入」的号池（含未分组），选中的池同时决定新账号归属和登录请求走哪个出口。
 
 ### 日志
 
@@ -46,7 +46,7 @@ Many Mouth 是用 Go 重写的多上游统一 API 网关。它对下游提供 Op
 
 ![设置 - 系统](docs/screenshots/04-settings-system.jpg)
 
-设置分「系统 / 通用 / Trae / Xhx / Buddy / 访问令牌」六个页签，修改后自动保存：管理员安全、版本更新、请求限制（请求体上限、工具结果最大字符、历史最大字符）、并发与限流、行为开关、请求指纹清洗规则、上游连接等。截图里也能看到 Windows 安装器版本下的提示：「由 Many Mouth 安装程序管理更新，请在托盘菜单中检查更新」。
+设置分「系统 / 通用 / Trae / Xhx / Buddy / 访问令牌」六个页签，修改后自动保存：系统页是管理员安全、版本更新与请求限制（请求体上限、工具结果最大字符、历史最大字符、历史最大消息数）；通用页是网关全局设置（含最多换号次数）、账单结算与积分用尽冷却；三端页签再按「上游与模型 / 账号与刷新 / 并发与限流 / 运行与只读」分栏，Buddy 的「行为开关」里还带请求指纹清洗配置。截图里也能看到 Windows 安装器版本下的提示：「由 Many Mouth 安装程序管理更新，请在托盘菜单中检查更新」。
 
 ### 另外两套主题（Buddy / Xhx）
 
@@ -82,28 +82,27 @@ Many Mouth 是用 Go 重写的多上游统一 API 网关。它对下游提供 Op
 ### 管理后台
 
 - **仪表盘**：积分、Token、账号健康、调用趋势、上游状态，每 2 秒自动刷新。
-- **账号**：号池、并发上限、冷却/重登/停用状态、积分与临期积分包、令牌刷新、设备注册、自动签到、导入导出（JSON / zip 备份）、一键导出。三端页面与能力各不相同，但都在同一个后端切换器下。
+- **账号**：号池、并发上限、冷却/重登/停用状态、积分与临期积分包、令牌刷新、设备注册、自动签到、账号出入（各端登录方式：登录助手 / 密码 / 短信 / 扫码 / 官方登录 / 本机与 JSON 导入）、导入导出（JSON / zip 备份）、一键导出。三端页面与能力各不相同，但都在同一个后端切换器下。
 - **模型**：目录缓存、模型健康、各端模型列表与手填模型、映射验证。
 - **密钥**：API Key 支持禁用、过期时间、scope、IP 白名单（IP/CIDR）、`allowed_accounts`、`pool_id` / `pool_ids`、`service_backend`、配额；支持把 Key 绑定到指定账号或账号池。
 - **用量 / 日志**：按账号、模型、时间统计与过滤，用量批量落库，请求日志可按来源 IP、模型、状态、通道筛选。
-- **设置**：管理员密码、会话 Cookie + CSRF、管理员 Bearer 令牌 `tma_`（只读 / 管理、限制 `service_backend`，敏感接口只允许浏览器会话）、请求限制、并发限流、行为开关、请求指纹清洗规则、上游连接。
+- **设置**：管理员密码、会话 Cookie + CSRF、管理员 Bearer 令牌 `tma_`（只读 / 管理、限制 `service_backend`，敏感接口只允许浏览器会话）、请求限制；通用页放网关全局设置、账单结算与积分用尽冷却；各后端页签分别管上游连接、模型与目录、账号节奏、并发限流、行为开关（Buddy 含请求指纹清洗配置）。
 - **功能**：所有后端共用一份**模型映射**（客户端用别名请求任意后端的真实模型，真实模型名优先，别名不出现在 `/v1/models`）；Trae 额外提供图片生成、视频生成与媒体历史；密钥绑定账号面板。
 - **测试台**：直接选后端和模型发消息，验证连通性。
 
 ### 账号池与调度（三端共用思路，各自参数独立）
 
 - 会话粘性：同一会话优先复用绑定账号（Trae 默认 24h，可通过 `TRAE_MOUTH_CONVERSATION_AFFINITY_TTL` 调长），失败才换号。
-- 选号：按账号池、状态、临期积分优先、余额、在途并发、最久未用等权重选号；单账号并发上限排队；账号池排序与粘性轮转（`TRAE_MOUTH_ROTATION_IDLE_SECONDS`、`TRAE_MOUTH_ROTATION_CREDIT_SHARE`）。
-- 冷却与状态：正常 / 异常（冷却）/ 失效（重登）三态，冷却时间按错误类型区分（限流、积分耗尽、风控、鉴权失败等）。
+- 选号：按账号池、状态、临期积分优先、余额、在途并发、最久未用等权重选号；单账号并发上限排队（默认 Trae 3 / Xhx 1 / Buddy 3）；账号池排序与粘性轮转（`TRAE_MOUTH_ROTATION_IDLE_SECONDS` 默认 1800 秒，`TRAE_MOUTH_ROTATION_CREDIT_SHARE` 默认 0，即不按消耗换号）。最低积分闸值默认 0、单会话消耗占比默认 0，都表示不限制。
+- 冷却与状态：正常 / 异常（冷却）/ 失效（重登）三态，冷却时间按错误类型区分（限流、积分耗尽、风控、鉴权失败等）；积分用尽默认冷却 7 天（三端可在通用设置分别调整）。
 - 积分体系：统一 `credit_balance` 快照与 `credit_events` 流水，按账号同步上游余额，估算计价与真实账单回查并存。
 - 自动签到：三端共用自动签到时段规则（默认两个时间段，每段只签一半参与账号），支持账号池过滤。
 - 账号凭据加密落库：`SecretBox`（AES-256-GCM，`v1.` 信封），管理员密码 `scrypt$`，导出的数据里不含明文主密钥。
 
 ### 出站网络与隐私适配
 
-- **账号级网络出口（egress）**：可为后端、账号池或单个账号绑定出口（含 SOCKS5），请求按账号走对应出口；出口不可用时直接返回 `network_egress_unavailable`，**不换号、不冷却**、不伪装成普通上游错误。
-- **请求指纹清洗**（`TRAE_MOUTH_FINGERPRINT_CLEAN`，默认开启）：在网关入口改写 system/developer 提示、工具描述与 schema，清洗外部客户端指纹；**不改用户对话内容**；支持在设置页维护内置规则与自定义追加规则（`feature:fingerprint_rules`）。
-- **对话出站脱敏**（`dialog_egress_sanitize`，默认开启）：出站前按账号隔离设备标识、会话 ID、缓存保留等，避免多账号之间被关联。
+- **账号级网络出口（egress）**：可为后端、账号池或单个账号绑定出口（含 SOCKS5），请求按账号走对应出口；登录/建态时选了号池，登录请求与 Buddy 设备令牌签发也经该池绑定的出口，与后续对话保持同一 IP；出口不可用时直接返回 `network_egress_unavailable`，**不换号、不冷却**、不伪装成普通上游错误。
+- **请求指纹清洗（默认开启，按端生效）**：内置规则三端共用；后端按端分别保存开关与自定义规则（`feature:fingerprint:<provider>`），旧全局规则 `feature:fingerprint_rules` 只作为未单独配置端的自定义规则兜底。Buddy 额外带系统维护的增强规则（句式正则、DSH 触发词、assistant/思维链注入身份复述清洗），覆盖所有消息正文、思维链与工具调用参数；Trae / Xhx 只清洗 system/developer 提示、工具描述与 schema。管理台目前在 Buddy「设置 → 行为开关 → 请求指纹清洗 → 配置规则」提供开关与自定义规则入口，内置规则只读由我们维护。
 - **设备与风控**：三端各有可复用的模拟设备规格（`core/devicespec`，Windows 桌面硬件档案）；Trae 用 AHA 注册设备、Xhx 按 uid 生成虚拟 Windows 设备、Buddy 使用账号级稳定设备标识（读取 MachineGuid 生成安装标识）。
 - **上游 message 直出**：`/v1/*` 返回的 `message` 直接使用上游原文，不翻译、不改写；网关只做状态码归一、重试/降级、换号、冷却/停用/重登；管理台账号状态也直接展示上游原文。
 - **不记账号故障的情况**：499 `client_disconnected`、`context canceled`、排队/续写类提示一律不惩罚账号。`AccountFault=false` 的错误可以换号但不冷却账号。
@@ -156,8 +155,8 @@ Trae 是对接最完整的一端：同时支持文本桥、V3 原生、V5 原生
 
 #### 6. 设备与风控
 
-- 每账号独立模拟设备（生成硬件信息并注册）；OAuth 保留真实设备；`dialog_egress_sanitize` 开启时按账号隔离设备标识。
-- 失败分类：401/403/登录失效→重登；429/5xx/网络错误→冷却（默认 120 秒）；4008/1008 或积分耗尽文案→冷却 86400 秒并标记积分已用；其余只记错误。`AccountFault=false` 不冷却（积分耗尽除外）。
+- 每账号独立模拟设备（生成硬件信息并注册）；OAuth 保留真实设备；设备标识按账号隔离。
+- 失败分类：401/403/登录失效→重登；429/5xx/网络错误→冷却（默认 120 秒）；4008/1008 或积分耗尽文案→默认冷却 7 天（604800 秒，可在通用设置调整）并标记积分已用；其余只记错误。`AccountFault=false` 不冷却（积分耗尽除外）。
 - 模型级：4031 摘模型到次日；4023/1005 换号不冷却；4011 限流在原生流预读阶段最多等 8 秒重试一次。
 - 并发：按账号在途计数、并发上限、账号池排序与粘性轮转。
 - 请求指纹清洗在网关入口改写系统/developer 提示、工具描述与 schema。
@@ -179,7 +178,7 @@ Trae 是对接最完整的一端：同时支持文本桥、V3 原生、V5 原生
 
 #### 9. 模型输出导致对话中断的处理（Trae 特有）
 
-- **V5 上游上下文压缩**：识别 `compaction` 事件、`history` 的 `replaces_history_ids` / `summary` / `micro_compacted`、以及 `prompt_tokens` 骤降（前值 ≥20000 且现值不足一半），跨轮或轮内标记 `upstream_compaction`；带用量的压缩事件让网关豁免输入 token 下限并记录 `usage_events.context_compacted`；`after_compaction` 写入会话并在续接/续写时重发，响应头回传 `X-Trae-After-Compaction`。V3 同样识别 `compact` / `compact_finish` / `compact_token_usage` / `generate_summary`。遇到 `compaction_required` 不自动压缩，直接回退 V3/文本桥。
+- **V5 上游上下文压缩**：识别 `compaction` 事件、`history` 的 `replaces_history_ids` / `summary` / `micro_compacted`、以及 `prompt_tokens` 骤降（前值 ≥20000 且现值不足一半），跨轮或轮内标记 `upstream_compaction`；带用量的压缩事件让网关豁免输入 token 下限并记录 `usage_events.context_compacted`；`after_compaction` 写入会话并在续接/续写时重发，响应头回传 `X-Trae-After-Compaction`。V3 同样识别 `compact` / `compact_finish` / `compact_token_usage` / `generate_summary`。V5 跳过自动压缩固定开启（新请求与续写都按压缩后语义带 `after_compaction`）；遇到 `compaction_required` 不自动压缩，直接回退 V3/文本桥。
 - **单轮输出超限续写**：V5 `error` 事件带 `output_length.partial_history_id` 且续写次数 <3 时，按候选顺序找到 `source_request_id`，构造 `input.output_length_continuation{source_request_id, partial_history_id}` + `output_length_recovery_supported: true` 重发；取不到源则报错或回退。
 - **missing_history / history_required**：从本地会话历史内联对应 `history_id_list` 重发，最多 2 次；匹配失败或超限回退。
 - **busy / transient / rebuild 分类恢复**：首事件前按 busy 1/2/4 秒、transient 0.5/1.5 秒重试，rebuild 清 V5 会话重建；首事件后由 `v5RecoverStream` 处理（busy 可到 8 秒、rebuild 最多 2 次），超限返回 503 且不冷号。已有可见事件后不再整套回退。
@@ -207,7 +206,7 @@ Trae 是对接最完整的一端：同时支持文本桥、V3 原生、V5 原生
 
 - 请求头：Bearer 令牌 + 客户端头（`x-client-name: @raccoon/office-desktop`、平台、版本、渠道、系统版本，`X-Org-Code` 仅非 personal 时发送）+ 会话头（`X-RACCOON-Call-Kind: main_chat`、`X-RACCOON-Session-ID`、`X-RACCOON-Turn-ID`、`X-RACCOON-Title`），不发送多余设备头。
 - 请求体：`max_tokens` 按目录默认；思考等级 `raccoon_thinking_level` 按白名单收敛；采样与 `tool_choice` 仅在 `ForwardSamplingParams` 开启时转发；上游不接受 `max_tokens` 时切 `max_completion_tokens` 重试一次；历史消息原样拼装，思考内容按 `reasoning_content` 或 `reasoning_details` 回放，空 assistant 补占位。
-- 会话：`sessionID` / `turnID` 稳定派生（账单 `biz_id=session_id:turn_id` 可对账）；`dialog_egress_sanitize` 开启时按账号隔离会话 ID；会话账号粘性。
+- 会话：`sessionID` / `turnID` 按账号与会话稳定派生（跨账号隔离，账单 `biz_id=session_id:turn_id` 可对账）；会话账号粘性。
 - 并发：单账号滚动 1 小时请求上限（默认 45）。
 
 #### 4. 端口鉴权
@@ -224,7 +223,7 @@ Trae 是对接最完整的一端：同时支持文本桥、V3 原生、V5 原生
 #### 6. 设备与风控
 
 - 设备：按 `uid` 确定性生成虚拟 Windows 设备；`bindAccount` 绑定可信设备；后台定时心跳（默认 60 秒）与运行时心跳（5 分钟窗口，要求 204）；200811/20403 自动重绑重试一次。
-- 错误分类：受限类（200109/200108 等）冷却 3 小时、积分不足（1000007）冷却 24 小时并归零余额、认证失败、速率超限、上游异常等；`Penalize` 决定是否记账号故障。
+- 错误分类：受限类（200109/200108 等）冷却 3 小时、积分不足（1000007）默认冷却 7 天并归零余额（通用设置可分别调整三端积分用尽冷却）、认证失败、速率超限、上游异常等；`Penalize` 决定是否记账号故障。
 - 选号优先级：临期积分 → 余额多 → 在途少 → 最久未用；`MinCredits` 积分闸值、`MaxInflight` 并发上限、`CreditShare` 会话轮换；受限类硬冷却持久化。
 
 #### 7. 原生工具
@@ -242,7 +241,7 @@ Trae 是对接最完整的一端：同时支持文本桥、V3 原生、V5 原生
 - **200114 模型服务无权限**：同一账号改走 v1 非流式旁路（`deniedFallback`），并记 5 分钟 `v2Unavailable` 窗口；首帧前流式自动切换，仍失败返回 200114 原文，**不换号、不重试、不冷却**。
 - **空响应**：首包前预检判 `empty_response` 换号一次并排除账号；模型输出类错误预检可换号但不冷却。
 - **SSE 中断 / 缺 `[DONE]`**：没有 `[DONE]` 的 EOF 视为流中断；已收到 `finish_reason` 则正常收尾，已输出内容补错误事件且不记账号故障；预检阶段按 5xx 换号不冷却。
-- **401/403 续期复核、200811/20403 重绑重试、4031 模型摘除、积分耗尽冷却 24 小时**均按前述规则处理；空响应重试最多一次；只有首包前才能换号。
+- **401/403 续期复核、200811/20403 重绑重试、4031 模型摘除、积分耗尽默认冷却 7 天**均按前述规则处理；空响应重试最多一次；只有首包前才能换号。
 - 输出上限按下游 `max_tokens` / `max_output_tokens` 裁剪正文并置 `truncated`、`finish_reason=length`。
 
 ### Buddy（WorkBuddy / CodeBuddy）
@@ -254,8 +253,8 @@ Trae 是对接最完整的一端：同时支持文本桥、V3 原生、V5 原生
 
 #### 2. 模型鉴权
 
-- 内置 WorkBuddy 模型目录（含积分倍率、上下文、最大输出、推理档位），与后台手填模型合并；内置目录只在原生账号池有账号或配置了中转时展示；CodeBuddy CN 的 36 个模型只返回后台手填模型，不编造列表。
-- 转发：原生账号直连 `/v2/chat/completions`；未绑定账号池时默认走中转虚拟账号 `buddy-relay`（`relayChatURL` 规则：根地址拼 `/v2/chat/completions`，地址已带 `/v1` 或 `/v2` 时只补 `/chat/completions`，透传 Bearer）。
+- 内置 WorkBuddy 模型目录（含积分倍率、上下文、最大输出、推理档位）；内置目录只在原生账号池有账号时展示；CodeBuddy CN 的 36 个模型静态表未随项目提供，只返回空列表，不编造模型。
+- 转发：只支持原生账号池直连 `/v2/chat/completions`，未绑定账号池时按全池选号。
 - 模型 ID 对外用 `buddy-` 前缀（`ModelIDSeparator = "-"`），与 `/v1/models` 一致。
 - 推理档位由 `reasoningEffortFor` / `clampReasoning` 收敛。
 
@@ -273,13 +272,13 @@ Trae 是对接最完整的一端：同时支持文本桥、V3 原生、V5 原生
 
 - 三个默认来源按优先级；`Router` 只把连接错误、超时与 502/503/504 计入熔断，按健康度与半开探测切换。
 - 聊天接口 `EndpointChat` 固定首选来源，不跨来源故障转移；兜底 IP 只对官方第一方主机 DNS 失败时使用。
-- 原生客户端开启 HTTP/2、连接池 100/32、空闲 90 秒、TLS 10 秒；中转与原生客户端都经 `egress.WrapClient` 走账号级出口。
+- 原生客户端开启 HTTP/2、连接池 100/32、空闲 90 秒、TLS 10 秒；经 `egress.WrapClient` 走账号级出口。
 
 #### 6. 设备与风控
 
-- 设备：账号级稳定设备标识 + 安装标识（Windows 读取 MachineGuid 派生）；设备令牌只支持静态配置或文件来源、按账号派生，不支持动态签发。
+- 设备：账号级稳定设备标识 + 安装标识（Windows 读取 MachineGuid 派生）；设备令牌（`X-Device-Token`）由网关内置的 Go 实现按官方 turing-sdk 协议直接向腾讯 tmf 签发（约 4 分钟刷新，仅驻内存，取不到时不附带该头），可用 `BUDDY_TURING_TOKEN=off` 关闭；也支持手工 `BUDDY_DEVICE_TOKEN` / `BUDDY_DEVICE_TOKEN_FILE`（含按账号文件 `<file>.<accountID>`）兜底，上游签发的 `v3:` 令牌按原值发送。设备画像、主机名与令牌按「设备桶」隔离：桶 = 作用域（号池，未分组用 default）+ 账号哈希分片（`BUDDY_DEVICE_BUCKET_SHARDS`，默认 32），桶内共享、桶间互不相同。
 - 等待档位：默认最多等 3 秒，超时省略；令牌签发/刷新/签到场景最多等 2 秒，超时带 `X-Device-Token-Error: TIMEOUT`；仅第一方来源附带。
-- 错误分类：业务码表（风控码 11140/11141/11142/17271-17276、吊销、鉴权过期 14015、限流 14003/6000-6008、额度耗尽、未开通 14016/14017）再按 HTTP 状态；带风控码的 403 不按鉴权失败处理；写风控/重登/停用或冷却（优先 `Retry-After`），额度耗尽压零积分并冷却 24 小时。
+- 错误分类：业务码表（风控码 11140/11141/11142/17271-17276、吊销、鉴权过期 14015、限流 14003/6000-6008、额度耗尽、未开通 14016/14017）再按 HTTP 状态；带风控码的 403 不按鉴权失败处理；写风控/重登/停用或冷却（优先 `Retry-After`），额度耗尽压零积分并默认冷却 7 天。
 - `6000-6004` 账号 × 模型频控只摘除该模型，不冷却账号。
 - 鉴权类失败先强制换票（带去重窗口），仍失败用 `Revalidate`（`GET /console/accounts`）复核，明确拒绝才标重登。
 - 登录、刷新、签到、活动与聊天请求都走节奏控制与调度抖动。
@@ -296,11 +295,11 @@ Trae 是对接最完整的一端：同时支持文本桥、V3 原生、V5 原生
 
 #### 9. 模型输出中断处理（Buddy 特有）
 
-- 不涉及 V5 压缩与原生会话持久化；原生固定流式请求上游，网关聚合成非流式返回；中转非流式解析 reasoning / 工具 / 用量 / 错误并保留业务码。
-- **额度用尽（14018 等）**：压零积分快照、记 `credit_exhausted`、冷却 24 小时；是否换号看 HTTP 状态（只 429/401/403/≥500 换号，400/422 返回额度码时只冷却当前账号）；未开通（14016/14017）按 `Retry-After` 冷却。
+- 不涉及 V5 压缩与原生会话持久化；原生固定流式请求上游，网关聚合成非流式返回，并解析 reasoning / 工具 / 用量 / 错误、保留业务码。
+- **额度用尽（14018 等）**：压零积分快照、记 `credit_exhausted`、默认冷却 7 天（通用设置可调整三端积分用尽冷却）；是否换号看 HTTP 状态（只 429/401/403/≥500 换号，400/422 返回额度码时只冷却当前账号）；未开通（14016/14017）按 `Retry-After` 冷却。
 - `6000-6004` 账号 × 模型频控由网关摘除模型、不冷号。
 - **SSE 异常**：遇 EOF 调 `flushFinal` 合成收尾；中途读错误产出 502 错误事件、不记账号故障；首载荷后不再换号。
-- **鉴权失败**：强制换票一次再重试（带风控码的 403 除外）；同一错误签名连续两次 429/5xx 由网关终止换号；失败换号上限默认 2 次，失败账号进入排除列表。
+- **鉴权失败**：强制换票一次再重试（带风控码的 403 除外）；同一错误签名连续两次 429/5xx 由网关终止换号；失败换号上限默认取账号池账号数 - 1（可在通用设置调整），失败账号进入排除列表。
 - 客户端断开记 499 `client_disconnected`，不记账号故障。
 
 ### 三端共用的错误与容错约定
@@ -324,8 +323,8 @@ Trae 是对接最完整的一端：同时支持文本桥、V3 原生、V5 原生
 - **窗口**：620×400 无边框自绘窗口，纯白面板 + 16px 连续曲率圆角；顶栏自绘最小化/关闭；第一行三端图标（82px），第二行标题（36px），中间是 Install / Update / Uninstall 胶囊按钮，底部是安装位置、桌面图标、开机启动三个选项（卸载模式只显示「备份账号数据」）。
 - **三种模式**：未安装走 Install；检测到已安装（卸载注册表项或默认目录里的 `ManyMouth.exe`）自动走 Update；`--uninstall` / `/uninstall` 走 Uninstall。标题与按钮文案全英文，状态有进度百分比、错误提示和完成打勾。
 - **真实安装**：内嵌 `ManyMouth.exe`（构建时由 `installer/build-payload.ps1` 从 `./cmd/gateway` 构建，带 `VERSION` 与 SHA-256）；安装时停网关、校验并写入主程序、写 `VERSION` 与 `install_mode` 标记、复制安装器自身、写开机自启（`HKCU\...\Run`）与卸载注册表项、创建桌面与开始菜单快捷方式（带 `-root <目录> -open`）、启动网关并等待健康检查；更新模式固定沿用原安装目录。
-- **托盘**：安装完成后出现托盘图标，只在网关运行时显示；网关启动时会拉起 `ManyMouth-Setup.exe --tray` 作为纯托盘宿主（单实例互斥，已有安装器实例时直接退出）。托盘菜单：启动网关 / 检查更新 / 开机启动（勾选）/ 重启网关 / 关闭网关；重启期间保留托盘、不误判退出。
-- **检查更新**：请求 GitHub `releases/latest`（60 秒超时），比较版本；有新版本时点「下载更新」用默认浏览器打开 Release 资产的下载地址（资源名 `ManyMouth-Setup.exe`）。
+- **托盘**：安装完成后出现托盘图标，只在网关运行时显示；网关启动时会拉起 `ManyMouth-Setup.exe --tray` 作为纯托盘宿主（单实例互斥，已有安装器实例时直接退出）。右键菜单是自绘卡片（黑白风格、左侧图标，支持悬停/键盘/右键或点击外部关闭）：启动网关 / 检查更新 / 开机启动（开关状态用绿色、红色对勾表示）/ 重启网关 / 关闭网关；托盘图标固定位置，网关重启或更新后不变；重启期间保留托盘、不误判退出。
+- **检查更新**：请求 GitHub `releases/latest`（60 秒超时），比较版本；启动 5 秒后自动检查一次，之后每小时一次，发现新版本弹 Windows 系统通知（每次检查到新版本都会提醒）；点击通知或托盘「下载更新」都用默认浏览器打开 Release 页面。
 - **卸载**：停网关、可选把三端账号导出成桌面 zip（调用内嵌网关 `-export-accounts`，无账号时不建文件）、删注册表与快捷方式、删安装目录；正在运行的安装器自身由延迟命令清理。
 
 更多说明见 [installer/README.md](installer/README.md)。
@@ -365,8 +364,8 @@ npm run build
 | `TRAE_MOUTH_DISABLE_SELF_UPDATE` | 置 `1` 关闭网页端在线更新；安装器版自动关闭 |
 | `TRAE_MOUTH_UPDATE_REPO` | 在线更新仓库，默认 `taylorpelisse/Many-Mouth`；显式留空关闭在线更新 |
 | `TRAE_MOUTH_MAX_REQUEST_BYTES` | 请求体上限，默认 `67108864` |
-| `TRAE_MOUTH_FINGERPRINT_CLEAN` / `TRAE_MOUTH_DIALOG_EGRESS_SANITIZE` | 请求指纹清洗 / 对话出站脱敏，不配置时默认为 `true` |
-| `TRAE_MOUTH_MIN_ACCOUNT_CREDITS` / 并发 / 冷却 / 换号上限 | 积分闸值、并发、冷却与换号策略 |
+| `TRAE_MOUTH_MIN_ACCOUNT_CREDITS` / 并发 / 冷却 / 换号上限 | 最低积分默认 0（不限）、并发默认 3、失败冷却默认 120 秒；换号上限 `TRAE_MOUTH_ACCOUNT_FAILOVER_LIMIT=-1` 自动取三端账号总数 - 1 |
+| `TRAE_MOUTH_CREDIT_EXHAUSTED_COOLDOWN_TRAE` / `_XHX` / `_BUDDY` | 三端积分用尽冷却秒数，默认 `604800`（7 天），范围 60 ~ 2592000 |
 
 ### Docker（推荐）
 
@@ -386,7 +385,7 @@ curl http://127.0.0.1:${TRAE_MOUTH_PORT:-18792}/healthz
 ### 更新通道
 
 - **zip 部署版（含 Docker / systemd）**：保留网页面板的在线更新（检查 GitHub Release、下载 zip 与 `.zip.sha256` 校验、回滚守护）；自动更新可选补丁 / 小版本范围，大版本走「一键更新」手动确认；也支持上传安装包。
-- **exe 安装版**：安装器写入 `install_mode` 标记，网关启动时识别为安装程序管理，面板「版本更新」卡片改为提示并禁用自动/在线更新，由托盘菜单的「检查更新」负责；点「下载更新」打开浏览器下载新版安装器。
+- **exe 安装版**：安装器写入 `install_mode` 标记，网关启动时识别为安装程序管理，面板「版本更新」卡片改为提示并禁用自动/在线更新；更新由托盘负责——启动 5 秒后自动检查一次、之后每小时一次，发现新版本弹 Windows 系统通知；点通知或托盘「下载更新」都打开 GitHub Release 页面下载新版安装器。
 - **容器**：同样可在面板在线更新（写入容器层，`docker restart` 后保留）；用新镜像重建容器时回到镜像版本。`TRAE_MOUTH_DISABLE_SELF_UPDATE=1` 可关闭网页端更新。
 
 ## 目录结构
@@ -404,7 +403,7 @@ internal/core/              与后端无关的公共能力
 internal/backends/
   trae/                     三通道（文本桥 / V3 原生 / V5 原生）、账号、上游协议、维护、媒体
   xhx/                      中转 + 原生账号池、签到、账单、自动续期
-  buddy/                    原生账号池 + 中转、账号、成长中心、签到、计费
+  buddy/                    原生账号池、账号、成长中心、签到、计费
 web/admin/                  管理后台（React + TypeScript + Vite，dist 被 go:embed 嵌入）
 installer/                  Windows 安装器（Wails v2 + WebView2）
 docs/screenshots/           README 截图

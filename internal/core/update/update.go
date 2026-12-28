@@ -74,8 +74,36 @@ var (
 	ActiveStatuses = []string{"downloading", "installing", "restarting"}
 )
 
+// GitHubTokenKey 是 GitHub Token 在 settings 表中的键。
+const GitHubTokenKey = "update:github_token"
+
 // 测试可覆盖的 GitHub API 基地址。
 var apiBaseURL = "https://api.github.com"
+
+var (
+	tokenMu     sync.RWMutex
+	githubToken string
+)
+
+// SetGitHubToken 设置访问 GitHub API 使用的 Token；空字符串表示匿名访问。
+// 变化时清空检查缓存，让下一次检查立即使用新 Token。
+func SetGitHubToken(token string) {
+	token = strings.TrimSpace(token)
+	tokenMu.Lock()
+	changed := githubToken != token
+	githubToken = token
+	tokenMu.Unlock()
+	if changed {
+		ResetCache()
+	}
+}
+
+// GitHubToken 返回当前配置的 GitHub Token。
+func GitHubToken() string {
+	tokenMu.RLock()
+	defer tokenMu.RUnlock()
+	return githubToken
+}
 
 var (
 	baseVersionRe      = regexp.MustCompile(`^(\d+(?:\.\d+)*)`)
@@ -299,6 +327,9 @@ func newRequest(ctx context.Context, method, url string) (*http.Request, error) 
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("User-Agent", UserAgent)
+	if token := GitHubToken(); token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
 	return req, nil
 }
 

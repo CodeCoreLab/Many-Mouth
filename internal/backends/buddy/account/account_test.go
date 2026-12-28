@@ -162,6 +162,8 @@ func TestRecordEffectiveStatus(t *testing.T) {
 		{"cooldown_without_deadline", Record{Status: StatusCooldown}, StatusCooldown},
 		{"risk", Record{Status: StatusRisk, CooldownUntil: now - 1}, StatusRisk},
 		{"disabled", Record{Status: StatusDisabled}, StatusDisabled},
+		{"quota_disabled_running", Record{Status: StatusDisabled, CooldownUntil: now + 600}, StatusDisabled},
+		{"quota_disabled_expired", Record{Status: StatusDisabled, CooldownUntil: now - 1}, StatusActive},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

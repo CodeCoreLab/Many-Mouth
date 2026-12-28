@@ -548,8 +548,8 @@ func TestNativeChatQuotaFailuresCoolDown(t *testing.T) {
 	}{
 		{"rate_limit_with_retry_after", nativeReply{status: http.StatusTooManyRequests, body: `{"code":0,"msg":"too many requests"}`, retryAfter: "120"}, account.StatusCooldown, 119, 121, false},
 		{"rate_limit_default", nativeChatError(http.StatusTooManyRequests, `{"code":0,"msg":"too many requests"}`), account.StatusCooldown, 59, 61, false},
-		{"balance_exhausted_with_retry_after", nativeReply{status: http.StatusForbidden, body: `{"code":14001,"msg":"balance exhausted"}`, retryAfter: "45"}, account.StatusCooldown, 0, 0, true},
-		{"balance_exhausted_default", nativeChatError(http.StatusForbidden, `{"code":14024,"msg":"balance exhausted"}`), account.StatusCooldown, 0, 0, true},
+		{"balance_exhausted_with_retry_after", nativeReply{status: http.StatusForbidden, body: `{"code":14001,"msg":"balance exhausted"}`, retryAfter: "45"}, account.StatusDisabled, 0, 0, true},
+		{"balance_exhausted_default", nativeChatError(http.StatusForbidden, `{"code":14024,"msg":"balance exhausted"}`), account.StatusDisabled, 0, 0, true},
 		{"not_activated_default", nativeChatError(http.StatusForbidden, `{"code":14016,"msg":"quota not activated"}`), account.StatusCooldown, 299, 301, false},
 		{"active_session_scope_keeps_account", nativeChatError(http.StatusBadRequest, `{"code":10105,"msg":"too many active sessions"}`), account.StatusActive, 0, 0, false},
 	}

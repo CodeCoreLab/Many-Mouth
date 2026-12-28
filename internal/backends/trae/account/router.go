@@ -209,7 +209,9 @@ func FilterCandidates(records []AccountRecord, allowed, excluded map[string]stru
 			if rec.ModelRequestsEnabled {
 				out = append(out, rec)
 			}
-		case StatusCooldown:
+		case StatusCooldown, StatusDisabled:
+			// 冷却到期恢复；停用且带冷却到期时间的是积分耗尽停用，到期同样恢复，
+			// 手动停用没有到期时间，不会自动恢复。
 			if rec.CooldownUntil > 0 && rec.CooldownUntil <= now {
 				rec.Status = StatusActive
 				rec.StatusReason = ""
@@ -569,7 +571,16 @@ func (r *Router) MarkFailure(ctx context.Context, accountID string, err error) {
 	if creditsExhausted(code, reason) {
 		_ = r.store.MarkCreditsSpent(ctx, accountID)
 		_ = r.store.LogEvent(ctx, accountID, "credit_exhausted", truncate(reason, 500))
-		_ = r.store.SetStatus(ctx, accountID, StatusCooldown, truncate(reason, 500), r.now()+r.opts.CreditsCooldownSeconds)
+		// 积分耗尽按停用保存，并记录冷却到期时间：到期自动恢复启用，也可在面板手动启用。
+		detail := truncate(reason, 500)
+		if code != "" && !strings.Contains(detail, code) {
+			if detail == "" {
+				detail = "code=" + code
+			} else {
+				detail = "code=" + code + ": " + detail
+			}
+		}
+		_ = r.store.SetStatus(ctx, accountID, StatusDisabled, detail, r.now()+r.opts.CreditsCooldownSeconds)
 		return
 	}
 	switch {

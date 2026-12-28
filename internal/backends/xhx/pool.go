@@ -413,8 +413,9 @@ func (p *Provider) markFailure(accountID string, kind string, seconds int64, pen
 	until := st.cooldownUntil
 	reasonOut := st.cooldownReason
 	p.statsMu.Unlock()
-	// 200109/200108 等「受限」类账号级硬冷却可持久化，重启后继续生效。
-	if kind == "受限" && seconds > 0 {
+	// 200109/200108 等「受限」类账号级硬冷却可持久化，重启后继续生效；
+	// 积分不足停用同样持久化，重启后仍能显示到期时间并在到期后自动恢复。
+	if (kind == "受限" || kind == "积分不足") && seconds > 0 {
 		p.persistCooldown(accountID, until, reasonOut)
 	}
 }
@@ -430,6 +431,42 @@ func (p *Provider) clearPenalty(accountID string) {
 	st.authFailed = false
 	p.statsMu.Unlock()
 	p.clearPersistedCooldown(accountID)
+}
+
+// quotaDisabled 判断账号是否处于「积分耗尽停用」：停用并带有持久化的硬冷却到期时间。
+func (p *Provider) quotaDisabled(accountID string) bool {
+	if p == nil || accountID == "" {
+		return false
+	}
+	p.statsMu.Lock()
+	defer p.statsMu.Unlock()
+	st := p.stats[accountID]
+	return st != nil && st.hard && st.cooldownUntil > 0
+}
+
+// recoverExpiredQuotaDisabled 把积分耗尽停用已到期的账号恢复为启用。
+func (p *Provider) recoverExpiredQuotaDisabled(ctx context.Context, accounts []Account, now time.Time) {
+	if p == nil || p.store == nil {
+		return
+	}
+	nowMono := float64(now.UnixNano()) / 1e9
+	for _, acc := range accounts {
+		if !acc.Disabled || !p.quotaDisabled(acc.AccountID) {
+			continue
+		}
+		p.statsMu.Lock()
+		st := p.stats[acc.AccountID]
+		expired := st == nil || !st.cooling(nowMono)
+		p.statsMu.Unlock()
+		if !expired {
+			continue
+		}
+		if err := p.store.setDisabled(ctx, acc.AccountID, false); err != nil {
+			continue
+		}
+		p.clearPenalty(acc.AccountID)
+		p.store.addEvent(ctx, "status", acc.AccountID, "enable", "积分耗尽冷却到期，已恢复启用")
+	}
 }
 
 const (
@@ -524,7 +561,9 @@ func (p *Provider) clearPersistedCooldown(accountID string) {
 	p.writePersistedCooldowns(ctx, entries)
 }
 
-// loadPersistedCooldowns 在启动时恢复 200109/200108 等持久化硬冷却。
+// loadPersistedCooldowns 在启动时恢复 200109/200108 等持久化硬冷却，
+// 以及积分耗尽停用的冷却记录；已过期的记录也先载入，
+// 由后台定时任务识别到期并恢复停用账号。
 func (p *Provider) loadPersistedCooldowns() {
 	if p == nil || p.db == nil || p.db.Read() == nil {
 		return
@@ -535,16 +574,9 @@ func (p *Provider) loadPersistedCooldowns() {
 	if len(entries) == 0 {
 		return
 	}
-	now := float64(time.Now().Unix())
-	changed := false
 	p.statsMu.Lock()
 	p.ensureStats()
 	for accountID, entry := range entries {
-		if entry.Until <= now {
-			delete(entries, accountID)
-			changed = true
-			continue
-		}
 		st := p.statForLocked(accountID)
 		if entry.Until > st.cooldownUntil {
 			st.cooldownUntil = entry.Until
@@ -553,9 +585,6 @@ func (p *Provider) loadPersistedCooldowns() {
 		}
 	}
 	p.statsMu.Unlock()
-	if changed {
-		p.writePersistedCooldowns(ctx, entries)
-	}
 }
 
 func (p *Provider) snapshotAccounts(ctx context.Context) ([]map[string]any, map[string]int) {
@@ -587,6 +616,10 @@ func (p *Provider) snapshotAccounts(ctx context.Context) ([]map[string]any, map[
 		expired := acc.ExpiresAt != 0 && float64(acc.ExpiresAt)/1000 <= realNow
 		if acc.Disabled {
 			state, reason = "disabled", "已手动停用"
+			if st.hard && st.cooldownUntil > 0 && strings.TrimSpace(st.cooldownReason) != "" {
+				// 积分耗尽停用：保留上游原文与到期时间，面板显示为「用尽停用」。
+				reason = st.cooldownReason
+			}
 		} else if st.authFailed {
 			state, reason = "error", firstNonEmptyString(st.cooldownReason, "auth failed")
 		} else if expired {

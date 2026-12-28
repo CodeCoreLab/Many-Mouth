@@ -329,13 +329,13 @@ func (p *Provider) reportNativeFailure(ctx context.Context, accountID string, er
 		return
 	}
 	if account.IsCreditsExhausted(code, apiErr.Message) {
-		// 积分/额度耗尽：余额压 0、写 credit_exhausted 事件、固定冷却一天（与 Trae 一致）。
+		// 积分/额度耗尽：余额压 0、写 credit_exhausted 事件、按停用保存并记录冷却到期时间（与 Trae 一致）。
 		if p.db != nil {
 			_ = credit.SetZero(ctx, p.db, credit.ProviderBuddy, accountID)
 		}
 		p.saveZeroBilling(ctx, accountID)
 		_ = p.accounts.LogEvent(ctx, accountID, "credit_exhausted", reason)
-		_ = p.accounts.SetStatus(ctx, accountID, account.StatusCooldown, reason, time.Now().Unix()+p.creditExhaustedCooldownSeconds())
+		_ = p.accounts.SetStatus(ctx, accountID, account.StatusDisabled, reason, time.Now().Unix()+p.creditExhaustedCooldownSeconds())
 		return
 	}
 	kind, accountWide := account.ClassifyFailure(apiErr.Status, code)

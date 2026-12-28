@@ -36,6 +36,9 @@ func TestXhxCreditExhaustedZerosBalance(t *testing.T) {
 	if left := st.cooldownLeft(now); left < 7*24*3600-5 || left > 7*24*3600+5 {
 		t.Fatalf("cooldown left = %d, want 604800 (fixed 7 days)", left)
 	}
+	if acc, _ := p.store.getAccount(ctx, "u1"); acc == nil || !acc.Disabled {
+		t.Fatalf("account = %+v, want disabled", acc)
+	}
 	events, _, _, err := p.store.accountEvents(ctx, "u1", "credit", 20, 0)
 	if err != nil {
 		t.Fatalf("events: %v", err)

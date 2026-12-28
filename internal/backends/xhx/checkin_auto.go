@@ -172,7 +172,7 @@ func (s checkinSettings) poolAllowed(poolID string) bool {
 
 func (p *Provider) checkinEligible(accounts []Account, settings checkinSettings) (eligible []Account, skipped int) {
 	for _, acc := range accounts {
-		if acc.Disabled {
+		if acc.Disabled && !p.quotaDisabled(acc.AccountID) {
 			continue
 		}
 		if !settings.poolAllowed(acc.PoolID) {

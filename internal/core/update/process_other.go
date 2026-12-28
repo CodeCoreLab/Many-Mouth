@@ -4,9 +4,36 @@ package update
 
 import (
 	"fmt"
+	"os"
+	"os/exec"
+	"strings"
 	"syscall"
 	"time"
 )
+
+// restartSystemdService 由独立 updater 调用 systemctl restart 拉起新版本。
+// 优先使用当前进程所属的 systemd unit（updater 由网关拉起，继承服务的 cgroup），
+// 失败时回退到默认服务名。
+func restartSystemdService() error {
+	unit := "many-mouth.service"
+	if raw, err := os.ReadFile("/proc/self/cgroup"); err == nil {
+		const prefix = "0::/system.slice/"
+		for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+			if !strings.HasPrefix(line, prefix) {
+				continue
+			}
+			candidate := strings.TrimPrefix(line, prefix)
+			if len(candidate) > len(".service") && strings.HasSuffix(candidate, ".service") {
+				unit = candidate
+				break
+			}
+		}
+	}
+	if out, err := exec.Command("systemctl", "restart", unit).CombinedOutput(); err != nil {
+		return fmt.Errorf("systemctl restart %s: %w: %s", unit, err, truncateRunes(string(out), 160))
+	}
+	return nil
+}
 
 func processAlive(pid int) bool {
 	if pid <= 0 {

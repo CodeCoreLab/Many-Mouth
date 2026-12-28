@@ -18,7 +18,8 @@ func (r *Refresher) refresh(ctx context.Context, accountID string, force bool) (
 		res.Message = "account not found"
 		return res, nil
 	}
-	if rec.Status == StatusDisabled {
+	if rec.Status == StatusDisabled && rec.CooldownUntil <= 0 {
+		// 手动停用不续期；积分耗尽停用带冷却到期时间，令牌续期照常进行。
 		res.OK, res.Skipped, res.Message = true, true, "disabled"
 		return res, nil
 	}
@@ -205,6 +206,9 @@ func (r *Refresher) applyFailure(ctx context.Context, accountID string, failure 
 		if isLicenseExpiredCode(failure.Code) {
 			// 许可过期 / 席位已满 / 试用到期：冷却无法恢复，直接停用。
 			_ = r.store.SetStatus(ctx, accountID, StatusDisabled, message, 0)
+		} else if failure.Kind == FailureQuotaExhausted && IsCreditsExhausted(failure.Code, failure.Message) {
+			// 积分/额度耗尽：按停用保存并记录冷却到期时间，到期自动恢复，可手动启用。
+			_ = r.store.SetStatus(ctx, accountID, StatusDisabled, message, now+r.creditCooldownSeconds())
 		} else {
 			_ = r.store.SetStatus(ctx, accountID, StatusCooldown, message, until)
 		}

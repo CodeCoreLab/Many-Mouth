@@ -261,7 +261,7 @@ func playgroundBlockReason(rec *account.Record) string {
 	switch {
 	case account.PendingAccount(rec.ID):
 		return "账号尚未向上游确认身份，请先点击「刷新令牌」完成确认后再测试"
-	case rec.Status == account.StatusDisabled:
+	case rec.Status == account.StatusDisabled && rec.CooldownUntil <= 0:
 		return "账号已停用，请先启用后再测试"
 	case !rec.ModelRequestsEnabled:
 		return "账号已关闭模型请求，请先恢复模型请求后再测试"

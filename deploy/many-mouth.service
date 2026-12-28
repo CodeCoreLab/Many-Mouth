@@ -11,10 +11,11 @@ WorkingDirectory=/opt/many-mouth
 EnvironmentFile=-/opt/many-mouth/.env
 Environment=TRAE_MOUTH_DATA_DIR=/opt/many-mouth/data
 ExecStart=/opt/many-mouth/many-mouth -root /opt/many-mouth
-Restart=on-failure
+Restart=always
 RestartSec=3
 TimeoutStopSec=30
 KillSignal=SIGTERM
+KillMode=process
 LimitNOFILE=65536
 NoNewPrivileges=true
 PrivateTmp=true

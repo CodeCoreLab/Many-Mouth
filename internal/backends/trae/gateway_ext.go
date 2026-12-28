@@ -86,13 +86,13 @@ func (p *Provider) ActiveAccountAvailable(ctx context.Context, allowed map[strin
 		switch rec.Status {
 		case account.StatusActive:
 			available = rec.ModelRequestsEnabled
-		case account.StatusCooldown:
+		case account.StatusCooldown, account.StatusDisabled:
 			if rec.CooldownUntil > 0 && rec.CooldownUntil <= now {
-				// 冷却到期自动恢复：落库 status=active/status_reason=''，不等 refresher。
+				// 冷却/积分耗尽停用到期自动恢复：落库 status=active/status_reason=''，不等 refresher。
 				if p.db != nil && p.db.Write() != nil {
 					_, _ = p.db.Write().ExecContext(ctx,
 						"UPDATE accounts SET status = ?, status_reason = '', cooldown_until = NULL, updated_at = ? WHERE id = ? AND status = ?",
-						account.StatusActive, time.Now().Unix(), rec.ID, account.StatusCooldown)
+						account.StatusActive, time.Now().Unix(), rec.ID, rec.Status)
 				}
 				_ = p.accounts.LogEvent(ctx, rec.ID, "status_active", "account-router")
 				available = true

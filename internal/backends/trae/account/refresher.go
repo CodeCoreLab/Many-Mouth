@@ -219,7 +219,8 @@ func (r *Refresher) refresh(ctx context.Context, accountID string, force, ignore
 		res.Message = "account not found"
 		return res, nil
 	}
-	if record.Status == StatusDisabled {
+	if record.Status == StatusDisabled && record.CooldownUntil <= 0 {
+		// 手动停用不续期；积分耗尽停用带冷却到期时间，令牌续期照常进行。
 		res.OK, res.Skipped, res.Message = true, true, "disabled"
 		return res, nil
 	}
@@ -426,7 +427,7 @@ func (r *Refresher) DueAccounts(ctx context.Context) ([]AccountRecord, error) {
 	now := time.Now().Unix()
 	var due []AccountRecord
 	for _, rec := range records {
-		if rec.Status == StatusDisabled || rec.Status == StatusRelogin || rec.Status == StatusInvalid {
+		if (rec.Status == StatusDisabled && rec.CooldownUntil <= 0) || rec.Status == StatusRelogin || rec.Status == StatusInvalid {
 			continue
 		}
 		if !rec.HasRefreshToken {
@@ -465,7 +466,7 @@ func (r *Refresher) UrgentAccounts(ctx context.Context) ([]AccountRecord, error)
 	now := time.Now().Unix()
 	var due []AccountRecord
 	for _, rec := range records {
-		if rec.Status == StatusDisabled || rec.Status == StatusRelogin || rec.Status == StatusInvalid {
+		if (rec.Status == StatusDisabled && rec.CooldownUntil <= 0) || rec.Status == StatusRelogin || rec.Status == StatusInvalid {
 			continue
 		}
 		if !rec.HasRefreshToken || rec.TokenExpiresAt == 0 {
@@ -486,7 +487,7 @@ func (r *Refresher) ClearExpiredCooldowns(ctx context.Context) error {
 	}
 	now := time.Now().Unix()
 	for _, rec := range records {
-		if rec.Status == StatusCooldown && rec.CooldownUntil > 0 && rec.CooldownUntil <= now {
+		if (rec.Status == StatusCooldown || rec.Status == StatusDisabled) && rec.CooldownUntil > 0 && rec.CooldownUntil <= now {
 			_ = r.store.SetStatus(ctx, rec.ID, StatusActive, "", 0)
 		}
 	}

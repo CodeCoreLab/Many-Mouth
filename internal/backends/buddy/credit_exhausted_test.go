@@ -54,8 +54,8 @@ func TestBuddyCreditExhaustedZerosBalance(t *testing.T) {
 				t.Fatalf("billing snapshot = %+v (%v), want available 0", billing, err)
 			}
 			rec, _ := p.accounts.Get(ctx, "u-credits")
-			if rec == nil || rec.Status != account.StatusCooldown {
-				t.Fatalf("status = %+v, want cooldown", rec)
+			if rec == nil || rec.Status != account.StatusDisabled {
+				t.Fatalf("status = %+v, want disabled", rec)
 			}
 			if remaining := rec.CooldownUntil - time.Now().Unix(); remaining < 7*24*3600-5 || remaining > 7*24*3600+5 {
 				t.Fatalf("cooldown remaining = %ds, want 604800 (fixed 7 days)", remaining)
@@ -111,8 +111,8 @@ func TestBuddyCreditExhaustedByText(t *testing.T) {
 				t.Fatalf("credit snapshot = %+v (%v), want available 0", snap, err)
 			}
 			rec, _ := p.accounts.Get(ctx, "u-text")
-			if rec == nil || rec.Status != account.StatusCooldown {
-				t.Fatalf("status = %+v, want cooldown", rec)
+			if rec == nil || rec.Status != account.StatusDisabled {
+				t.Fatalf("status = %+v, want disabled", rec)
 			}
 			if remaining := rec.CooldownUntil - time.Now().Unix(); remaining < 7*24*3600-5 || remaining > 7*24*3600+5 {
 				t.Fatalf("cooldown remaining = %ds, want 604800 (fixed 7 days)", remaining)
@@ -169,8 +169,8 @@ func TestBuddyCreditExhaustedNestedErrorEnvelope(t *testing.T) {
 		t.Fatalf("credit snapshot = %+v (%v), want available 0", snap, err)
 	}
 	rec, _ := p.accounts.Get(ctx, "u-nested")
-	if rec == nil || rec.Status != account.StatusCooldown {
-		t.Fatalf("status = %+v, want cooldown", rec)
+	if rec == nil || rec.Status != account.StatusDisabled {
+		t.Fatalf("status = %+v, want disabled", rec)
 	}
 	if remaining := rec.CooldownUntil - time.Now().Unix(); remaining < 7*24*3600-5 || remaining > 7*24*3600+5 {
 		t.Fatalf("cooldown remaining = %ds, want 604800 (fixed 7 days)", remaining)

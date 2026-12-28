@@ -3,6 +3,7 @@
 package update
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"sort"
@@ -152,4 +153,8 @@ func stopServerPlatform(pid int, logPath string) {
 func detachedSysProcAttr() *syscall.SysProcAttr {
 	// DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
 	return &syscall.SysProcAttr{CreationFlags: 0x08000008 | 0x00000200}
+}
+
+func restartSystemdService() error {
+	return errors.New("systemd restart is only available on Linux")
 }

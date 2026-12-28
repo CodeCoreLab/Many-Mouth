@@ -68,6 +68,17 @@ const LOG_COLUMNS = COLUMN_LABELS.map((label, index) => ({
   width: COLUMN_WIDTHS[index],
 }));
 
+function cacheRate(log: AdminLog): { rate: number; estimated: boolean } | null {
+  // 账单还没回查、也没有命中 token 时，命中率是未知而不是 0；输入为 0 同样没有命中率。
+  if (!log.prompt_tokens || (log.billing_type === "unknown" && !log.cached_tokens)) {
+    return null;
+  }
+  return {
+    rate: (log.cached_tokens / log.prompt_tokens) * 100,
+    estimated: log.billing_type === "estimated" && log.provider !== "xhx",
+  };
+}
+
 function logTime(seconds: number): string {
   if (!seconds) return "—";
   const date = new Date(seconds * 1000);
@@ -111,16 +122,16 @@ const LogRow = memo(function LogRow({
       </TableCell>
       <TableCell className="text-center text-xs">
         {(() => {
-          const cacheEstimated = log.billing_type === "estimated" && log.provider !== "xhx";
-          const rate = log.prompt_tokens ? (log.cached_tokens / log.prompt_tokens) * 100 : 0;
+          const cache = cacheRate(log);
+          if (!cache) return <span className="text-muted">—</span>;
           return (
             <span
               className={
-                rate < 90 ? "text-warning" : "text-muted"
+                cache.rate < 90 ? "text-warning" : "text-muted"
               }
             >
-              {cacheEstimated ? "≈ " : ""}
-              {rate.toFixed(1)}%
+              {cache.estimated ? "≈ " : ""}
+              {cache.rate.toFixed(1)}%
             </span>
           );
         })()}
@@ -506,11 +517,12 @@ function TraeLogsPage() {
                   ["输出 Token", formatTokenCount(selectedLog.completion_tokens)],
                   [
                     "缓存命中率",
-                    `${selectedLog.billing_type === "estimated" && selectedLog.provider !== "xhx" ? "≈ " : ""}${(
-                      selectedLog.prompt_tokens
-                        ? (selectedLog.cached_tokens / selectedLog.prompt_tokens) * 100
-                        : 0
-                    ).toFixed(1)}%`,
+                    (() => {
+                      const cache = cacheRate(selectedLog);
+                      return cache
+                        ? `${cache.estimated ? "≈ " : ""}${cache.rate.toFixed(1)}%`
+                        : "—";
+                    })(),
                   ],
                   [
                     "真实扣费",

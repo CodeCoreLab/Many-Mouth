@@ -15,13 +15,13 @@ export type StatusPresentation = {
   busy?: boolean;
 };
 
-// 账号状态：正常 / 冷却异常 / 失效 / 停用
+// 账号状态：正常 / 冷却中 / 失效 / 停用
 const ACCOUNT_STATUS: Record<string, StatusPresentation> = {
   active: { label: "正常", tone: "success" },
-  cooldown: { label: "异常", tone: "warning" },
+  cooldown: { label: "冷却中", tone: "warning" },
   relogin_required: { label: "失效", tone: "danger" },
   invalid: { label: "失效", tone: "danger" },
-  disabled: { label: "停用", tone: "pending" },
+  disabled: { label: "停用", tone: "warning" },
 };
 
 // 密钥状态：启用 / 停用 / 过期 / 配额用尽

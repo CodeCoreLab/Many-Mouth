@@ -81,9 +81,15 @@ func TestAdminMetricsRangeTrendAndCreditsHistory(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &credits); err != nil {
 		t.Fatal(err)
 	}
+	// /credits/history?range=week 按自然周（周一起）统计；周一运行时昨天属于上周，不计入。
+	weekStart, _ := xhxCalendarRange("week")
+	wantExpense := 1.5
+	if yesterday >= weekStart.Unix() {
+		wantExpense += 2.0
+	}
 	totals := credits["totals"].(map[string]any)
-	if math.Abs(totals["expense"].(float64)-3.5) > 0.01 || totals["income"] != float64(0) {
-		t.Fatalf("credits totals=%+v", totals)
+	if math.Abs(totals["expense"].(float64)-wantExpense) > 0.01 || totals["income"] != float64(0) {
+		t.Fatalf("credits totals=%+v want expense=%v", totals, wantExpense)
 	}
 }
 

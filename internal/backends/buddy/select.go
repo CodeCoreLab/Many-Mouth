@@ -116,11 +116,12 @@ func (p *Provider) pickNativeAccount(ctx context.Context, policy model.PickPolic
 	}
 
 	// 冷却到期：回写为 active，与原 EffectiveStatus 的语义一致。
+	// 停用且带冷却到期时间的是积分耗尽停用，到期同样恢复；手动停用没有到期时间。
 	var reactivated []string
 	candidates := make([]account.Record, 0, len(records))
 	for i := range records {
 		rec := records[i]
-		if rec.Status == account.StatusCooldown && rec.CooldownUntil > 0 && rec.CooldownUntil <= now {
+		if (rec.Status == account.StatusCooldown || rec.Status == account.StatusDisabled) && rec.CooldownUntil > 0 && rec.CooldownUntil <= now {
 			rec.Status = account.StatusActive
 			rec.StatusReason = ""
 			rec.CooldownUntil = 0

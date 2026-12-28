@@ -5,6 +5,7 @@ data/
 cache/
 auths/
 bin/
+dist/
 tmpinspect/
 node_modules/
 admin-web/node_modules/

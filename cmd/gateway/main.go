@@ -26,7 +26,7 @@ import (
 )
 
 func main() {
-	// 启动最前面处理重启辅助进程与在线更新安装辅助进程
+	// 启动最前面处理重启/更新辅助进程：旧发布包未携带独立 updater 时会回退到主程序，需保留兼容
 	if code, ok := restart.RunHelperFromEnv(); ok {
 		os.Exit(code)
 	}

@@ -233,22 +233,55 @@ const POOL_ALL = "all";
 const POOL_NONE = "none";
 const POOL_NEW = "new";
 
+const QUOTA_EXHAUSTED_CODES = [
+  "14001", "14002", "14012", "14013", "14014", "14018",
+  "14022", "14023", "14024", "14016", "14017", "4008", "1008",
+];
+const QUOTA_EXHAUSTED_TEXT =
+  /额度(已)?(用尽|耗尽|不足|用完)|积分(已)?(用尽|耗尽|不足|用完)|余额(已)?(用尽|耗尽|不足|用完)|quota[ _-]?(balance[ _-]?)?exhausted|exceeded the quota|insufficient (credit|quota|points|balance)|no credit|credit exhausted|balance exhausted/i;
+
+// isQuotaExhaustedAccount 判断账号是否因额度/积分耗尽进入停用或冷却。
+// 额度耗尽按停用保存并带冷却到期时间；手动停用没有到期时间。
+function isQuotaExhaustedAccount(account: Account): boolean {
+  const reason = account.status_reason || "";
+  const code = extractErrorCode(reason);
+  if (code !== "" && QUOTA_EXHAUSTED_CODES.includes(code.toUpperCase())) return true;
+  if (QUOTA_EXHAUSTED_TEXT.test(reason)) return true;
+  return (
+    account.status === "disabled" &&
+    Boolean(account.cooldown_until && account.cooldown_until > 0)
+  );
+}
+
 function accountHealth(account: Account) {
+  if (account.status === "disabled" || account.status === "cooldown") {
+    // 额度用尽与停用绑定：显示「用尽停用」并带上剩余天数，面板可直接启用。
+    if (isQuotaExhaustedAccount(account)) {
+      const days = daysUntil(account.cooldown_until);
+      return {
+        key: "disabled",
+        label: days && days > 0 ? `用尽停用（${days}天）` : "用尽停用",
+        detail: describeAccountReason(account.status_reason) || "积分/额度耗尽，已停用",
+        tone: "warning" as const,
+      };
+    }
+  }
   if (account.status === "disabled") {
     const status = resolveStatus("disabled", "account");
     return {
       key: "disabled",
       label: status.label,
       detail: describeAccountReason(account.status_reason) || "已停用",
-      tone: status.tone,
+      // 停用与「用尽停用」同色（warning 橙黄），两者都是不参与模型请求的停用态。
+      tone: "warning" as const,
     };
   }
   if (account.status === "cooldown") {
     // 原因里带状态码（HTTP 429 / HTTP 502 / code 4001 …）：直接显示在状态上，
-    // 不打开详情也能区分是哪类异常。
-    const status = resolveStatus("cooldown", "account");
+    // 不打开详情也能区分是哪类冷却。
     const reason = account.status_reason || "";
     const code = extractErrorCode(reason);
+    const status = resolveStatus("cooldown", "account");
     return {
       key: "abnormal",
       label: code ? `${status.label}（${code}）` : status.label,
@@ -451,6 +484,7 @@ function TraeAccountsPage() {
   const powerDisabled = Boolean(
     powerFor &&
       (powerFor.status === "disabled" ||
+        accountHealth(powerFor).key === "disabled" ||
         powerFor.model_requests_enabled === false),
   );
   const detailInfo = detail ? (detailQuery.data?.account ?? detail) : null;
@@ -1024,6 +1058,7 @@ function TraeAccountsPage() {
                 const plan = account.plan || creditPlans.get(account.id) || "";
                 const dragging = dragView?.id === account.id;
                 const powerOff =
+                  health.key === "disabled" ||
                   account.status === "disabled" ||
                   account.model_requests_enabled === false;
                 let shift = 0;
@@ -1359,6 +1394,7 @@ function TraeAccountsPage() {
                   ["Plan", detailInfo.plan || "—"],
                   ["状态", accountHealth(detailInfo).label],
                   ["状态原因", describeAccountReason(detailInfo.status_reason) || "—"],
+                  ["冷却/停用到期", formatTime(detailInfo.cooldown_until)],
                   ["并发限制", String(detailInfo.concurrency_limit)],
                   ["token 有效期", formatTime(detailInfo.token_expires_at)],
                   ["refresh 有效期", formatTime(detailInfo.refresh_expires_at)],
@@ -1598,9 +1634,9 @@ const LOG_EVENT_META: Record<string, { label: string; tone: StatusTone }> = {
   device_bind_ok: { label: "绑定设备", tone: "success" },
   device_bind_failed: { label: "绑定失败", tone: "danger" },
   status_active: { label: "恢复正常", tone: "success" },
-  status_cooldown: { label: "异常", tone: "warning" },
+  status_cooldown: { label: "冷却中", tone: "warning" },
   status_relogin_required: { label: "失效", tone: "danger" },
-  status_disabled: { label: "停用", tone: "pending" },
+  status_disabled: { label: "停用", tone: "warning" },
   status_invalid: { label: "失效", tone: "danger" },
   status_risk_blocked: { label: "风控", tone: "danger" },
   login_ok: { label: "登录成功", tone: "success" },

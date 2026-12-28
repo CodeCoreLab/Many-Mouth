@@ -173,8 +173,13 @@ func (p *Provider) refreshCreditsWith(ctx context.Context, accountID, poolID str
 }
 
 // creditsRefreshable 判断账号是否参与积分刷新：停用的账号和尚未确认身份的临时账号不刷新。
+// 积分耗尽停用带冷却到期时间，仍刷新积分以便看到充值后的余额。
 func creditsRefreshable(rec account.Record) bool {
-	return !account.PendingAccount(rec.ID) && rec.EffectiveStatus() != account.StatusDisabled
+	if account.PendingAccount(rec.ID) {
+		return false
+	}
+	status := rec.EffectiveStatus()
+	return status != account.StatusDisabled || rec.CooldownUntil > 0
 }
 
 // markNewAccountCredits 给尚未建立快照的新账号预置原因 account_add，返回是否存在可刷新的真实账号。

@@ -156,6 +156,9 @@ func (p *Provider) initAccountPool(cfg *config.Config, db *store.DB) {
 	p.auth.SetOnReady(p.scheduleNewAccountCredits)
 	p.refresher = account.NewRefresher(st, client,
 		envDuration(envPrefix+"REFRESH_WINDOW", account.DefaultRefreshWindow))
+	if cfg != nil {
+		p.refresher.SetCreditCooldown(int64(cfg.CreditExhaustedCooldownFor(providerID)))
+	}
 	p.acctClient = client
 	p.applyRefreshSpacing(context.Background())
 	if config.EnvBool(envPrefix+"CREDITS_REFRESH", true) {

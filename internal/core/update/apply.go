@@ -23,10 +23,12 @@ const (
 	PendingFile         = "pending.json"
 	GracefulStopSeconds = 30
 
-	versionFileName = "VERSION"
-	userToolDirName = "user tool"
-	goExeWindows    = "gateway.exe"
-	goExeUnix       = "gateway"
+	versionFileName   = "VERSION"
+	userToolDirName   = "user tool"
+	goExeWindows      = "gateway.exe"
+	goExeUnix         = "gateway"
+	updaterExeWindows = "updater.exe"
+	updaterExeUnix    = "updater"
 )
 
 // 更新时跳过的顶层目录与文件，避免覆盖运行数据与密钥。
@@ -319,10 +321,17 @@ func goExecutablePair(staging, root, currentExe string) (string, string) {
 }
 
 func isGoExecutableName(name, currentExe string) bool {
-	if name == goExeWindows || name == goExeUnix {
+	if name == goExeWindows || name == goExeUnix || name == updaterExeWindows || name == updaterExeUnix {
 		return true
 	}
 	return currentExe != "" && name == filepath.Base(currentExe)
+}
+
+func updaterExecutableName() string {
+	if runtime.GOOS == "windows" {
+		return updaterExeWindows
+	}
+	return updaterExeUnix
 }
 
 func backupTargetFile(target, root, backup string) (string, bool, error) {
@@ -364,6 +373,17 @@ func replaceFile(source, target string) error {
 		return nil
 	}
 	if _, err := os.Stat(target); err == nil {
+		if runtime.GOOS == "windows" {
+			// 正在运行的可执行文件（主程序或 updater 自身）不能被删除或覆盖，
+			// 但可以在同目录改名让位；旧文件留给下次更新或退出后清理。
+			old := target + ".old-" + strconv.FormatInt(time.Now().UnixNano(), 10)
+			if err := os.Rename(target, old); err == nil {
+				if err := os.Rename(source, target); err == nil {
+					return nil
+				}
+				_ = os.Rename(old, target)
+			}
+		}
 		_ = os.Remove(target)
 		if err := os.Rename(source, target); err == nil {
 			return nil
@@ -406,6 +426,17 @@ func applyGoLayout(staging, root, logPath string, progress func(int, string), ba
 			return err
 		}
 		Log(logPath, "replaced executable "+filepath.Base(target))
+	}
+	updaterName := updaterExecutableName()
+	updaterSource := filepath.Join(staging, updaterName)
+	if info, err := os.Stat(updaterSource); err == nil && info.Mode().IsRegular() {
+		if progress != nil {
+			progress(87, "正在更新更新器")
+		}
+		if err := backupAndReplaceExecutable(updaterSource, filepath.Join(root, updaterName), root, backup, data); err != nil {
+			return err
+		}
+		Log(logPath, "replaced executable "+updaterName)
 	}
 
 	userToolNew := filepath.Join(staging, userToolDirName)
@@ -692,9 +723,10 @@ func ManagedBySystemd(pid int) bool {
 }
 
 func underSystemd(pid int) bool {
-	if pid <= 0 || os.Getenv("INVOCATION_ID") == "" {
+	if pid <= 0 {
 		return false
 	}
+	// 独立 updater 未必继承主服务的 INVOCATION_ID，直接按 /proc 的父进程判断。
 	parent := parentPID(pid)
 	if parent <= 0 {
 		return false
@@ -734,9 +766,16 @@ func parentComm(parent int) string {
 // StartServer 拉起新进程；由 systemd 托管时交给 systemd 重启。
 func StartServer(root, executable, logPath string, pid int) error {
 	if ManagedBySystemd(pid) {
-		Log(logPath, "restart left to systemd")
-		return nil
+		if err := restartSystemdService(); err == nil {
+			Log(logPath, "restarted via systemd")
+			return nil
+		} else {
+			Log(logPath, fmt.Sprintf("systemd restart failed: %v", err))
+			return err
+		}
 	}
+	// 非 systemd（zip 直接运行、Windows 等）：文件替换完成后再结束旧服务，避免端口冲突。
+	StopServer(pid, logPath)
 	if executable == "" {
 		var err error
 		executable, err = os.Executable()
@@ -838,6 +877,7 @@ func RunApply(opts ApplyOptions) int {
 	progressFn := func(percent int, detail string) {
 		setProgress(percent, detail, "installing")
 	}
+	cleanupOldExecutables(root)
 	Log(logPath, fmt.Sprintf("updater started pid=%d root=%s", opts.PID, root))
 	marker := map[string]any{
 		"target":       opts.Target,
@@ -863,15 +903,15 @@ func RunApply(opts ApplyOptions) int {
 		if _, target := goExecutablePair(staging, root, currentExe); target != "" {
 			startExe = target
 		}
-		if container {
-			// 容器里辅助进程会随主进程一起结束：先替换文件，成功后再结束主进程交给容器重启
-			Log(logPath, "container: replacing files while server runs")
-		} else {
-			// Go 布局要替换正在运行的可执行文件，必须先结束旧服务
-			StopServer(pid, logPath)
-			Log(logPath, "server stopped before go layout apply")
-		}
 	}
+	// 独立 updater 与容器模式都可以先替换文件再结束旧服务：
+	// Linux 可直接 rename 覆盖正在运行的二进制；Windows 由 replaceFile 改名让位。
+	// 先完成替换能避免「服务已停但更新未完成」的中间态。
+	logLine := "replacing files while server runs"
+	if container {
+		logLine = "container: " + logLine
+	}
+	Log(logPath, logLine)
 	errMsg := ""
 	if err := applyTree(staging, root, logPath, progressFn, backup, currentExe); err != nil {
 		errMsg = fmt.Sprintf("安装失败：%s", truncateRunes(err.Error(), 200))
@@ -910,9 +950,6 @@ func RunApply(opts ApplyOptions) int {
 		// 结束主进程，由容器重启策略拉起已替换的新版本
 		StopServer(pid, logPath)
 		return 0
-	}
-	if !goLayout {
-		StopServer(pid, logPath)
 	}
 	if err := StartServer(root, startExe, logPath, pid); err != nil {
 		Log(logPath, fmt.Sprintf("restart failed: %v", err))

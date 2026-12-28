@@ -1159,6 +1159,32 @@ func launchApply(cfg *config.Config, archivePath, staging, target string) (*exec
 	return launchApplyFunc(cfg, archivePath, staging, target)
 }
 
+// UpdaterExecutable 返回独立安装程序路径；优先使用与主程序同目录的 updater
+// 二进制（Windows 为 updater.exe，其它平台为 updater）。
+// 未找到时回退到主程序自身，兼容尚未携带独立安装程序的旧发布包。
+func UpdaterExecutable(root, executable string) string {
+	if executable == "" {
+		if self, err := os.Executable(); err == nil {
+			executable = self
+		}
+	}
+	name := updaterExecutableName()
+	candidates := []string{}
+	if executable != "" {
+		dir := filepath.Dir(executable)
+		candidates = append(candidates, filepath.Join(dir, name))
+	}
+	if root != "" {
+		candidates = append(candidates, filepath.Join(root, name))
+	}
+	for _, candidate := range candidates {
+		if info, err := os.Stat(candidate); err == nil && info.Mode().IsRegular() {
+			return candidate
+		}
+	}
+	return executable
+}
+
 func defaultLaunchApply(cfg *config.Config, archivePath, staging, target string) (*exec.Cmd, error) {
 	executable, err := os.Executable()
 	if err != nil {
@@ -1171,9 +1197,13 @@ func defaultLaunchApply(cfg *config.Config, archivePath, staging, target string)
 	if err := os.MkdirAll(updateDir, 0o755); err != nil {
 		return nil, err
 	}
-	helperExe := executable
-	if runtime.GOOS == "windows" {
-		// 安装辅助进程不能占用待替换的 gateway.exe：复制到 update 目录后再启动
+	helperExe := UpdaterExecutable(cfg.Root, executable)
+	info, statErr := os.Stat(helperExe)
+	if statErr != nil || !info.Mode().IsRegular() {
+		return nil, errors.New("updater executable missing")
+	}
+	if sameFilePath(helperExe, executable) && runtime.GOOS == "windows" {
+		// 兼容旧发布包：没有独立 updater 时，安装辅助进程不能占用待替换的 gateway.exe。
 		cleanupApplyHelpers(updateDir)
 		helperExe = filepath.Join(updateDir, "apply-"+randomHex(4)+filepath.Ext(executable))
 		if err := copyFileOnce(executable, helperExe); err != nil {

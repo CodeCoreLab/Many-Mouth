@@ -414,7 +414,7 @@ func accountPagePayload(rec account.Record) map[string]any {
 	return map[string]any{
 		"id": rec.ID, "user_id": rec.UID, "label": label, "username": label, "provider": providerID,
 		"status": status, "status_reason": rec.StatusReason,
-		"cooldown_until":         optionalUnix(rec.CooldownUntil, status == account.StatusCooldown),
+		"cooldown_until":         optionalUnix(rec.CooldownUntil, status == account.StatusCooldown || status == account.StatusDisabled),
 		"concurrency_limit":      0,
 		"last_used_at":           optionalUnix(rec.LastUsedAt, true),
 		"last_refreshed_at":      optionalUnix(rec.LastRefreshedAt, true),

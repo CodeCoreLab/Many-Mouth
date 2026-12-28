@@ -46,6 +46,8 @@ type Refresher struct {
 	// spacing / jitter 是批量刷新时两个账号之间的最小间隔与抖动上限。
 	spacing time.Duration
 	jitter  time.Duration
+	// creditCooldown 是积分耗尽停用的冷却时长（秒，默认 7 天）。
+	creditCooldown int64
 
 	mu          sync.Mutex
 	inflight    map[string]*inflightCall
@@ -63,10 +65,25 @@ func NewRefresher(store *Store, client *Client, window time.Duration) *Refresher
 	r := &Refresher{
 		store: store, client: client, window: window,
 		spacing: DefaultRefreshSpacing, jitter: DefaultRefreshJitter,
-		inflight: map[string]*inflightCall{}, lastAttempt: map[string]int64{},
+		creditCooldown: config.DefaultCreditExhaustedCooldownSeconds,
+		inflight:       map[string]*inflightCall{}, lastAttempt: map[string]int64{},
 	}
 	r.enabled.Store(true)
 	return r
+}
+
+// SetCreditCooldown 设置积分耗尽停用的冷却时长（秒）；非正数忽略。
+func (r *Refresher) SetCreditCooldown(seconds int64) {
+	if r != nil && seconds > 0 {
+		r.creditCooldown = seconds
+	}
+}
+
+func (r *Refresher) creditCooldownSeconds() int64 {
+	if r != nil && r.creditCooldown > 0 {
+		return r.creditCooldown
+	}
+	return config.DefaultCreditExhaustedCooldownSeconds
 }
 
 // Available 返回刷新器是否可用。
@@ -103,7 +120,9 @@ func (r *Refresher) DueAccounts(ctx context.Context) ([]Record, error) {
 	now := time.Now().Unix()
 	var due []Record
 	for _, rec := range records {
-		if rec.Status != StatusActive && rec.Status != StatusCooldown {
+		if rec.Status == StatusDisabled && rec.CooldownUntil > 0 {
+			// 积分耗尽停用的账号仍参与令牌续期，避免停用期间令牌过期。
+		} else if rec.Status != StatusActive && rec.Status != StatusCooldown {
 			continue
 		}
 		if !rec.HasRefreshToken {

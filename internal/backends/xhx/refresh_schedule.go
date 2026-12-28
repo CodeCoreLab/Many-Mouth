@@ -135,7 +135,7 @@ func (p *Provider) refreshPointsScope(ctx context.Context, accountID, poolID str
 			}
 			continue
 		}
-		if acc.Disabled {
+		if acc.Disabled && !p.quotaDisabled(acc.AccountID) {
 			continue
 		}
 		if match != nil && !match(acc) {
@@ -182,7 +182,7 @@ func (p *Provider) startRenewDuePass(poolID string, allowRelogin bool) (started 
 	match := xhxPoolMatcher(poolID)
 	targets := make([]Account, 0, len(accounts))
 	for _, acc := range accounts {
-		if acc.Disabled || acc.ExpiresAt == 0 || !expiresWithin(acc.ExpiresAt, cfg.RefreshDays) {
+		if (acc.Disabled && !p.quotaDisabled(acc.AccountID)) || acc.ExpiresAt == 0 || !expiresWithin(acc.ExpiresAt, cfg.RefreshDays) {
 			continue
 		}
 		if match != nil && !match(acc) {

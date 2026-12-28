@@ -1066,6 +1066,10 @@ func mapSliceAny(v any) []map[string]any {
 func traeCheckinSkipMessage(rec *account.AccountRecord) (string, bool) {
 	switch rec.Status {
 	case account.StatusDisabled:
+		// 积分耗尽停用带冷却到期时间，签到仍照常进行；手动停用才跳过。
+		if rec.CooldownUntil > 0 {
+			return "", false
+		}
 		return "账号已停用，未签到", true
 	case account.StatusRelogin:
 		return "账号需要重新登录，未签到", true

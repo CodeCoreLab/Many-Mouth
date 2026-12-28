@@ -46,9 +46,12 @@ func PendingAccount(accountID string) bool {
 }
 
 // EffectiveStatus 返回账号当前的状态：冷却期已结束的账号重新视为可用。
+// 积分耗尽按停用保存并带冷却到期时间，到期后同样视为可用；手动停用没有到期时间。
 func (r Record) EffectiveStatus() string {
-	if r.Status == StatusCooldown && r.CooldownUntil > 0 && r.CooldownUntil <= time.Now().Unix() {
-		return StatusActive
+	if r.CooldownUntil > 0 && r.CooldownUntil <= time.Now().Unix() {
+		if r.Status == StatusCooldown || r.Status == StatusDisabled {
+			return StatusActive
+		}
 	}
 	return r.Status
 }

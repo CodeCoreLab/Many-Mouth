@@ -790,6 +790,9 @@ func checkinAccountUsable(rec account.Record) bool {
 	switch rec.EffectiveStatus() {
 	case account.StatusActive, account.StatusCooldown:
 		return true
+	case account.StatusDisabled:
+		// 积分耗尽停用带冷却到期时间，签到照常进行；手动停用不签到。
+		return rec.CooldownUntil > 0
 	}
 	return false
 }

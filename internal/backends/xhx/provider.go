@@ -498,7 +498,7 @@ func (p *Provider) catalogAccount(ctx context.Context) *Account {
 	usable := make([]Account, 0, len(accounts))
 	collect := func(skipCooling bool) {
 		for _, acc := range accounts {
-			if acc.Disabled || strings.TrimSpace(acc.AccessToken) == "" {
+			if (acc.Disabled && !p.quotaDisabled(acc.AccountID)) || strings.TrimSpace(acc.AccessToken) == "" {
 				continue
 			}
 			if _, ok := byID[acc.AccountID]; ok {
@@ -709,8 +709,9 @@ func (p *Provider) ReportFailure(accountID string, err error) {
 	code := errorCodeOf(err)
 	// 只保存上游原文（状态码、业务码与说明），不做中文归因改写，避免排障时看不到原始错误码。
 	message := err.Error()
-	if isXhxCreditsExhausted(code, err.Error()) {
-		// 积分耗尽：余额快照压到 0、写 credit_exhausted 事件、固定冷却一天，与 Trae 一致。
+	exhausted := isXhxCreditsExhausted(code, err.Error())
+	if exhausted {
+		// 积分耗尽：余额快照压到 0、写 credit_exhausted 事件，按停用保存并记录冷却到期时间，与 Trae 一致。
 		if p.db != nil {
 			_ = credit.SetZero(context.Background(), p.db, credit.ProviderXhx, accountID)
 		}
@@ -723,9 +724,15 @@ func (p *Provider) ReportFailure(accountID string, err error) {
 	p.markFailure(accountID, rule.Kind, rule.Seconds, rule.Penalize, message)
 	if p.store != nil {
 		p.store.addEvent(context.Background(), "risk", accountID, code, message)
+		if exhausted {
+			// 积分耗尽按停用保存（带冷却到期时间）：到期自动恢复启用，也可在面板手动启用。
+			_ = p.store.setDisabled(context.Background(), accountID, true)
+			p.store.addEvent(context.Background(), "status", accountID, "disable", message)
+		}
 		if isXhxDisableKind(err, code) {
 			// 禁用 / 过期类码不是冷却可恢复的：标记账号停用，避免反复选中。
 			_ = p.store.setDisabled(context.Background(), accountID, true)
+			p.clearPenalty(accountID)
 			p.store.addEvent(context.Background(), "status", accountID, "disable", message)
 		}
 	}
@@ -1313,6 +1320,7 @@ func (p *Provider) disableUnrenewableAccount(ctx context.Context, accountID, rea
 	if err := p.store.setDisabled(ctx, accountID, true); err != nil {
 		return false
 	}
+	p.clearPenalty(accountID)
 	p.store.addEvent(ctx, "status", accountID, "disable", reason)
 	return true
 }
@@ -1348,7 +1356,10 @@ func (p *Provider) renewAccountInner(ctx context.Context, accountID string, allo
 		if err := p.store.saveAccount(ctx, fresh); err != nil {
 			return nil, err
 		}
-		p.clearPenalty(accountID)
+		// 积分耗尽停用的账号续期成功后保留停用冷却记录，等手动启用或到期自动恢复。
+		if !fresh.Disabled || !p.quotaDisabled(accountID) {
+			p.clearPenalty(accountID)
+		}
 		return fresh, nil
 	}
 	// IAM 票没有 refresh 通道，手动/批量续期（allowRelogin）时允许用保存的密码重登。
@@ -1385,7 +1396,9 @@ func (p *Provider) renewAccountInner(ctx context.Context, accountID string, allo
 		if err != nil {
 			return nil, err
 		}
-		p.clearPenalty(accountID)
+		if !fresh.Disabled || !p.quotaDisabled(accountID) {
+			p.clearPenalty(accountID)
+		}
 		return saved, nil
 	}
 	if fresh.IsIAM() {
@@ -2237,6 +2250,8 @@ func (p *Provider) runBackgroundTick(lastPointsDay, lastCatalogDay *string, last
 		return
 	}
 	now := time.Now()
+	// 积分耗尽停用的冷却到期后自动恢复启用。
+	p.recoverExpiredQuotaDisabled(ctx, accounts, now)
 	local := now.In(time.FixedZone("CST", 8*3600))
 	today := local.Format("2006-01-02")
 	heartbeatInterval := time.Duration(cfg.HeartbeatInterval * float64(time.Second))
@@ -2249,7 +2264,7 @@ func (p *Provider) runBackgroundTick(lastPointsDay, lastCatalogDay *string, last
 			*lastHeartbeat = now
 		}
 		for _, acc := range accounts {
-			if acc.Disabled || acc.ClientDeviceID == "" {
+			if (acc.Disabled && !p.quotaDisabled(acc.AccountID)) || acc.ClientDeviceID == "" {
 				continue
 			}
 			if dev, _ := p.store.loadDevice(ctx, acc.AccountID); dev != nil {
@@ -2266,7 +2281,7 @@ func (p *Provider) runBackgroundTick(lastPointsDay, lastCatalogDay *string, last
 			}
 			for i := range accounts {
 				acc := accounts[i]
-				if acc.Disabled {
+				if acc.Disabled && !p.quotaDisabled(acc.AccountID) {
 					continue
 				}
 				dev, _ := p.store.loadDevice(ctx, acc.AccountID)

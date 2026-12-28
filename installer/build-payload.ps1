@@ -12,6 +12,8 @@ Push-Location $plan
 try {
   & go build -trimpath -ldflags '-s -w -H=windowsgui' -o (Join-Path $payload 'ManyMouth.exe') ./cmd/gateway
   if ($LASTEXITCODE -ne 0) { throw 'gateway build failed' }
+  & go build -trimpath -ldflags '-s -w -H=windowsgui' -o (Join-Path $payload 'updater.exe') ./cmd/updater
+  if ($LASTEXITCODE -ne 0) { throw 'updater build failed' }
 } finally {
   Pop-Location
 }

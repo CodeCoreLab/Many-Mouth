@@ -34,6 +34,11 @@ jobs:
           cache: npm
           cache-dependency-path: "web/admin/package-lock.json"
 
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+
       - name: Build admin frontend
         working-directory: "web/admin"
         run: |
@@ -87,10 +92,14 @@ jobs:
           $env:GOARCH = "amd64"
           go build -trimpath -ldflags "-s -w" -o gateway.exe ./cmd/gateway
           if ($LASTEXITCODE -ne 0) { throw "gateway windows build failed" }
+          go build -trimpath -ldflags "-s -w" -o updater.exe ./cmd/updater
+          if ($LASTEXITCODE -ne 0) { throw "updater windows build failed" }
           $env:GOOS = "linux"
           $env:GOARCH = "amd64"
           go build -trimpath -ldflags "-s -w" -o gateway ./cmd/gateway
           if ($LASTEXITCODE -ne 0) { throw "gateway linux build failed" }
+          go build -trimpath -ldflags "-s -w" -o updater ./cmd/updater
+          if ($LASTEXITCODE -ne 0) { throw "updater linux build failed" }
 
           $stage = "release-package"
           Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
@@ -99,10 +108,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "git archive failed" }
           Expand-Archive -Path release-source.zip -DestinationPath $stage -Force
           Remove-Item release-source.zip -Force
-          Copy-Item gateway.exe, gateway, VERSION -Destination $stage -Force
+          Copy-Item gateway.exe, gateway, updater.exe, updater, VERSION -Destination $stage -Force
           New-Item -ItemType Directory -Force -Path (Join-Path $stage "web/admin/dist") | Out-Null
           Copy-Item "web/admin/dist/*" (Join-Path $stage "web/admin/dist") -Recurse -Force
-          Remove-Item gateway.exe, gateway -Force
+          Remove-Item gateway.exe, gateway, updater.exe, updater -Force
 
           Add-Type -AssemblyName System.IO.Compression.FileSystem
           [System.IO.Compression.ZipFile]::CreateFromDirectory((Resolve-Path $stage).Path, (Join-Path (Get-Location).Path "ManyMouth.zip"), [System.IO.Compression.CompressionLevel]::Optimal, $false)
@@ -114,6 +123,15 @@ jobs:
           Set-Content -Path "ManyMouth-Setup.exe.sha256" -Value "$exeHash  ManyMouth-Setup.exe" -Encoding ascii
           Get-Item "ManyMouth.zip", "ManyMouth.zip.sha256", "ManyMouth-Setup.exe.sha256" | Select-Object Name, Length
 
+      - name: Build external update tool
+        shell: pwsh
+        run: |
+          python scripts/build_external_update.py --zip ManyMouth.zip --output external_update.py
+          if ($LASTEXITCODE -ne 0) { throw "external update tool build failed" }
+          $extHash = (Get-FileHash -Path "external_update.py" -Algorithm SHA256).Hash.ToLower()
+          Set-Content -Path "external_update.py.sha256" -Value "$extHash  external_update.py" -Encoding ascii
+          Get-Item "external_update.py", "external_update.py.sha256" | Select-Object Name, Length
+
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
@@ -123,6 +141,8 @@ jobs:
             ManyMouth-Setup.exe.sha256
             ManyMouth.zip
             ManyMouth.zip.sha256
+            external_update.py
+            external_update.py.sha256
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
@@ -136,3 +156,5 @@ jobs:
             ManyMouth-Setup.exe.sha256
             ManyMouth.zip
             ManyMouth.zip.sha256
+            external_update.py
+            external_update.py.sha256

@@ -439,6 +439,8 @@ func (p *Provider) handleAdminAccountAction(w http.ResponseWriter, r *http.Reque
 					writeAdminError(w, http.StatusInternalServerError, err.Error())
 					return
 				}
+				// 手动启用/停用都清掉冷却：启用后不再被旧的积分耗尽冷却拦住，停用后也不再参与签到/续期。
+				p.clearPenalty(accountID)
 				if *body.Disabled {
 					p.store.addEvent(r.Context(), "status", accountID, "disable", "账号已停用")
 				} else {

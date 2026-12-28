@@ -603,13 +603,12 @@ function CreateKeyDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="flex max-h-[85vh] flex-col overflow-y-hidden">
-        <DialogHeader className="shrink-0">
+      <DialogContent>
+        <DialogHeader>
           <DialogTitle>创建密钥</DialogTitle>
           <DialogDescription>创建后可在列表中重复复制完整密钥。</DialogDescription>
         </DialogHeader>
-        <form onSubmit={submit} className="flex min-h-0 flex-1 flex-col gap-4">
-          <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto overscroll-contain pr-1">
+        <form onSubmit={submit} className="flex flex-col gap-4">
           <FormField label="名称" htmlFor="key-name">
             <Input
               id="key-name"
@@ -632,40 +631,26 @@ function CreateKeyDialog({
               className="font-mono"
             />
           </FormField>
-          <FormField
-            label="服务后端"
-            htmlFor="key-backend"
-            hint="选择全部后端可使用所有后端模型，指定后端则仅使用该后端模型"
-          >
-            <ServiceBackendSelect
-              id="key-backend"
-              value={serviceBackend}
-              onChange={changeBackend}
-            />
-          </FormField>
-          {serviceBackend ? (
-            <FormField
-              label="号池"
-              htmlFor="key-pool"
-              hint="选定后仅使用该池账号；池内账号全部不可用时直接报错，不借用其他池"
-            >
-              <PoolSelect
-                id="key-pool"
-                value={poolId}
-                pools={backendPoolPools(poolsByBackend, serviceBackend)}
-                onChange={setPoolId}
-                ariaLabel={`${providerInfo(serviceBackend).label} 号池`}
+          <div className="grid grid-cols-2 gap-3">
+            <FormField label="服务后端" htmlFor="key-backend">
+              <ServiceBackendSelect
+                id="key-backend"
+                value={serviceBackend}
+                onChange={changeBackend}
               />
             </FormField>
-          ) : (
-            <div className="flex flex-col gap-3">
-              <div>
-                <p className="text-13 font-medium text-ink">号池</p>
-                <p className="mt-0.5 text-xs text-muted">
-                  全部后端时按后端分别选择号池；未选择的后端使用该后端全部账号。
-                </p>
-              </div>
-              {POOL_BACKENDS.map((backend) => (
+            {serviceBackend ? (
+              <FormField label="号池" htmlFor="key-pool">
+                <PoolSelect
+                  id="key-pool"
+                  value={poolId}
+                  pools={backendPoolPools(poolsByBackend, serviceBackend)}
+                  onChange={setPoolId}
+                  ariaLabel={`${providerInfo(serviceBackend).label} 号池`}
+                />
+              </FormField>
+            ) : (
+              POOL_BACKENDS.map((backend) => (
                 <FormField
                   key={backend}
                   label={`${providerInfo(backend).label} 号池`}
@@ -681,10 +666,9 @@ function CreateKeyDialog({
                     ariaLabel={`${providerInfo(backend).label} 号池`}
                   />
                 </FormField>
-              ))}
-            </div>
-          )}
-
+              ))
+            )}
+          </div>
           <details className="rounded-tile border border-border bg-canvas px-3 py-2 text-13">
             <summary className="cursor-pointer text-muted">高级设置</summary>
             <div className="mt-3 grid gap-3">
@@ -726,8 +710,7 @@ function CreateKeyDialog({
               <p className="text-xs text-muted">配额为 0 表示不限制。</p>
             </div>
           </details>
-          </div>
-          <DialogFooter className="shrink-0">
+          <DialogFooter>
             <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
               取消
             </Button>

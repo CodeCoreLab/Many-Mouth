@@ -241,7 +241,7 @@ func (p *Provider) pollAccountBills(ctx context.Context, accountID string) map[s
 	if snap != nil {
 		bills = xhxSnapshotBills(snap["bills"])
 	}
-	if acc, err := p.store.getAccount(ctx, accountID); err == nil && acc != nil && !acc.Disabled && strings.TrimSpace(acc.AccessToken) != "" {
+	if acc, err := p.store.getAccount(ctx, accountID); err == nil && acc != nil && (!acc.Disabled || p.quotaDisabled(accountID)) && strings.TrimSpace(acc.AccessToken) != "" {
 		if fetched, ferr := p.api.bills(ctx, acc.AccessToken, "all", 100, orgCodeForAccount(acc)); ferr == nil {
 			wasEstimate := strValue(snap["source"]) == "estimate"
 			next := map[string]any{}
@@ -532,7 +532,7 @@ func (p *Provider) settleRecentBills(ctx context.Context) {
 	now := time.Now()
 	for i := range accounts {
 		acc := &accounts[i]
-		if acc.Disabled || strings.TrimSpace(acc.AccessToken) == "" {
+		if (acc.Disabled && !p.quotaDisabled(acc.AccountID)) || strings.TrimSpace(acc.AccessToken) == "" {
 			continue
 		}
 		snap, _ := p.store.loadPoints(ctx, acc.AccountID)

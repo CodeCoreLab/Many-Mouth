@@ -74,7 +74,7 @@ func (p *Provider) applyCheckinFailureStatus(ctx context.Context, rec account.Re
 		}
 		p.saveZeroBilling(ctx, rec.ID)
 		_ = p.accounts.LogEvent(ctx, rec.ID, "credit_exhausted", reason)
-		_ = p.accounts.SetStatus(ctx, rec.ID, account.StatusCooldown, reason, time.Now().Unix()+p.creditExhaustedCooldownSeconds())
+		_ = p.accounts.SetStatus(ctx, rec.ID, account.StatusDisabled, reason, time.Now().Unix()+p.creditExhaustedCooldownSeconds())
 		return
 	}
 	switch kind {

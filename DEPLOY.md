@@ -148,6 +148,24 @@ go build -o many-mouth ./cmd/gateway
 
 安装器的构建与细节见 `installer/README.md`。
 
+## 外置更新工具（Linux / Windows / macOS 直接部署）
+
+随 Release 一起提供单文件 `external_update.py`，只依赖 Python 3.8+ 标准库，不经过管理台站内更新。它**内嵌了对应版本的完整安装包**，运行时离线部署，不访问 GitHub，不受 Release 下载限流影响。适用于 zip / systemd / 直接前台运行等非安装器部署；Windows 安装器（exe）自带托盘更新，不需要它。
+
+```bash
+python3 external_update.py                    # 用内嵌包升级当前安装
+python3 external_update.py -root /opt/many-mouth
+python3 external_update.py -check             # 只显示内嵌版本与当前版本
+python3 external_update.py -force             # 版本已相同也重装覆盖（修复用）
+python3 external_update.py -local ManyMouth.zip  # 改用本地安装包
+```
+
+Release 里的 `external_update.py` 已内嵌该 Release 的版本；仓库里的 `external_update.py` 是模板，发布构建时由 `scripts/build_external_update.py --zip ManyMouth.zip --output external_update.py` 注入安装包。
+
+工具会自动探测安装目录：Linux 读 systemd 单元的 `ExecStart` / `WorkingDirectory` / `-root`，Windows 读卸载注册表 `InstallLocation` 与默认安装目录，macOS 读常见路径，再回退到脚本所在目录和当前目录；自动找不到时会提示手动输入目录地址（也可用 `-root` 直接指定）。
+
+更新过程会修复 systemd 的 `Restart=always` / `KillMode=process`、清理上次更新失败的 `data/update/` 残留、停止服务、覆盖程序文件（保留 `data/`、`.env`、`master.key` 等运行数据与凭据）并重启服务。若服务由 systemd 托管且当前不是 root，修复 unit 会提示改用 `sudo`。
+
 ## 首次访问
 
 - 管理台：`http://服务器地址:18792/admin`（或通过反向代理域名 `/admin`）

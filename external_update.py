@@ -3,8 +3,10 @@
 
 用于不走管理台站内更新的部署方式（zip / systemd / 直接运行）。默认使用
 内嵌的完整安装包离线部署，不访问 GitHub；内嵌版本与脚本生成时的发行版本一致。
-运行后自动探测安装目录、修复 systemd 服务配置、清理失败的更新残留、
-覆盖程序文件并重启服务。
+运行后自动探测安装目录、修复 systemd 服务配置（Restart/KillMode/ReadWritePaths
+及本服务的 polkit 启停授权）、恢复程序文件属主、清理失败的更新残留、覆盖程序
+文件并重启服务。当前版本已不低于内嵌版本时也会修复上述配置并重启服务使其生效，
+方便旧部署补齐后续面板在线更新所需的环境。
 
 只依赖 Python 标准库，Python 3.8+：
 
@@ -251,8 +253,56 @@ def safe_extract(zf, dest):
             os.chmod(target, 0o755)
 
 
-def fix_systemd_unit(service):
-    if platform.system() == "Windows":
+def read_unit_user(unit):
+    try:
+        with open(unit, "r", encoding="utf-8") as f:
+            for line in f:
+                s = line.strip()
+                if s.startswith("User=") and s[len("User="):].strip():
+                    return s[len("User="):].strip()
+    except OSError:
+        pass
+    return "many-mouth"
+
+
+def fix_polkit_rule(service, unit):
+    if not os.path.isdir("/etc/polkit-1"):
+        log("未检测到 polkit，跳过自重启授权；若面板更新提示无权重启，请手动配置 sudoers 允许启停 %s.service" % service)
+        return
+    user = read_unit_user(unit)
+    if user == "root":
+        return
+    rule_path = "/etc/polkit-1/rules.d/49-%s-self-update.rules" % service
+    content = (
+        "polkit.addRule(function(action, subject) {\n"
+        "    if (action.id === \"org.freedesktop.systemd1.manage-units\" &&\n"
+        "        subject.user === \"%s\" &&\n"
+        "        action.lookup(\"unit\") === \"%s.service\") {\n"
+        "        var verb = action.lookup(\"verb\");\n"
+        "        if (verb === \"restart\" || verb === \"start\" || verb === \"stop\") {\n"
+        "            return polkit.Result.YES;\n"
+        "        }\n"
+        "    }\n"
+        "});\n"
+    ) % (user, service)
+    try:
+        old = None
+        if os.path.isfile(rule_path):
+            with open(rule_path, "r", encoding="utf-8") as f:
+                old = f.read()
+        if old != content:
+            os.makedirs(os.path.dirname(rule_path), exist_ok=True)
+            with open(rule_path, "w", encoding="utf-8") as f:
+                f.write(content)
+            os.chmod(rule_path, 0o644)
+            log("已配置 polkit 授权：允许 %s 启停 %s.service" % (user, service))
+            run(["systemctl", "restart", "polkit"], check=False)
+    except OSError as e:
+        log("写入 polkit 规则失败（请手动配置）：%s" % e)
+
+
+def fix_systemd_unit(service, root=None):
+    if platform.system() != "Linux":
         return
     unit = "/etc/systemd/system/%s.service" % service
     if not os.path.isfile(unit):
@@ -260,15 +310,18 @@ def fix_systemd_unit(service):
     try:
         with open(unit, "r", encoding="utf-8") as f:
             text = f.read()
-    except OSError:
-        return
-    changed = False
+    except OSError as e:
+        fail("读取 systemd 配置失败: %s" % e)
+    if os.geteuid() != 0:
+        fail("检查/修复 systemd 配置需要 root 权限，请用 sudo 运行本工具")
+
+    changed_notes = []
     lines = text.splitlines()
     if not any(line.strip() == "Restart=always" for line in lines):
         lines = ["Restart=always" if line.strip().startswith("Restart=") else line for line in lines]
         if not any(line.strip() == "Restart=always" for line in lines):
             lines.append("Restart=always")
-        changed = True
+        changed_notes.append("Restart=always")
     if not any(line.strip() == "KillMode=process" for line in lines):
         if any(line.strip().startswith("KillMode=") for line in lines):
             lines = ["KillMode=process" if line.strip().startswith("KillMode=") else line for line in lines]
@@ -279,17 +332,87 @@ def fix_systemd_unit(service):
                 if line.strip().startswith("KillSignal="):
                     out.append("KillMode=process")
             lines = out
-        changed = True
-    if changed:
-        if os.geteuid() != 0:
-            fail("修复 systemd 配置需要 root 权限，请用 sudo 运行本工具")
+        changed_notes.append("KillMode=process")
+
+    if root:
+        want_rw = "ReadWritePaths=%s" % root
+        rw_label = "ReadWritePaths=" + root
+        filtered = []
+        rw_seen = False
+        rw_anchor = None
+        for line in lines:
+            if line.strip().startswith("ReadWritePaths="):
+                if not rw_seen:
+                    filtered.append(want_rw)
+                    if line.strip() != want_rw:
+                        changed_notes.append(rw_label)
+                    rw_seen = True
+                elif line.strip() != want_rw:
+                    changed_notes.append(rw_label)
+                continue
+            filtered.append(line)
+            if line.strip().startswith(("ProtectSystem=", "KillSignal=", "Restart=")):
+                rw_anchor = len(filtered)
+        lines = filtered
+        if not rw_seen:
+            insert_at = len(lines)
+            for i, line in enumerate(lines):
+                if line.strip() == "[Install]":
+                    insert_at = i
+                    break
+            if rw_anchor is not None and rw_anchor < insert_at:
+                insert_at = rw_anchor
+            lines[insert_at:insert_at] = [want_rw]
+            changed_notes.append(rw_label)
+
+    if changed_notes:
         try:
             with open(unit, "w", encoding="utf-8") as f:
                 f.write("\n".join(lines) + "\n")
         except OSError as e:
             fail("写入 systemd 配置失败: %s" % e)
-        log("已修复 systemd unit：Restart=always, KillMode=process")
+        notes = list(dict.fromkeys(changed_notes))
+        log("已修复 systemd unit：" + ", ".join(notes))
     run(["systemctl", "daemon-reload"], check=False)
+    fix_polkit_rule(service, unit)
+
+
+def fix_service_ownership(root, service):
+    if platform.system() != "Linux" or os.geteuid() != 0:
+        return
+    try:
+        import pwd
+        user = read_unit_user("/etc/systemd/system/%s.service" % service)
+        pw = pwd.getpwnam(user)
+    except Exception:
+        return
+    uid, gid = pw.pw_uid, pw.pw_gid
+    targets = [root]
+    for name in ("VERSION", ".env", "master.key", "admin-password.txt",
+                 "many-mouth", "gateway", "updater", "gateway.exe", "updater.exe",
+                 "ManyMouth.exe", "external_update.py", "user tool"):
+        p = os.path.join(root, name)
+        if os.path.exists(p):
+            targets.append(p)
+    changed = 0
+    seen = set()
+    while targets:
+        p = targets.pop()
+        if p in seen:
+            continue
+        seen.add(p)
+        try:
+            st = os.lstat(p)
+            if (st.st_uid, st.st_gid) != (uid, gid):
+                os.chown(p, uid, gid)
+                changed += 1
+            if os.path.isdir(p) and not os.path.islink(p):
+                for child in os.listdir(p):
+                    targets.append(os.path.join(p, child))
+        except OSError:
+            pass
+    if changed:
+        log("已恢复 %d 项程序文件属主为 %s:%s" % (changed, user, user))
 
 
 def run(cmd, check=True):
@@ -416,8 +539,18 @@ def install_executables(staged, root):
             os.remove(path)
 
 
-def apply_release(archive, root):
-    """覆盖安装目录里的程序文件，保留 data/ 与本机凭据。"""
+def apply_release(archive, root, service=None):
+    """覆盖安装目录里的程序文件，保留 data/ 与本机凭据及原文件属主。"""
+    default_owner = None
+    if platform.system() == "Linux" and os.geteuid() == 0:
+        for probe in (os.path.join(root, "data"), os.path.join(root, ".env"), root):
+            try:
+                st = os.stat(probe)
+                default_owner = (st.st_uid, st.st_gid)
+                if st.st_uid != 0:
+                    break
+            except OSError:
+                continue
     with zipfile.ZipFile(archive) as zf:
         bad = zf.testzip()
         if bad:
@@ -440,6 +573,20 @@ def apply_release(archive, root):
                     copy_atomic(src, dst, executable=name.lower() in EXEC_NAMES)
         finally:
             shutil.rmtree(staged, ignore_errors=True)
+    if platform.system() == "Linux" and os.geteuid() == 0:
+        if service and service_exists(service):
+            fix_service_ownership(root, service)
+        elif default_owner:
+            for base, dirs, files in os.walk(root):
+                rel_base = os.path.relpath(base, root)
+                if rel_base == ".":
+                    dirs[:] = [d for d in dirs if d != "data"]
+                for name in dirs + files:
+                    p = os.path.join(base, name)
+                    try:
+                        os.chown(p, default_owner[0], default_owner[1])
+                    except OSError:
+                        pass
 
 
 def merge_tree(src, dst):
@@ -520,13 +667,20 @@ def main():
                 log("当前版本已不低于目标版本 %s。" % target)
             return
         if not args.force and version_tuple(target) <= version_tuple(current):
-            log("当前版本 %s 已不低于目标版本 %s，无需更新；如需重装覆盖可加 -force。" % (current or "未知", target))
+            log("当前版本 %s 已不低于目标版本 %s，无需覆盖安装文件。" % (current or "未知", target))
+            if platform.system() == "Linux" and service_exists(args.service):
+                fix_systemd_unit(args.service, root)
+                fix_service_ownership(root, args.service)
+                clear_failed_update(root)
+                start_server(args.service)
+                log("已修复 systemd 自更新配置并重启服务生效，后续可在面板直接在线更新。")
+                log("如需用内嵌包覆盖当前程序文件，请加 -force。")
             return
 
-        fix_systemd_unit(args.service)
+        fix_systemd_unit(args.service, root)
         stop_server(root, args.service)
         clear_failed_update(root)
-        apply_release(archive, root)
+        apply_release(archive, root, service=args.service)
         start_server(args.service)
         log("更新完成: %s -> %s" % (current or "未知", target))
     finally:

@@ -106,13 +106,16 @@ sudo chmod 600 /opt/many-mouth/.env
 
 ```bash
 sudo cp deploy/many-mouth.service /etc/systemd/system/many-mouth.service
+# 允许 many-mouth 用户仅对 many-mouth.service 执行启停（面板在线更新自重启需要）
+sudo cp deploy/50-many-mouth-self-update.rules /etc/polkit-1/rules.d/
 sudo systemctl daemon-reload
+sudo systemctl restart polkit
 sudo systemctl enable --now many-mouth
 sudo systemctl status many-mouth
 curl http://127.0.0.1:18792/healthz
 ```
 
-服务单元已设置 `SIGTERM` 优雅退出、崩溃自动重启、`LimitNOFILE=65536`、仅允许写 `/opt/many-mouth/data`。如果使用在线自更新，需要保证服务用户对 `/opt/many-mouth/many-mouth` 有写权限；也可以在 `.env` 中设置 `TRAE_MOUTH_DISABLE_SELF_UPDATE=1` 改用人工更新。
+服务单元已设置 `SIGTERM` 优雅退出、崩溃自动重启、`LimitNOFILE=65536`、`ReadWritePaths=/opt/many-mouth`（整个安装目录可写：更新暂存目录在 `data/update/` 下，若只放行 `data` 会被单独 bind-mount，移动 `user tool/` 时跨挂载点报 `invalid cross-device link`）。此外面板在线更新由独立 `updater` 执行 `systemctl restart`，需要上面的 polkit 规则授权（或在 sudoers 中允许 `many-mouth` 免密执行 `systemctl restart many-mouth.service`）；同时保证服务用户对安装目录与 `VERSION` 有写权限（`chown -R many-mouth:many-mouth /opt/many-mouth`）。不需要在线自更新时可在 `.env` 中设置 `TRAE_MOUTH_DISABLE_SELF_UPDATE=1` 改用人工更新。
 
 ### 4. Nginx 反向代理
 
@@ -164,7 +167,7 @@ Release 里的 `external_update.py` 已内嵌该 Release 的版本；仓库里�
 
 工具会自动探测安装目录：Linux 读 systemd 单元的 `ExecStart` / `WorkingDirectory` / `-root`，Windows 读卸载注册表 `InstallLocation` 与默认安装目录，macOS 读常见路径，再回退到脚本所在目录和当前目录；自动找不到时会提示手动输入目录地址（也可用 `-root` 直接指定）。
 
-更新过程会修复 systemd 的 `Restart=always` / `KillMode=process`、清理上次更新失败的 `data/update/` 残留、停止服务、覆盖程序文件（保留 `data/`、`.env`、`master.key` 等运行数据与凭据）并重启服务。若服务由 systemd 托管且当前不是 root，修复 unit 会提示改用 `sudo`。
+更新过程会修复 systemd 的 `Restart=always` / `KillMode=process` / `ReadWritePaths=<安装目录>`、写入仅允许本服务启停的 polkit 规则（`/etc/polkit-1/rules.d/49-<服务名>-self-update.rules`）、恢复程序文件属主为服务运行用户、清理上次更新失败的 `data/update/` 残留、停止服务、覆盖程序文件（保留 `data/`、`.env`、`master.key` 等运行数据与凭据）并重启服务。当前版本已不低于内嵌版本时（例如已装 0.2.1 的用户运行重打包后的 0.2.1 工具）不会覆盖文件，但同样会修复上述 systemd / polkit / 文件属主配置、清理失败的更新残留并重启一次服务使其生效，之后可直接在面板在线更新；需要覆盖程序文件本身时加 `-force`。Linux 上修复配置需要 root 权限，请用 `sudo` 运行本工具。
 
 ## 首次访问
 

@@ -202,7 +202,7 @@ func SwapDir(newDir, target, keep string) error {
 			return err
 		}
 	}
-	if err := os.Rename(newDir, target); err != nil {
+	if err := movePath(newDir, target); err != nil {
 		if _, keepErr := os.Stat(keep); keepErr == nil {
 			if _, targetErr := os.Stat(target); errors.Is(targetErr, os.ErrNotExist) {
 				_ = movePath(keep, target)
@@ -953,7 +953,35 @@ func RunApply(opts ApplyOptions) int {
 	}
 	if err := StartServer(root, startExe, logPath, pid); err != nil {
 		Log(logPath, fmt.Sprintf("restart failed: %v", err))
-		if statePath != "" && errMsg == "" {
+		if errMsg == "" {
+			// 文件已替换但服务没拉起来：回滚文件并清掉 pending，避免磁盘已是新版而进程仍是旧版。
+			if rbErr := RestoreTree(root, backup, logPath); rbErr != nil {
+				Log(logPath, fmt.Sprintf("rollback after restart failure failed: %v", rbErr))
+			} else {
+				Log(logPath, "rolled back after restart failure")
+				ClearPending(root)
+			}
+			if !processAlive(pid) {
+				// 原进程已退出时直接把回滚后的旧版本拉起来（不依赖 systemctl 权限）。
+				oldExe := startExe
+				if goLayout {
+					oldExe = currentExe
+				}
+				if startErr := StartServer(root, oldExe, logPath, 0); startErr != nil {
+					Log(logPath, fmt.Sprintf("start restored server failed: %v", startErr))
+				}
+			}
+			if statePath != "" {
+				WriteState(statePath, map[string]any{
+					"status":  "failed",
+					"percent": nil,
+					"detail":  "",
+					"error":   fmt.Sprintf("重启失败，已回滚到更新前文件：%s", truncateRunes(err.Error(), 160)),
+				})
+			}
+			return 1
+		}
+		if statePath != "" {
 			WriteState(statePath, map[string]any{
 				"status": "failed",
 				"error":  fmt.Sprintf("重启失败：%s", truncateRunes(err.Error(), 200)),

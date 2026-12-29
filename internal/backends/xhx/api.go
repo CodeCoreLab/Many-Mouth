@@ -147,7 +147,7 @@ func (c *apiClient) rendererHeaders(org string) map[string]string {
 		if v := cleanHeaderValue(c.rendererPlatform); v != "" {
 			h["X-Client-Platform"] = v
 		}
-		if v := cleanHeaderValue(c.rendererVersion); v != "" {
+		if v := c.effectiveClientVersion(); v != "" {
 			h["X-Client-Version"] = v
 		}
 		if lang := cleanHeaderValue(c.rendererLanguage); lang != "" {
@@ -160,12 +160,22 @@ func (c *apiClient) rendererHeaders(org string) map[string]string {
 	return h
 }
 
-// rendererVersionWithV 返回补 v 前缀的版本号；版本未配置时返回空。
-func (c *apiClient) rendererVersionWithV() string {
+// effectiveClientVersion 返回实际写入 X-Client-Version 的版本号：
+// 配置里显式定制（与默认常量不同）时以配置为准，否则跟随版本策略解析结果（见 version_policy.go）。
+func (c *apiClient) effectiveClientVersion() string {
 	v := ""
 	if c != nil {
 		v = cleanHeaderValue(c.rendererVersion)
 	}
+	if v == "" || v != clientVersion {
+		return v
+	}
+	return currentClientVersion()
+}
+
+// rendererVersionWithV 返回补 v 前缀的版本号；版本未配置时返回空。
+func (c *apiClient) rendererVersionWithV() string {
+	v := c.effectiveClientVersion()
 	if v == "" {
 		return ""
 	}
@@ -258,7 +268,7 @@ func clientHeaders(origin, org, osVersion string) map[string]string {
 	h := map[string]string{
 		"x-client-name":     "@raccoon/office-desktop",
 		"x-client-platform": agentClientPlatform,
-		"x-client-version":  clientVersionV,
+		"x-client-version":  currentClientVersionV(),
 		"x-client-channel":  "official",
 	}
 	if value := orgCodeHeaderValue(org); value != "" {
@@ -450,7 +460,7 @@ func (c *apiClient) runtimeHeartbeat(ctx context.Context, token, org string, dev
 		version = cleanHeaderValue(c.rendererVersion)
 	}
 	if version == "" {
-		version = clientVersion
+		version = currentClientVersion()
 	}
 	req.Header.Set("X-Client-Version", version)
 	req.Header.Set("X-Client-Platform", platform)
@@ -610,7 +620,7 @@ func deviceHeaders(clientDeviceID string) map[string]string {
 	return map[string]string{
 		"X-Client-Platform":  clientPlatform,
 		"X-Client-Device-ID": clientDeviceID,
-		"X-Client-Version":   clientVersion,
+		"X-Client-Version":   currentClientVersion(),
 		"X-Request-Id":       newUUID(),
 	}
 }
@@ -820,7 +830,7 @@ func (c *apiClient) bindDevice(ctx context.Context, token string, dev *DevicePro
 		"client_device_id_source": "unknown",
 		"client_device_id":        dev.ClientDeviceID,
 		"client_platform":         clientPlatform,
-		"client_version":          clientVersion,
+		"client_version":          currentClientVersion(),
 		"device_name":             firstNonEmptyString(dev.DeviceName, "Desktop"),
 		"os":                      clientOS,
 		"os_version":              osVersion,

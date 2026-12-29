@@ -282,6 +282,85 @@ func TestCreditGateAndSessionShare(t *testing.T) {
 	}
 }
 
+// TestConversationAffinitySwitchAndRotateEvents 验证会话亲和换号/轮换均记事件，且 PickAccount 会回退请求会话键。
+func TestConversationAffinitySwitchAndRotateEvents(t *testing.T) {
+	db, cfg := adminTestStore(t)
+	p := New(cfg, db).(*Provider)
+	ctx := context.Background()
+	for _, id := range []string{"a-1", "a-2"} {
+		if err := p.store.saveAccount(ctx, &Account{AccountID: id, AccessToken: "tok-" + id}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// 积分快照（选号闸值/轮换判断）与内存积分（排序）同步设置：a-1 余额更高。
+	for id, points := range map[string]int64{"a-1": 2000, "a-2": 1000} {
+		if _, err := credit.Sync(ctx, db, credit.ProviderXhx, id, float64(points), ""); err != nil {
+			t.Fatal(err)
+		}
+		p.updateBalance(id, points, nil, nil)
+	}
+	countEvents := func(accountID, kind, code string) int {
+		var n int
+		if err := db.Read().QueryRowContext(ctx,
+			"SELECT COUNT(*) FROM xhx_events WHERE uid = ? AND kind = ? AND code = ?", accountID, kind, code).Scan(&n); err != nil {
+			t.Fatalf("count events: %v", err)
+		}
+		return n
+	}
+	// 1) 首次绑定与同号重复绑定不记切换事件。
+	p.bindConversationAccount(ctx, "conv-aff", "a-1")
+	p.bindConversationAccount(ctx, "conv-aff", "a-1")
+	if n := countEvents("a-1", "affinity", "switch"); n != 0 {
+		t.Fatalf("same-account rebind switch events = %d, want 0", n)
+	}
+	// 2) 换号绑定在新账号上记 switch 事件，文案含旧号与新号。
+	p.bindConversationAccount(ctx, "conv-aff", "a-2")
+	var msg string
+	if err := db.Read().QueryRowContext(ctx,
+		"SELECT message FROM xhx_events WHERE uid = ? AND kind = 'affinity' AND code = 'switch'", "a-2").Scan(&msg); err != nil {
+		t.Fatalf("switch event not recorded: %v", err)
+	}
+	if !strings.Contains(msg, "a-1") || !strings.Contains(msg, "a-2") {
+		t.Fatalf("switch event message = %q, want old and new account", msg)
+	}
+	// 3) PickAccount 未传 ConversationKey 时回退 req.ConversationID 并命中绑定账号。
+	ref, err := p.PickAccount(ctx, &model.ChatRequest{Model: "m", ConversationID: "conv-aff"}, model.PickPolicy{})
+	if err != nil {
+		t.Fatalf("PickAccount: %v", err)
+	}
+	p.ReleaseAccount(ref.ID)
+	if ref.ID != "a-2" {
+		t.Fatalf("fallback sticky pick = %s, want a-2", ref.ID)
+	}
+	// 4) 会话消耗达余额占比触发轮换：解绑并记 rotate 事件，本次改选 a-1。
+	if _, _, err := p.updateConfig(ctx, map[string]any{"session_credit_share": 10.0}); err != nil {
+		t.Fatalf("updateConfig: %v", err)
+	}
+	if _, err := db.Write().ExecContext(ctx,
+		"INSERT INTO usage_events(request_id, account_id, provider, model, status, credits, conversation_key, created_at) VALUES(?,?,?,?,?,?,?,?)",
+		"req-aff", "a-2", "xhx", "m", 200, 200.0, "conv-aff", time.Now().Unix()); err != nil {
+		t.Fatal(err)
+	}
+	ref2, err := p.PickAccount(ctx, &model.ChatRequest{Model: "m", ConversationID: "conv-aff"}, model.PickPolicy{})
+	if err != nil {
+		t.Fatalf("PickAccount after rotate: %v", err)
+	}
+	p.ReleaseAccount(ref2.ID)
+	if ref2.ID != "a-1" {
+		t.Fatalf("rotate pick = %s, want a-1", ref2.ID)
+	}
+	if _, _, ok := p.store.conversationAffinity(ctx, "xhx:conv-aff"); ok {
+		t.Fatal("binding should be removed after rotate")
+	}
+	if n := countEvents("a-2", "affinity", "rotate"); n != 1 {
+		t.Fatalf("rotate events = %d, want 1", n)
+	}
+	// 5) 事件映射：affinity 归 other 分类，不丢日志。
+	if event, cat := xhxEventKey("affinity", "switch"); event != "affinity_switch" || cat != "other" {
+		t.Fatalf("event key = %s/%s, want affinity_switch/other", event, cat)
+	}
+}
+
 func TestModelDisabledAccountSkippedForModelRequests(t *testing.T) {
 	db, cfg := adminTestStore(t)
 	p := New(cfg, db).(*Provider)

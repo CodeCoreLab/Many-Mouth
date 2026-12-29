@@ -332,7 +332,7 @@ func xhxDeviceView(acc *Account, dev *DeviceProfile) map[string]any {
 	}
 	out["language"] = strValue(machine["locale"])
 	out["machine_id"] = strValue(machine["machine_guid"])
-	out["app_version"] = clientVersion
+	out["app_version"] = currentClientVersion()
 	return out
 }
 

@@ -52,10 +52,7 @@ func (p *Provider) OpenChat(ctx context.Context, req *model.ChatRequest, acct *m
 	sessionID, metaTurnID, title := sessionMeta(messages)
 	// 文本会话 ID 固定按账号与会话键派生：同一会话稳定复用（对齐官方客户端并保缓存），
 	// 不同账号互不相同；无会话键时保留每请求随机值。
-	convKey := strings.TrimSpace(req.ConversationID)
-	if convKey == "" {
-		convKey = strings.TrimSpace(req.ConversationFamily)
-	}
+	convKey := xhxConversationKeyOf(req)
 	if convKey != "" {
 		sessionID = xhxSessionIDFor(acc.AccountID, convKey)
 	}
@@ -246,18 +243,18 @@ func (p *Provider) OpenChat(ctx context.Context, req *model.ChatRequest, acct *m
 				return p.completionStreamResult(fctx, req, acc, modelName, payload, false), nil
 			},
 		}
-		if strings.TrimSpace(req.ConversationID) == "" {
+		if convKey == "" {
 			return out, nil
 		}
 		return &bindOnFirstEventStream{inner: out, bind: func() {
-			p.bindConversationAccount(context.Background(), req.ConversationID, accountID)
+			p.bindConversationAccount(context.Background(), convKey, accountID)
 		}}, nil
 	}
 	payload := result.(map[string]any)
 	usage := parseUsageMap(payload["usage"])
 	p.markSuccess(acc.AccountID, usage)
 	p.scheduleRequestSettlement(req.RequestID, acc.AccountID, modelName)
-	p.bindConversationAccount(ctx, req.ConversationID, acc.AccountID)
+	p.bindConversationAccount(ctx, convKey, acc.AccountID)
 	return &eventSliceStream{events: completionToEvents(payload)}, nil
 }
 
@@ -1027,7 +1024,7 @@ func (p *Provider) completionStreamResult(ctx context.Context, req *model.ChatRe
 		p.recordUsage(acc.AccountID, usage)
 	}
 	p.scheduleRequestSettlement(req.RequestID, acc.AccountID, modelName)
-	p.bindConversationAccount(ctx, req.ConversationID, acc.AccountID)
+	p.bindConversationAccount(ctx, xhxConversationKeyOf(req), acc.AccountID)
 	return &eventSliceStream{events: completionToEvents(payload)}
 }
 

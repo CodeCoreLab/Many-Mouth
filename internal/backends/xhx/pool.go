@@ -144,7 +144,12 @@ func (p *Provider) pickAccount(ctx context.Context, policy model.PickPolicy) (*A
 			ttl := p.conversationAffinityTTL()
 			if ttl > 0 && time.Now().Unix()-updatedAt > ttl {
 				_ = p.store.unbindConversation(ctx, storeKey)
-			} else if !p.conversationShouldRotate(ctx, key, bound, balances, cfg) {
+			} else if p.conversationShouldRotate(ctx, key, bound, balances, cfg) {
+				// 余额耗尽或本会话在该账号上的消耗达到余额占比：解绑旧号，本次改选新号，成功后重新绑定。
+				_ = p.store.unbindConversation(ctx, storeKey)
+				p.store.addEvent(ctx, "affinity", bound, "rotate",
+					fmt.Sprintf("会话 %s 触发轮换（余额耗尽或本会话消耗达余额占比），解绑账号 %s", xhxConversationLabel(key), bound))
+			} else {
 				boundID = bound
 			}
 		}

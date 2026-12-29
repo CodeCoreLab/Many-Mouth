@@ -688,6 +688,13 @@ func (p *Provider) effectiveThinking(modelName, level string) string {
 // ---- 选号 / 释放 / 失败上报 ----
 
 func (p *Provider) PickAccount(ctx context.Context, req *model.ChatRequest, policy model.PickPolicy) (*model.AccountRef, error) {
+	// 会话亲和键缺省时回退请求自带的会话标识（ConversationID 优先，其次 ConversationFamily），
+	// 与 trae 后端保持一致，避免绕过网关的调用丢失粘性选号。
+	if strings.TrimSpace(policy.ConversationKey) == "" && req != nil {
+		if key := xhxConversationKeyOf(req); key != "" {
+			policy.ConversationKey = key
+		}
+	}
 	_, ref, err := p.pickAccount(ctx, policy)
 	return ref, err
 }
@@ -1279,6 +1286,26 @@ func xhxConversationKey(key string) string {
 	return "xhx:" + strings.TrimSpace(key)
 }
 
+// xhxConversationKeyOf 取请求的会话键：ConversationID 优先，为空时回退 ConversationFamily。
+func xhxConversationKeyOf(req *model.ChatRequest) string {
+	if req == nil {
+		return ""
+	}
+	if key := strings.TrimSpace(req.ConversationID); key != "" {
+		return key
+	}
+	return strings.TrimSpace(req.ConversationFamily)
+}
+
+// xhxConversationLabel 截断会话键用于事件文案。
+func xhxConversationLabel(key string) string {
+	key = strings.TrimSpace(key)
+	if len(key) > 12 {
+		return key[:12] + "…"
+	}
+	return key
+}
+
 func (p *Provider) conversationAffinityTTL() int64 {
 	p.mu.RLock()
 	cfg := p.appCfg
@@ -1297,12 +1324,24 @@ func (p *Provider) bindConversationAccount(ctx context.Context, conversationKey,
 	if conversationKey == "" || accountID == "" {
 		return
 	}
+	storeKey := xhxConversationKey(conversationKey)
+	prevID := ""
+	if prev, _, ok := p.store.conversationAffinity(ctx, storeKey); ok {
+		prevID = prev
+	}
 	ttl := p.conversationAffinityTTL()
 	purgeBefore := int64(0)
 	if ttl > 0 {
 		purgeBefore = time.Now().Unix() - ttl
 	}
-	_ = p.store.bindConversation(ctx, xhxConversationKey(conversationKey), accountID, purgeBefore)
+	if err := p.store.bindConversation(ctx, storeKey, accountID, purgeBefore); err != nil {
+		return
+	}
+	// 同会话换号（冷却回退/失败重试/积分轮换）时记切换事件，便于追溯会话漂移。
+	if prevID != "" && prevID != accountID {
+		p.store.addEvent(ctx, "affinity", accountID, "switch",
+			fmt.Sprintf("会话 %s 亲和切换 %s → %s", xhxConversationLabel(conversationKey), prevID, accountID))
+	}
 }
 
 func tokenExpired(acc *Account) bool {
@@ -2218,6 +2257,12 @@ func (p *Provider) scheduleNewAccount(accountID string) {
 }
 
 func (p *Provider) startBackground() {
+	// 版本策略：启动即拉一次，拿不到就按常量回退，不阻塞就绪。
+	p.wg.Add(1)
+	go func() {
+		defer p.wg.Done()
+		p.refreshVersionPolicyIfDue(context.Background())
+	}()
 	p.wg.Add(1)
 	go func() {
 		defer p.wg.Done()
@@ -2244,6 +2289,7 @@ func (p *Provider) startBackground() {
 func (p *Provider) runBackgroundTick(lastPointsDay, lastCatalogDay *string, lastHeartbeat, lastRuntimeHeartbeat *time.Time) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
+	p.refreshVersionPolicyIfDue(ctx)
 	cfg := p.configSnapshot()
 	accounts, err := p.store.listAccounts(ctx)
 	if err != nil {

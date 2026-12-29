@@ -787,6 +787,9 @@ func xhxEventKey(kind, code string) (event, category string) {
 		return "device_bind_ok", "account"
 	case "risk":
 		return "status_cooldown", "status"
+	case "affinity":
+		// 会话亲和绑定事件（switch=换号改绑，rotate=余额或消耗占比触发轮换解绑）。
+		return "affinity_" + code, "other"
 	case "upstream_model_service_denied":
 		// 200114 降级 v1 旁路的观察事件，不改变账号状态。
 		return "upstream_model_service_denied", "other"

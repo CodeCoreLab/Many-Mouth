@@ -285,6 +285,7 @@ func (p *Provider) buildV5Resume(ctx context.Context, req *model.ChatRequest, re
 		HistoryIDs:      append([]string(nil), session.HistoryIDs...),
 		AfterCompaction: session.AfterCompaction,
 	}
+	v5StampIdentity(turn, acct, device, token)
 	body := upstream.V5BuildResumeBody(turn, prompt, entries, upstream.V5BodyOptions{
 		Effort: req.ReasoningEffort, ImageIDs: imageIDs, AfterCompaction: session.AfterCompaction,
 	})
@@ -311,6 +312,18 @@ func sleepCtx(ctx context.Context, delay time.Duration) bool {
 	case <-time.After(delay):
 		return true
 	}
+}
+
+// v5StampIdentity 给 V5 轮次补上真实身份字段（对齐桌面版 3.4.44 实测请求体）。
+func v5StampIdentity(turn *upstream.NativeTurn, acct *model.AccountRef, device account.DeviceProfile, token string) {
+	if turn == nil {
+		return
+	}
+	if acct != nil {
+		turn.UserID = acct.UserID
+	}
+	turn.DeviceID = device.DeviceID
+	turn.AuthToken = token
 }
 
 func (p *Provider) openNativeV5ChatWith(ctx context.Context, req *model.ChatRequest, acct *model.AccountRef, token string, device account.DeviceProfile, resolved *upstream.ResolvedModel, fullFallback func() (model.ChatStream, error), rebuild bool, retryNote string, maxPromptRunes int, outTurn **upstream.NativeTurn, outKind *string, outPromptChars *int) (model.ChatStream, bool) {
@@ -441,6 +454,7 @@ func (p *Provider) openNativeV5ChatWith(ctx context.Context, req *model.ChatRequ
 			HistoryIDs:      append([]string(nil), session.HistoryIDs...),
 			AfterCompaction: session.AfterCompaction,
 		}
+		v5StampIdentity(v5Turn, acct, device, token)
 		results := make([]map[string]any, 0, len(matched)+len(session.AutoResults))
 		results = append(results, session.AutoResults...)
 		resultMsgs := upstream.PendingToolResultMessages(session, req.Messages)
@@ -538,6 +552,7 @@ func (p *Provider) openNativeV5ChatWith(ctx context.Context, req *model.ChatRequ
 			ConversationID: convID, SessionID: convID, AgentRunID: "r_" + randomHex(8),
 			RequestSeq: 1, Protocol: "v5", UserMessageID: "m_" + randomHex(8),
 		}
+		v5StampIdentity(turn, acct, device, token)
 		availableTools := ""
 		if p.cfg != nil {
 			availableTools = p.cfg.NativeAvailableTools

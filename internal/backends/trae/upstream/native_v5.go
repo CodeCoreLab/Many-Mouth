@@ -226,7 +226,25 @@ func V5BuildNewBody(resolved *ResolvedModel, entries []map[string]any, prompt st
 	for k, v := range opts.BodyExtra {
 		body[k] = v
 	}
+	v5ApplyIdentity(body, turn)
 	return body
+}
+
+// v5ApplyIdentity 把桌面版 3.4.44 实测的身份字段写进 V5 请求体：
+// user_id / device_id 为真实值，extra.auth_token 为真实 JWT（user_scope 同 V3）。
+func v5ApplyIdentity(body map[string]any, turn *NativeTurn) {
+	if body == nil || turn == nil {
+		return
+	}
+	if turn.UserID != "" {
+		body["user_id"] = turn.UserID
+	}
+	if turn.DeviceID != "" {
+		body["device_id"] = turn.DeviceID
+	}
+	if turn.AuthToken != "" {
+		body["extra"] = map[string]any{"auth_token": turn.AuthToken, "user_scope": "marscode"}
+	}
 }
 
 // V5BuildResumeBody 构造已有 V5 上下文的新用户轮请求体（服务端续聊）：
@@ -259,6 +277,7 @@ func V5BuildResumeBody(turn *NativeTurn, prompt string, entries []map[string]any
 	for k, v := range opts.BodyExtra {
 		body[k] = v
 	}
+	v5ApplyIdentity(body, turn)
 	return body
 }
 
@@ -279,6 +298,7 @@ func V5BuildContinueBody(turn *NativeTurn, results []map[string]any, histories [
 	if len(histories) > 0 {
 		body["histories"] = histories
 	}
+	v5ApplyIdentity(body, turn)
 	return body
 }
 

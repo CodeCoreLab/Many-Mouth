@@ -109,6 +109,11 @@ type NativeTurn struct {
 	BilledCachedTokens     int
 	BilledCompletionTokens int
 	RejectedToolNames      []string
+	// UserID / DeviceID / AuthToken 用于 V5 请求体身份字段（对齐桌面版 3.4.44 实测：
+	// user_id、device_id 为真实值，extra.auth_token 为真实 JWT）。V3 由调用方显式写入 body。
+	UserID    string
+	DeviceID  string
+	AuthToken string
 }
 
 func (t *NativeTurn) UsageID() string {

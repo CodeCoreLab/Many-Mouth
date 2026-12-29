@@ -23,9 +23,9 @@ metadata:
 | 项 | 值 |
 |---|---|
 | 上游作者仓库 | `taylorpelisse/Many-Mouth`（非 fork，2026-12-22 创建，Apache-2.0） |
-| 原版镜像（作者原始版本，0.2.2 `32ea09d`，含 `v0.1.0`~`v0.2.2` 全部 tags，**不含补丁**） | `CodeCoreLab/Many-Mouth-upstream`（`git clone https://github.com/CodeCoreLab/Many-Mouth-upstream.git`；用于对照、回退、拿干净上游基线） |
-| 我们的 fork（上游 + 3 个本地补丁提交 + skill） | `CodeCoreLab/Many-Mouth`（`main`=`5ac81c2`；本 skill 在其 `skills/many-mouth-patch/`） |
-| 跳板机复用 | `git clone https://github.com/CodeCoreLab/Many-Mouth.git`（含补丁/已打补丁）；要干净上游用 `Many-Mouth-upstream`。GitHub HTTPS 直连偶发超时，脚本自动回退/重试；无 gh 时用 urllib API 兜底 |
+| 干净上游基线 | 直接用作者仓库 `taylorpelisse/Many-Mouth`（`git remote add upstream https://github.com/taylorpelisse/Many-Mouth.git && git fetch upstream main`）；对照/回退用 `upstream/main`，不再维护自建镜像仓库 |
+| 我们的 fork（上游 + 3 个本地补丁提交 + skill） | `CodeCoreLab/Many-Mouth`（含全部本地补丁与 `skills/many-mouth-patch/`） |
+| 跳板机复用 | `git clone https://github.com/CodeCoreLab/Many-Mouth.git`（含补丁/已打补丁）；要干净上游用作者仓库 `taylorpelisse/Many-Mouth`。GitHub HTTPS 直连偶发超时，脚本自动回退/重试；无 gh 时用 urllib API 兜底 |
 
 > 本 skill 正文与脚本已脱敏（不含内网 IP/私钥路径/个人目录用户名），可直接公开托管在 fork。Windows 本机路径用 `$HOME` 推导或环境变量覆盖（`MM_REPO` / `MM_INSTALL_DIR` / `MM_GO_BIN` / `MM_GO_IMAGE`）。
 

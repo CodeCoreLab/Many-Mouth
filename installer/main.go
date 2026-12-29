@@ -14,8 +14,14 @@ var assets embed.FS
 
 func main() {
 	app := NewApp()
-	if app.trayMode && !acquireTrayMutex() {
-		// 已有安装器实例在运行，由它负责托盘，本宿主直接退出。
+	if app.trayMode {
+		// 托盘宿主（--tray）：纯 Win32 实现，不创建 Wails/WebView2 窗口。
+		// 外部注入（如沙箱 tsbx.dll）只会影响 WebView2 渲染进程，这里完全绕开。
+		if !acquireTrayMutex() {
+			// 已有安装器实例在运行，由它负责托盘，本宿主直接退出。
+			return
+		}
+		app.runTrayNative()
 		return
 	}
 
@@ -25,7 +31,6 @@ func main() {
 		Height:        400,
 		Frameless:     true,
 		DisableResize: true,
-		StartHidden:   app.trayMode,
 		AssetServer: &assetserver.Options{
 			Assets: assets,
 		},
@@ -33,11 +38,6 @@ func main() {
 		OnStartup:        app.startup,
 		Windows: &windows.Options{
 			Theme: windows.Light,
-			// 托盘宿主（--tray）只有隐藏窗口与原生托盘菜单，不显示页面。
-			// 禁用 WebView2 GPU 子进程（追加 --disable-gpu）：在受限/被注入环境下
-			// GPU 进程可能无法启动，触发 "GPU process isn't usable" 而导致渲染进程
-			// 崩溃并弹出 WebView2 报错框；托盘模式不需要 GPU 加速，直接走软件路径。
-			WebviewGpuIsDisabled: app.trayMode,
 		},
 		Bind: []interface{}{
 			app,

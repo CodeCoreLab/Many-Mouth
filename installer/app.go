@@ -119,13 +119,6 @@ func NewApp() *App {
 
 func (a *App) startup(ctx context.Context) {
 	a.ctx = ctx
-	if a.trayMode {
-		// 托盘宿主由网关拉起：隐藏窗口，只负责托盘图标与菜单。
-		runtime.WindowHide(a.ctx)
-		startExitListener(a)
-		a.startTrayWatcher()
-		return
-	}
 	a.ensureSingleInstance()
 }
 
@@ -188,6 +181,11 @@ func (a *App) Quit() {
 func (a *App) quitApp() {
 	trayHide()
 	time.Sleep(150 * time.Millisecond)
+	if a.trayMode {
+		// 纯 Win32 托盘宿主（runTrayNative）没有 Wails 运行时，用主循环退出信号结束。
+		a.quitNative()
+		return
+	}
 	if a.ctx != nil {
 		runtime.Quit(a.ctx)
 	}
@@ -429,6 +427,10 @@ func (a *App) statusLocked() Status {
 func (a *App) OpenGateway() {
 	if a.ctx != nil {
 		runtime.BrowserOpenURL(a.ctx, gatewayAddress)
+		return
+	}
+	if a.trayMode {
+		openURLNative(gatewayAddress)
 	}
 }
 
@@ -553,10 +555,16 @@ func (a *App) updateMenuEntry() trayMenuEntry {
 
 // openUpdateURL 用默认浏览器打开 Release 页面。
 func (a *App) openUpdateURL(url string) {
-	if url == "" || a.ctx == nil {
+	if url == "" {
 		return
 	}
-	runtime.BrowserOpenURL(a.ctx, url)
+	if a.ctx != nil {
+		runtime.BrowserOpenURL(a.ctx, url)
+		return
+	}
+	if a.trayMode {
+		openURLNative(url)
+	}
 }
 
 // onTrayClick 托盘点击：右键立即弹出菜单；左键延迟 260ms 合并双击（双击只弹一次菜单）。

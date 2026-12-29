@@ -23,8 +23,9 @@ metadata:
 | 项 | 值 |
 |---|---|
 | 上游作者仓库 | `taylorpelisse/Many-Mouth`（非 fork，2026-12-22 创建，Apache-2.0） |
-| 我们的 fork（含 3 个本地补丁提交） | `CodeCoreLab/Many-Mouth`（`git clone` 后 `remote` = fork；本 skill 也在其中 `skills/many-mouth-patch/`） |
-| 跳板机复用 | `git clone https://github.com/CodeCoreLab/Many-Mouth.git`（HTTPS 可达；无需 SSH key） |
+| 原版镜像（作者原始版本，0.2.2 `32ea09d`，含 `v0.1.0`~`v0.2.2` 全部 tags，**不含补丁**） | `CodeCoreLab/Many-Mouth-upstream`（`git clone https://github.com/CodeCoreLab/Many-Mouth-upstream.git`；用于对照、回退、拿干净上游基线） |
+| 我们的 fork（上游 + 3 个本地补丁提交 + skill） | `CodeCoreLab/Many-Mouth`（`main`=`5ac81c2`；本 skill 在其 `skills/many-mouth-patch/`） |
+| 跳板机复用 | `git clone https://github.com/CodeCoreLab/Many-Mouth.git`（含补丁/已打补丁）；要干净上游用 `Many-Mouth-upstream`。GitHub HTTPS 直连偶发超时，脚本自动回退/重试；无 gh 时用 urllib API 兜底 |
 
 > 本 skill 正文与脚本已脱敏（不含内网 IP/私钥路径/个人目录用户名），可直接公开托管在 fork。Windows 本机路径用 `$HOME` 推导或环境变量覆盖（`MM_REPO` / `MM_INSTALL_DIR` / `MM_GO_BIN` / `MM_GO_IMAGE`）。
 
@@ -37,6 +38,8 @@ metadata:
 | 源仓库 | 默认取脚本向上查找含 `go.mod` + `internal/backends/xhx` 的目录；可 `--repo` 或 `MM_REPO` 覆盖 |
 | 本机安装目录（Windows） | `E:\Apps\ManyMouth`（或 `MM_INSTALL_DIR`） |
 | 跳板机（Linux） | `/opt/many-mouth`（容器）+ 源码 `/root/mm-build`；内置 docker 镜像 `golang:1.26-alpine` |
+
+> `audit-upstream` 自动判定上游：仓库 `origin` 是 `taylorpelisse/Many-Mouth` → 用本地 `origin/main`（或 `--ref`）；是 fork → 直接 `gh api`/urllib 读 GitHub 上 `taylorpelisse/Many-Mouth` 的 main（不会被 fork 自己的补丁骗成「官方已修」）。
 
 ## 补丁清单（两个自包含 patch，均基于上游 0.2.2 `32ea09d`）
 

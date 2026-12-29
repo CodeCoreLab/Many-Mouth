@@ -199,7 +199,17 @@ def go_run(repo: Path, sh_args: str, timeout: int = 900, extra_mounts: list[str]
 
 
 def git(repo: Path, *args, check=False, timeout=120):
-    return run(["git", "-C", repo, *args], check=check, timeout=timeout)
+    try:
+        return run(["git", "-C", repo, *args], check=check, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        if check:
+            raise RuntimeError(f"git 超时: git -C {repo} {' '.join(map(str, args))}")
+        # 非 check 场景：返回一个失败结果，由调用方走回退分支（如 fetch 超时→SSH/remote API）
+        class _TimeoutResult:
+            returncode = 124
+            stdout = ""
+            stderr = "timeout"
+        return _TimeoutResult()
 
 
 def git_ref_file(repo: Path, ref: str, rel: str) -> str | None:
@@ -289,7 +299,7 @@ def _fetch_releases_urllib(limit: int) -> list:
     return [{"tag_name": x.get("tag_name"), "published_at": x.get("published_at") or "", "body": x.get("body") or ""} for x in data]
 
 
-def fetch_upstream_logs(repo: Path, limit: int = 8) -> dict:
+def fetch_upstream_logs(repo: Path, limit: int = 8, ref: str = "origin/main") -> dict:
     """获取上游最近 Release notes 与最近 commit messages。"""
     result = {"releases": [], "commits": [], "errors": []}
     # 1) GitHub Releases
@@ -323,7 +333,7 @@ def fetch_upstream_logs(repo: Path, limit: int = 8) -> dict:
         result["errors"].append(f"gh release exc: {e}")
 
     # 2) 上游 commits（git log origin/main 或 FETCH_HEAD）
-    logp = git(repo, "log", "--format=%H%x1f%ad%x1f%s%x1f%b%x1e", "--date=short", "-n", str(limit * 3), "origin/main")
+    logp = git(repo, "log", "--format=%H%x1f%ad%x1f%s%x1f%b%x1e", "--date=short", "-n", str(limit * 3), ref)
     if logp.returncode == 0:
         for rec in logp.stdout.strip("\x1e\n").split("\x1e"):
             parts = rec.strip("\n").split("\x1f")
@@ -346,7 +356,7 @@ def audit_upstream(repo: Path, ref: str, do_fetch: bool, limit: int) -> dict:
 
     ver = git(repo, "rev-parse", "--short", ref, check=True).stdout.strip()
     verfile = git_ref_file(repo, ref, "VERSION")
-    logs = fetch_upstream_logs(repo, limit)
+    logs = fetch_upstream_logs(repo, limit, ref)
     items = []
 
     for spec in PATCH_SPECS:
@@ -427,8 +437,8 @@ def audit_upstream(repo: Path, ref: str, do_fetch: bool, limit: int) -> dict:
     }
 
 
-def _http_json(url: str):
-    """GET JSON：优先 gh api（已登录、走对代理），无 gh 或失败再 urllib。"""
+def _http_json(url: str, retries: int = 3):
+    """GET JSON：优先 gh api（已登录、走对代理），无 gh 或失败再 urllib（带重试，跳板机 TLS 偶发超时）。"""
     if shutil.which("gh") and url.startswith("https://api.github.com/"):
         p = run(["gh", "api", url[len("https://api.github.com/"):]], timeout=30)
         if p.returncode == 0 and p.stdout.strip():
@@ -436,14 +446,21 @@ def _http_json(url: str):
                 return json.loads(p.stdout)
             except Exception:
                 pass
-    import urllib.request
-    req = urllib.request.Request(url, headers={"User-Agent": "many-mouth-patch", "Accept": "application/vnd.github+json"})
-    with urllib.request.urlopen(req, timeout=30) as r:
-        return json.loads(r.read().decode("utf-8"))
+    import urllib.request, time as _t
+    last = None
+    for i in range(retries):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "many-mouth-patch", "Accept": "application/vnd.github+json"})
+            with urllib.request.urlopen(req, timeout=60) as r:
+                return json.loads(r.read().decode("utf-8"))
+        except Exception as e:
+            last = e
+            _t.sleep(1.5 * (i + 1))
+    raise last
 
 
-def _http_text(url: str) -> str:
-    """GET 文本：raw.githubusercontent.com 优先 gh api contents，无 gh 再 urllib。"""
+def _http_text(url: str, retries: int = 3) -> str:
+    """GET 文本：raw.githubusercontent.com 优先 gh api contents，无 gh 再 urllib（带重试）。"""
     if shutil.which("gh") and "raw.githubusercontent.com/" in url:
         rest = url.split("raw.githubusercontent.com/", 1)[1]
         parts = rest.split("/", 3)  # owner repo sha path
@@ -452,24 +469,60 @@ def _http_text(url: str) -> str:
                      "-H", "Accept: application/vnd.github.raw"], timeout=30)
             if p.returncode == 0:
                 return p.stdout
-    import urllib.request
-    req = urllib.request.Request(url, headers={"User-Agent": "many-mouth-patch"})
-    with urllib.request.urlopen(req, timeout=30) as r:
-        return r.read().decode("utf-8", errors="replace")
+    import urllib.request, time as _t
+    last = None
+    for i in range(retries):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "many-mouth-patch"})
+            with urllib.request.urlopen(req, timeout=60) as r:
+                return r.read().decode("utf-8", errors="replace")
+        except Exception as e:
+            last = e
+            _t.sleep(1.5 * (i + 1))
+    raise last
 
 
-def _remote_probe_check(sha: str, tree_paths: list[str], cache: dict, probe: dict) -> dict:
+def _remote_dir_list(sha: str, dirpath: str, cache: dict) -> list[str]:
+    """用 contents API 列目录下的 .go 文件（单层，返回 path 列表）；树 API 递归 JSON 太大在弱网易超时。"""
+    key = ("ls", dirpath)
+    if key in cache:
+        return cache[key]
+    url = f"https://api.github.com/repos/{UPSTREAM_REPO}/contents/{dirpath}?ref={sha}"
+    files: list[str] = []
+    try:
+        data = _http_json(url)
+        if isinstance(data, list):
+            files = [x["path"] for x in data if isinstance(x, dict) and x.get("type") == "file" and x.get("path", "").endswith(".go")]
+    except Exception:
+        files = []
+    cache[key] = files
+    return files
+
+
+def _remote_raw(sha: str, path: str, cache: dict) -> str:
+    if path not in cache:
+        try:
+            cache[path] = _http_text(f"https://raw.githubusercontent.com/{UPSTREAM_REPO}/{sha}/{path}")
+        except Exception:
+            cache[path] = ""  # 404（文件不存在）视为空
+    return cache[path]
+
+
+def _remote_probe_check(sha: str, cache: dict, probe: dict) -> dict:
     """GitHub API/raw 模式下的探针：与 git_ref_files_matching 判定逻辑一致。"""
     groups = probe["any_all"]
     hits = {str(i): [] for i in range(len(groups))}
-    for t in tree_paths:
-        if not t.endswith(".go"):
+    # 收集目标 .go 文件：目录按 contents API 列，具体 .go 文件直接取
+    targets: list[str] = []
+    for rp in probe["paths"]:
+        if rp.endswith(".go"):
+            targets.append(rp)
+        else:
+            targets.extend(_remote_dir_list(sha, rp, cache))
+    for t in targets:
+        content = _remote_raw(sha, t, cache)
+        if not content:
             continue
-        if not any(t == rp or t.startswith(rp.rstrip("/") + "/") for rp in probe["paths"]):
-            continue
-        if t not in cache:
-            cache[t] = _http_text(f"https://raw.githubusercontent.com/{UPSTREAM_REPO}/{sha}/{t}")
-        content = cache[t]
         for gi, group in enumerate(groups):
             for pat in group:
                 m = re.compile(pat).search(content)
@@ -481,9 +534,7 @@ def _remote_probe_check(sha: str, tree_paths: list[str], cache: dict, probe: dic
     matched_all = all(len(hits.get(str(i), [])) > 0 for i in range(len(groups)))
     extra_ok, extra_msg = True, ""
     if probe.get("extra_check") == "tray_returns_before_wails":
-        if "installer/main.go" not in cache:
-            cache["installer/main.go"] = _http_text(f"https://raw.githubusercontent.com/{UPSTREAM_REPO}/{sha}/installer/main.go")
-        main_go = cache["installer/main.go"]
+        main_go = _remote_raw(sha, "installer/main.go", cache)
         idx_run = main_go.find("wails.Run(")
         head = main_go[:idx_run] if idx_run >= 0 else main_go
         m = re.search(r"if\s+app\.trayMode\s*\{([\s\S]*?)\n\t\}", head)
@@ -504,19 +555,22 @@ def _verdict(code_all_fixed: bool, code_any: bool) -> tuple[str, str]:
 
 
 def audit_upstream_remote(limit: int = 8) -> dict:
-    """不经 git：直接读 GitHub 上游（taylorpelisse/Many-Mouth）main 的源码树、VERSION、Release 与 commit。"""
-    sha = _http_json(f"https://api.github.com/repos/{UPSTREAM_REPO}/commits/main")["sha"]
-    tree_paths = [x["path"] for x in _http_json(f"https://api.github.com/repos/{UPSTREAM_REPO}/git/trees/{sha}?recursive=1").get("tree", []) if x.get("type") == "blob"]
-    version = _http_text(f"https://raw.githubusercontent.com/{UPSTREAM_REPO}/{sha}/VERSION").strip() if "VERSION" in tree_paths else ""
+    """不经 git：直接读 GitHub 上游（taylorpelisse/Many-Mouth）main 的源码、VERSION、Release 与 commit。"""
+    first = _http_json(f"https://api.github.com/repos/{UPSTREAM_REPO}/commits?per_page=1")
+    sha = first[0]["sha"]
+    cache: dict = {}
+    try:
+        version = _remote_raw(sha, "VERSION", cache).strip()
+    except Exception:
+        version = ""
     releases = [{"tag_name": x.get("tag_name"), "published_at": x.get("published_at") or "", "body": x.get("body") or ""}
                 for x in _http_json(f"https://api.github.com/repos/{UPSTREAM_REPO}/releases?per_page={limit}")]
     commits = [{"sha": c["sha"][:10], "date": (c["commit"]["author"].get("date") or "")[:10], "subject": (c["commit"]["message"] or "").splitlines()[0], "body": "\n".join((c["commit"]["message"] or "").splitlines()[1:]).strip()}
                for c in _http_json(f"https://api.github.com/repos/{UPSTREAM_REPO}/commits?per_page={limit * 3}")]
     logs = {"releases": releases, "commits": commits, "errors": []}
-    cache: dict = {}
     items = []
     for spec in PATCH_SPECS:
-        probes_res = [_remote_probe_check(sha, tree_paths, cache, pr) for pr in spec["probes"]]
+        probes_res = [_remote_probe_check(sha, cache, pr) for pr in spec["probes"]]
         code_all_fixed = all(r["code_fixed"] for r in probes_res)
         code_any = any(r["code_fixed"] or r["partial"] for r in probes_res)
         matched_logs = {}
@@ -567,14 +621,28 @@ def resolve_upstream(repo: Path) -> tuple[str, str]:
     if UPSTREAM_REPO in origin:
         return "git", "origin/main"
     up = git(repo, "remote", "get-url", "upstream")
-    if up.returncode == 0 and up.stdout.strip() and git(repo, "rev-parse", "--verify", "upstream/main").returncode == 0:
-        return "git", "upstream/main"
+    if up.returncode == 0 and up.stdout.strip():
+        # 有 upstream remote：先 fetch 再本地审计（快）
+        if git(repo, "rev-parse", "--verify", "upstream/main").returncode == 0:
+            return "git", "upstream/main"
+        f = git(repo, "fetch", "upstream", "main:refs/remotes/upstream/main", timeout=45)
+        if f.returncode == 0:
+            return "git", "upstream/main"
+    # fork 克隆且未配 upstream：直接 fetch 上游 main 到 upstream/main（比逐文件 API 快且稳）
+    # 先 HTTPS（跳板机可达），再 SSH（本机 443 端口走 ssh.github.com 可达）
+    for url in (f"https://github.com/{UPSTREAM_REPO}.git", f"git@github.com:{UPSTREAM_REPO}.git"):
+        f = git(repo, "fetch", url, "main:refs/remotes/upstream/main", timeout=30)
+        if f.returncode == 0 and git(repo, "rev-parse", "--verify", "upstream/main").returncode == 0:
+            return "git", "upstream/main"
     return "remote", f"github:{UPSTREAM_REPO}@main"
 
 
 def upstream_audit(repo: Path, limit: int = 8, do_fetch: bool = True) -> dict:
     kind, target = resolve_upstream(repo)
     if kind == "git":
+        # target=upstream/main 时 audit_upstream 里 fetch origin main 不适用：已由 resolve_upstream fetch 过
+        if target == "upstream/main":
+            return audit_upstream(repo, target, False, limit)
         return audit_upstream(repo, target, do_fetch, limit)
     return audit_upstream_remote(limit)
 

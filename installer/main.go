@@ -33,6 +33,11 @@ func main() {
 		OnStartup:        app.startup,
 		Windows: &windows.Options{
 			Theme: windows.Light,
+			// 托盘宿主（--tray）只有隐藏窗口与原生托盘菜单，不显示页面。
+			// 禁用 WebView2 GPU 子进程（追加 --disable-gpu）：在受限/被注入环境下
+			// GPU 进程可能无法启动，触发 "GPU process isn't usable" 而导致渲染进程
+			// 崩溃并弹出 WebView2 报错框；托盘模式不需要 GPU 加速，直接走软件路径。
+			WebviewGpuIsDisabled: app.trayMode,
 		},
 		Bind: []interface{}{
 			app,

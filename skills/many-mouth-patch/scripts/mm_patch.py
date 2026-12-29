@@ -427,6 +427,158 @@ def audit_upstream(repo: Path, ref: str, do_fetch: bool, limit: int) -> dict:
     }
 
 
+def _http_json(url: str):
+    """GET JSON：优先 gh api（已登录、走对代理），无 gh 或失败再 urllib。"""
+    if shutil.which("gh") and url.startswith("https://api.github.com/"):
+        p = run(["gh", "api", url[len("https://api.github.com/"):]], timeout=30)
+        if p.returncode == 0 and p.stdout.strip():
+            try:
+                return json.loads(p.stdout)
+            except Exception:
+                pass
+    import urllib.request
+    req = urllib.request.Request(url, headers={"User-Agent": "many-mouth-patch", "Accept": "application/vnd.github+json"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def _http_text(url: str) -> str:
+    """GET 文本：raw.githubusercontent.com 优先 gh api contents，无 gh 再 urllib。"""
+    if shutil.which("gh") and "raw.githubusercontent.com/" in url:
+        rest = url.split("raw.githubusercontent.com/", 1)[1]
+        parts = rest.split("/", 3)  # owner repo sha path
+        if len(parts) == 4:
+            p = run(["gh", "api", f"repos/{parts[0]}/{parts[1]}/contents/{parts[3]}?ref={parts[2]}",
+                     "-H", "Accept: application/vnd.github.raw"], timeout=30)
+            if p.returncode == 0:
+                return p.stdout
+    import urllib.request
+    req = urllib.request.Request(url, headers={"User-Agent": "many-mouth-patch"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return r.read().decode("utf-8", errors="replace")
+
+
+def _remote_probe_check(sha: str, tree_paths: list[str], cache: dict, probe: dict) -> dict:
+    """GitHub API/raw 模式下的探针：与 git_ref_files_matching 判定逻辑一致。"""
+    groups = probe["any_all"]
+    hits = {str(i): [] for i in range(len(groups))}
+    for t in tree_paths:
+        if not t.endswith(".go"):
+            continue
+        if not any(t == rp or t.startswith(rp.rstrip("/") + "/") for rp in probe["paths"]):
+            continue
+        if t not in cache:
+            cache[t] = _http_text(f"https://raw.githubusercontent.com/{UPSTREAM_REPO}/{sha}/{t}")
+        content = cache[t]
+        for gi, group in enumerate(groups):
+            for pat in group:
+                m = re.compile(pat).search(content)
+                if m:
+                    ln = content.count("\n", 0, m.start()) + 1
+                    line = content.splitlines()[ln - 1].strip()
+                    hits[str(gi)].append(f"{t}:{ln}: [{pat}] {line[:120]}")
+                    break
+    matched_all = all(len(hits.get(str(i), [])) > 0 for i in range(len(groups)))
+    extra_ok, extra_msg = True, ""
+    if probe.get("extra_check") == "tray_returns_before_wails":
+        if "installer/main.go" not in cache:
+            cache["installer/main.go"] = _http_text(f"https://raw.githubusercontent.com/{UPSTREAM_REPO}/{sha}/installer/main.go")
+        main_go = cache["installer/main.go"]
+        idx_run = main_go.find("wails.Run(")
+        head = main_go[:idx_run] if idx_run >= 0 else main_go
+        m = re.search(r"if\s+app\.trayMode\s*\{([\s\S]*?)\n\t\}", head)
+        extra_ok = bool(m and "return" in m.group(1))
+        extra_msg = "main.go 中 --tray 在 wails.Run 前直接 return" if extra_ok else "main.go 中 --tray 未在 wails.Run 前退出（仍可能创建 WebView2）"
+    code_fixed = matched_all and extra_ok
+    partial = any(len(v) > 0 for v in hits.values()) and not code_fixed
+    return {"key": probe["key"], "label": probe["label"], "code_fixed": code_fixed, "partial": partial,
+            "extra_msg": extra_msg, "hits": {k: v[:3] for k, v in hits.items()}}
+
+
+def _verdict(code_all_fixed: bool, code_any: bool) -> tuple[str, str]:
+    if code_all_fixed:
+        return "fixed_officially", "官方代码已具备等价能力：默认跳过重放本地补丁，避免覆盖/破坏官方实现"
+    if code_any:
+        return "partially_fixed", "官方代码只覆盖了部分点：需人工判断合并或重放（apply 默认尝试 --3way，冲突自动回滚）"
+    return "not_fixed", "代码探针未命中官方修复：建议继续重放本地补丁"
+
+
+def audit_upstream_remote(limit: int = 8) -> dict:
+    """不经 git：直接读 GitHub 上游（taylorpelisse/Many-Mouth）main 的源码树、VERSION、Release 与 commit。"""
+    sha = _http_json(f"https://api.github.com/repos/{UPSTREAM_REPO}/commits/main")["sha"]
+    tree_paths = [x["path"] for x in _http_json(f"https://api.github.com/repos/{UPSTREAM_REPO}/git/trees/{sha}?recursive=1").get("tree", []) if x.get("type") == "blob"]
+    version = _http_text(f"https://raw.githubusercontent.com/{UPSTREAM_REPO}/{sha}/VERSION").strip() if "VERSION" in tree_paths else ""
+    releases = [{"tag_name": x.get("tag_name"), "published_at": x.get("published_at") or "", "body": x.get("body") or ""}
+                for x in _http_json(f"https://api.github.com/repos/{UPSTREAM_REPO}/releases?per_page={limit}")]
+    commits = [{"sha": c["sha"][:10], "date": (c["commit"]["author"].get("date") or "")[:10], "subject": (c["commit"]["message"] or "").splitlines()[0], "body": "\n".join((c["commit"]["message"] or "").splitlines()[1:]).strip()}
+               for c in _http_json(f"https://api.github.com/repos/{UPSTREAM_REPO}/commits?per_page={limit * 3}")]
+    logs = {"releases": releases, "commits": commits, "errors": []}
+    cache: dict = {}
+    items = []
+    for spec in PATCH_SPECS:
+        probes_res = [_remote_probe_check(sha, tree_paths, cache, pr) for pr in spec["probes"]]
+        code_all_fixed = all(r["code_fixed"] for r in probes_res)
+        code_any = any(r["code_fixed"] or r["partial"] for r in probes_res)
+        matched_logs = {}
+        for sub_key, pats in spec["log_patterns"].items():
+            mlogs = []
+            for r in logs["releases"]:
+                body = r.get("body") or ""
+                for pat in pats:
+                    if re.search(pat, body, re.I):
+                        line = next((ln.strip() for ln in body.splitlines() if re.search(pat, ln, re.I)), "")
+                        mlogs.append({"source": f"Release {r['tag_name']} ({r['published_at'][:10]})", "pattern": pat, "text": line[:200]})
+                        break
+            for c in logs["commits"]:
+                text = c["subject"] + "\n" + c.get("body", "")
+                for pat in pats:
+                    if re.search(pat, text, re.I):
+                        mlogs.append({"source": f"Commit {c['sha']} ({c['date']})", "pattern": pat, "text": c["subject"][:200]})
+                        break
+            matched_logs[sub_key] = mlogs[:10]
+        verdict, advice = _verdict(code_all_fixed, code_any)
+        items.append({"id": spec["id"], "file": spec["file"], "title": spec["title"], "verdict": verdict,
+                      "code_all_fixed": code_all_fixed, "advice": advice, "probes": probes_res, "matched_upstream_logs": matched_logs})
+    return {"target_ref": f"github:{UPSTREAM_REPO}@main", "target_sha": sha[:7], "target_version": version,
+            "upstream_errors": [], "runtime_evidence": _runtime_evidence(), "items": items}
+
+
+def _runtime_evidence() -> list:
+    ev = []
+    gw_log = Path(LOCAL_INSTALL_DIR) / "data" / "gateway.log"
+    if gw_log.is_file():
+        try:
+            tail = gw_log.read_text(encoding="utf-8", errors="replace")[-200_000:]
+            for kw in ("version_policy", "亲和切换", "触发轮换"):
+                ev.append(f"{gw_log.name} 含 '{kw}' 次数: {tail.count(kw)}")
+        except Exception as e:
+            ev.append(f"读 gateway.log 失败: {e}")
+    rep = Path(os.environ.get("APPDATA", "")) / "ManyMouth-Setup.exe" / "EBWebView" / "Crashpad" / "reports"
+    if rep.is_dir():
+        dmps = sorted(rep.glob("*.dmp"), key=lambda p: p.stat().st_mtime, reverse=True)
+        if dmps:
+            ev.append(f"安装器 WebView2 崩溃转储共 {len(dmps)} 个，最新 {datetime.fromtimestamp(dmps[0].stat().st_mtime):%Y-%m-%d %H:%M:%S}")
+    return ev
+
+
+def resolve_upstream(repo: Path) -> tuple[str, str]:
+    """返回 (kind, target)：kind=git 用本地 git ref，kind=remote 走 GitHub API。fork 克隆自动识别。"""
+    origin = git(repo, "remote", "get-url", "origin").stdout.strip()
+    if UPSTREAM_REPO in origin:
+        return "git", "origin/main"
+    up = git(repo, "remote", "get-url", "upstream")
+    if up.returncode == 0 and up.stdout.strip() and git(repo, "rev-parse", "--verify", "upstream/main").returncode == 0:
+        return "git", "upstream/main"
+    return "remote", f"github:{UPSTREAM_REPO}@main"
+
+
+def upstream_audit(repo: Path, limit: int = 8, do_fetch: bool = True) -> dict:
+    kind, target = resolve_upstream(repo)
+    if kind == "git":
+        return audit_upstream(repo, target, do_fetch, limit)
+    return audit_upstream_remote(limit)
+
+
 def print_audit(rep: dict):
     print(f"=== 上游官方修复核查  目标 ref={rep['target_ref']} ({rep['target_sha']}, VERSION={rep['target_version']}) ===")
     for it in rep["items"]:
@@ -453,7 +605,11 @@ def cmd_audit(args):
     repo = Path(args.repo)
     if not (repo / ".git").exists():
         die(f"不是 git 仓库: {repo}")
-    rep = audit_upstream(repo, args.ref, not args.no_fetch, args.limit)
+    if args.ref:
+        rep = audit_upstream(repo, args.ref, not args.no_fetch, args.limit)
+    else:
+        # 自动定位官方上游：origin 是 taylorpelisse → 本地 git；否则（fork 克隆）走 GitHub API
+        rep = upstream_audit(repo, args.limit, not args.no_fetch)
     if args.json:
         print(json.dumps(rep, ensure_ascii=False, indent=2))
     else:
@@ -697,34 +853,37 @@ def cmd_apply(args):
     if not (repo / ".git").exists():
         die(f"不是 git 仓库: {repo}")
 
-    # 审计目标：--base-ref 指定则看该基线（上游代码）；否则 dry-run 看 origin/main，实跑看 HEAD
-    if args.base_ref:
-        audit_ref = args.base_ref
-    elif args.dry_run:
-        audit_ref = "origin/main" if git(repo, "rev-parse", "--verify", "origin/main").returncode == 0 else "HEAD"
-    else:
-        audit_ref = "HEAD"
-
-    # 1) 先查上游官方修复情况
+    # 审计永远针对「官方上游」：fork 克隆里 origin/main 是 fork 自己（已含补丁），不能当官方判据；
+    # upstream_audit 会自动识别：origin 是 taylorpelisse → 本地 git ref；否则走 GitHub API 读上游。
     if not args.no_audit:
-        rep = audit_upstream(repo, audit_ref, not args.no_fetch, args.limit)
+        rep = upstream_audit(repo, args.limit, not args.no_fetch)
         print_audit(rep)
         by_id = {it["id"]: it for it in rep["items"]}
     else:
         by_id = {}
 
+    # dry-run / 重放基线：--base-ref 优先；否则上游克隆用 origin/main，fork 克隆用 upstream/main（无则报错提示）
     if args.dry_run:
-        # dry-run：只检查在目标基线（origin/main）上能否干净 apply，不改工作区/分支
-        print(f"\n=== DRY-RUN：在 {audit_ref} 做临时 worktree 预检 ===")
+        base_ref = args.base_ref
+        if not base_ref:
+            origin_url = git(repo, "remote", "get-url", "origin").stdout.strip()
+            if UPSTREAM_REPO in origin_url and git(repo, "rev-parse", "--verify", "origin/main").returncode == 0:
+                base_ref = "origin/main"
+            elif git(repo, "rev-parse", "--verify", "upstream/main").returncode == 0:
+                base_ref = "upstream/main"
+            else:
+                die("dry-run 需要上游基线：请先 git remote add upstream https://github.com/taylorpelisse/Many-Mouth.git "
+                    "&& git fetch upstream main，或用 --base-ref upstream/main")
+        # dry-run：只检查在目标基线上能否干净 apply，不改工作区/分支
         tmp = tempfile.mkdtemp(prefix="mm-dryrun-")
         wt = Path(tmp) / "wt"
         try:
-            git(repo, "worktree", "add", "--detach", str(wt), audit_ref, check=True, timeout=180)
+            git(repo, "worktree", "add", "--detach", str(wt), base_ref, check=True, timeout=180)
             for spec in PATCH_SPECS:
                 pf = PATCH_DIR / spec["file"]
                 st = patch_status(wt, pf)
                 verdict = (by_id.get(spec["id"]) or {}).get("verdict", "?")
-                print(f"  [{spec['id']}] 在 {audit_ref} 上 apply 状态预判: {st} | 官方修复判定: {verdict}")
+                print(f"  [{spec['id']}] 在 {base_ref} 上 apply 状态预判: {st} | 官方修复判定: {verdict}")
         finally:
             git(repo, "worktree", "remove", "--force", str(wt))
             shutil.rmtree(tmp, ignore_errors=True)
@@ -827,7 +986,7 @@ def main():
 
     p_a = sub.add_parser("audit-upstream", help="查上游 Release/commit 日志与代码探针，判断官方是否已修")
     p_a.add_argument("--repo", default=DEFAULT_REPO)
-    p_a.add_argument("--ref", default="origin/main", help="要检查的基线 ref（默认 origin/main）")
+    p_a.add_argument("--ref", default="", help="指定基线 ref；留空=自动（上游克隆用 origin/main，fork 克隆用 GitHub API 读 taylorpelisse/Many-Mouth）")
     p_a.add_argument("--no-fetch", action="store_true", help="不执行 git fetch origin main")
     p_a.add_argument("--limit", type=int, default=8, help="检查的 Release 条数")
     p_a.add_argument("--json", action="store_true")

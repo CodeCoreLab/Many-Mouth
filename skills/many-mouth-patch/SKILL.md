@@ -39,7 +39,7 @@ metadata:
 | 本机安装目录（Windows） | `E:\Apps\ManyMouth`（或 `MM_INSTALL_DIR`） |
 | 跳板机（Linux） | `/opt/many-mouth`（容器）+ 源码 `/root/mm-build`；内置 docker 镜像 `golang:1.26-alpine` |
 
-> `audit-upstream` 自动判定上游：仓库 `origin` 是 `taylorpelisse/Many-Mouth` → 用本地 `origin/main`（或 `--ref`）；是 fork → 直接 `gh api`/urllib 读 GitHub 上 `taylorpelisse/Many-Mouth` 的 main（不会被 fork 自己的补丁骗成「官方已修」）。
+> `audit-upstream` 自动判定上游：仓库 `origin` 是 `taylorpelisse/Many-Mouth` → 用本地 `origin/main`（或 `--ref`）；是 fork → 自动 `git fetch` 上游 `main` 到 `upstream/main` 再本地审计（HTTPS 超时回退 SSH；都失败才用 GitHub API 逐文件读），不会被 fork 自己的补丁骗成「官方已修」。
 
 ## 补丁清单（两个自包含 patch，均基于上游 0.2.2 `32ea09d`）
 

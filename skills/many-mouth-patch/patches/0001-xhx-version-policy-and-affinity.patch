@@ -1,0 +1,656 @@
+From fa92b72c212d8f58fcffbfcb99806420978515e8 Mon Sep 17 00:00:00 2001
+From: WorkBuddy <workbuddy@example.com>
+Date: Tue, 29 Dec 2026 18:02:36 +0800
+Subject: [PATCH] =?UTF-8?q?xhx=EF=BC=9A=E5=AE=A2=E6=88=B7=E7=AB=AF?=
+ =?UTF-8?q?=E7=89=88=E6=9C=AC=E7=AD=96=E7=95=A5=E5=8A=A8=E6=80=81=E6=8B=89?=
+ =?UTF-8?q?=E5=8F=96=E4=B8=8E=E4=BC=9A=E8=AF=9D=E4=BA=B2=E5=92=8C=E4=BA=8B?=
+ =?UTF-8?q?=E4=BB=B6=E8=A1=A5=E9=BD=90?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- 版本策略：后台拉取 /api/web/client/v1/version_policy（6h TTL / 30m 失败退避，仅官方域名），X-Client-Version 等版本头与心跳/设备头统一走 currentClientVersion，配置显式版本仍优先
+- 会话亲和：PickAccount 空键回退请求会话标识；换号绑定写 affinity/switch 事件；余额或消耗占比轮换先解绑并写 affinity/rotate 事件；relay 统一用 xhxConversationKeyOf 派生 session_id 与绑定键
+- 测试：新增 version_policy_test 与 TestConversationAffinitySwitchAndRotateEvents
+---
+ internal/backends/xhx/admin.go               |   2 +-
+ internal/backends/xhx/api.go                 |  24 +++-
+ internal/backends/xhx/pool.go                |   7 +-
+ internal/backends/xhx/provider.go            |  48 ++++++-
+ internal/backends/xhx/provider_test.go       |  79 +++++++++++
+ internal/backends/xhx/relay.go               |  13 +-
+ internal/backends/xhx/store.go               |   3 +
+ internal/backends/xhx/version_policy.go      | 124 ++++++++++++++++
+ internal/backends/xhx/version_policy_test.go | 141 +++++++++++++++++++
+ 9 files changed, 423 insertions(+), 18 deletions(-)
+ create mode 100644 internal/backends/xhx/version_policy.go
+ create mode 100644 internal/backends/xhx/version_policy_test.go
+
+diff --git a/internal/backends/xhx/admin.go b/internal/backends/xhx/admin.go
+index 3441791..248e02d 100644
+--- a/internal/backends/xhx/admin.go
++++ b/internal/backends/xhx/admin.go
+@@ -332,7 +332,7 @@ func xhxDeviceView(acc *Account, dev *DeviceProfile) map[string]any {
+ 	}
+ 	out["language"] = strValue(machine["locale"])
+ 	out["machine_id"] = strValue(machine["machine_guid"])
+-	out["app_version"] = clientVersion
++	out["app_version"] = currentClientVersion()
+ 	return out
+ }
+ 
+diff --git a/internal/backends/xhx/api.go b/internal/backends/xhx/api.go
+index d199eea..b9172eb 100644
+--- a/internal/backends/xhx/api.go
++++ b/internal/backends/xhx/api.go
+@@ -147,7 +147,7 @@ func (c *apiClient) rendererHeaders(org string) map[string]string {
+ 		if v := cleanHeaderValue(c.rendererPlatform); v != "" {
+ 			h["X-Client-Platform"] = v
+ 		}
+-		if v := cleanHeaderValue(c.rendererVersion); v != "" {
++		if v := c.effectiveClientVersion(); v != "" {
+ 			h["X-Client-Version"] = v
+ 		}
+ 		if lang := cleanHeaderValue(c.rendererLanguage); lang != "" {
+@@ -160,12 +160,22 @@ func (c *apiClient) rendererHeaders(org string) map[string]string {
+ 	return h
+ }
+ 
+-// rendererVersionWithV 返回补 v 前缀的版本号；版本未配置时返回空。
+-func (c *apiClient) rendererVersionWithV() string {
++// effectiveClientVersion 返回实际写入 X-Client-Version 的版本号：
++// 配置里显式定制（与默认常量不同）时以配置为准，否则跟随版本策略解析结果（见 version_policy.go）。
++func (c *apiClient) effectiveClientVersion() string {
+ 	v := ""
+ 	if c != nil {
+ 		v = cleanHeaderValue(c.rendererVersion)
+ 	}
++	if v == "" || v != clientVersion {
++		return v
++	}
++	return currentClientVersion()
++}
++
++// rendererVersionWithV 返回补 v 前缀的版本号；版本未配置时返回空。
++func (c *apiClient) rendererVersionWithV() string {
++	v := c.effectiveClientVersion()
+ 	if v == "" {
+ 		return ""
+ 	}
+@@ -258,7 +268,7 @@ func clientHeaders(origin, org, osVersion string) map[string]string {
+ 	h := map[string]string{
+ 		"x-client-name":     "@raccoon/office-desktop",
+ 		"x-client-platform": agentClientPlatform,
+-		"x-client-version":  clientVersionV,
++		"x-client-version":  currentClientVersionV(),
+ 		"x-client-channel":  "official",
+ 	}
+ 	if value := orgCodeHeaderValue(org); value != "" {
+@@ -450,7 +460,7 @@ func (c *apiClient) runtimeHeartbeat(ctx context.Context, token, org string, dev
+ 		version = cleanHeaderValue(c.rendererVersion)
+ 	}
+ 	if version == "" {
+-		version = clientVersion
++		version = currentClientVersion()
+ 	}
+ 	req.Header.Set("X-Client-Version", version)
+ 	req.Header.Set("X-Client-Platform", platform)
+@@ -610,7 +620,7 @@ func deviceHeaders(clientDeviceID string) map[string]string {
+ 	return map[string]string{
+ 		"X-Client-Platform":  clientPlatform,
+ 		"X-Client-Device-ID": clientDeviceID,
+-		"X-Client-Version":   clientVersion,
++		"X-Client-Version":   currentClientVersion(),
+ 		"X-Request-Id":       newUUID(),
+ 	}
+ }
+@@ -820,7 +830,7 @@ func (c *apiClient) bindDevice(ctx context.Context, token string, dev *DevicePro
+ 		"client_device_id_source": "unknown",
+ 		"client_device_id":        dev.ClientDeviceID,
+ 		"client_platform":         clientPlatform,
+-		"client_version":          clientVersion,
++		"client_version":          currentClientVersion(),
+ 		"device_name":             firstNonEmptyString(dev.DeviceName, "Desktop"),
+ 		"os":                      clientOS,
+ 		"os_version":              osVersion,
+diff --git a/internal/backends/xhx/pool.go b/internal/backends/xhx/pool.go
+index e4ec39f..593fbca 100644
+--- a/internal/backends/xhx/pool.go
++++ b/internal/backends/xhx/pool.go
+@@ -144,7 +144,12 @@ func (p *Provider) pickAccount(ctx context.Context, policy model.PickPolicy) (*A
+ 			ttl := p.conversationAffinityTTL()
+ 			if ttl > 0 && time.Now().Unix()-updatedAt > ttl {
+ 				_ = p.store.unbindConversation(ctx, storeKey)
+-			} else if !p.conversationShouldRotate(ctx, key, bound, balances, cfg) {
++			} else if p.conversationShouldRotate(ctx, key, bound, balances, cfg) {
++				// 余额耗尽或本会话在该账号上的消耗达到余额占比：解绑旧号，本次改选新号，成功后重新绑定。
++				_ = p.store.unbindConversation(ctx, storeKey)
++				p.store.addEvent(ctx, "affinity", bound, "rotate",
++					fmt.Sprintf("会话 %s 触发轮换（余额耗尽或本会话消耗达余额占比），解绑账号 %s", xhxConversationLabel(key), bound))
++			} else {
+ 				boundID = bound
+ 			}
+ 		}
+diff --git a/internal/backends/xhx/provider.go b/internal/backends/xhx/provider.go
+index fe56956..1922058 100644
+--- a/internal/backends/xhx/provider.go
++++ b/internal/backends/xhx/provider.go
+@@ -688,6 +688,13 @@ func (p *Provider) effectiveThinking(modelName, level string) string {
+ // ---- 选号 / 释放 / 失败上报 ----
+ 
+ func (p *Provider) PickAccount(ctx context.Context, req *model.ChatRequest, policy model.PickPolicy) (*model.AccountRef, error) {
++	// 会话亲和键缺省时回退请求自带的会话标识（ConversationID 优先，其次 ConversationFamily），
++	// 与 trae 后端保持一致，避免绕过网关的调用丢失粘性选号。
++	if strings.TrimSpace(policy.ConversationKey) == "" && req != nil {
++		if key := xhxConversationKeyOf(req); key != "" {
++			policy.ConversationKey = key
++		}
++	}
+ 	_, ref, err := p.pickAccount(ctx, policy)
+ 	return ref, err
+ }
+@@ -1279,6 +1286,26 @@ func xhxConversationKey(key string) string {
+ 	return "xhx:" + strings.TrimSpace(key)
+ }
+ 
++// xhxConversationKeyOf 取请求的会话键：ConversationID 优先，为空时回退 ConversationFamily。
++func xhxConversationKeyOf(req *model.ChatRequest) string {
++	if req == nil {
++		return ""
++	}
++	if key := strings.TrimSpace(req.ConversationID); key != "" {
++		return key
++	}
++	return strings.TrimSpace(req.ConversationFamily)
++}
++
++// xhxConversationLabel 截断会话键用于事件文案。
++func xhxConversationLabel(key string) string {
++	key = strings.TrimSpace(key)
++	if len(key) > 12 {
++		return key[:12] + "…"
++	}
++	return key
++}
++
+ func (p *Provider) conversationAffinityTTL() int64 {
+ 	p.mu.RLock()
+ 	cfg := p.appCfg
+@@ -1297,12 +1324,24 @@ func (p *Provider) bindConversationAccount(ctx context.Context, conversationKey,
+ 	if conversationKey == "" || accountID == "" {
+ 		return
+ 	}
++	storeKey := xhxConversationKey(conversationKey)
++	prevID := ""
++	if prev, _, ok := p.store.conversationAffinity(ctx, storeKey); ok {
++		prevID = prev
++	}
+ 	ttl := p.conversationAffinityTTL()
+ 	purgeBefore := int64(0)
+ 	if ttl > 0 {
+ 		purgeBefore = time.Now().Unix() - ttl
+ 	}
+-	_ = p.store.bindConversation(ctx, xhxConversationKey(conversationKey), accountID, purgeBefore)
++	if err := p.store.bindConversation(ctx, storeKey, accountID, purgeBefore); err != nil {
++		return
++	}
++	// 同会话换号（冷却回退/失败重试/积分轮换）时记切换事件，便于追溯会话漂移。
++	if prevID != "" && prevID != accountID {
++		p.store.addEvent(ctx, "affinity", accountID, "switch",
++			fmt.Sprintf("会话 %s 亲和切换 %s → %s", xhxConversationLabel(conversationKey), prevID, accountID))
++	}
+ }
+ 
+ func tokenExpired(acc *Account) bool {
+@@ -2218,6 +2257,12 @@ func (p *Provider) scheduleNewAccount(accountID string) {
+ }
+ 
+ func (p *Provider) startBackground() {
++	// 版本策略：启动即拉一次，拿不到就按常量回退，不阻塞就绪。
++	p.wg.Add(1)
++	go func() {
++		defer p.wg.Done()
++		p.refreshVersionPolicyIfDue(context.Background())
++	}()
+ 	p.wg.Add(1)
+ 	go func() {
+ 		defer p.wg.Done()
+@@ -2244,6 +2289,7 @@ func (p *Provider) startBackground() {
+ func (p *Provider) runBackgroundTick(lastPointsDay, lastCatalogDay *string, lastHeartbeat, lastRuntimeHeartbeat *time.Time) {
+ 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+ 	defer cancel()
++	p.refreshVersionPolicyIfDue(ctx)
+ 	cfg := p.configSnapshot()
+ 	accounts, err := p.store.listAccounts(ctx)
+ 	if err != nil {
+diff --git a/internal/backends/xhx/provider_test.go b/internal/backends/xhx/provider_test.go
+index 04a0db8..e13d36e 100644
+--- a/internal/backends/xhx/provider_test.go
++++ b/internal/backends/xhx/provider_test.go
+@@ -282,6 +282,85 @@ func TestCreditGateAndSessionShare(t *testing.T) {
+ 	}
+ }
+ 
++// TestConversationAffinitySwitchAndRotateEvents 验证会话亲和换号/轮换均记事件，且 PickAccount 会回退请求会话键。
++func TestConversationAffinitySwitchAndRotateEvents(t *testing.T) {
++	db, cfg := adminTestStore(t)
++	p := New(cfg, db).(*Provider)
++	ctx := context.Background()
++	for _, id := range []string{"a-1", "a-2"} {
++		if err := p.store.saveAccount(ctx, &Account{AccountID: id, AccessToken: "tok-" + id}); err != nil {
++			t.Fatal(err)
++		}
++	}
++	// 积分快照（选号闸值/轮换判断）与内存积分（排序）同步设置：a-1 余额更高。
++	for id, points := range map[string]int64{"a-1": 2000, "a-2": 1000} {
++		if _, err := credit.Sync(ctx, db, credit.ProviderXhx, id, float64(points), ""); err != nil {
++			t.Fatal(err)
++		}
++		p.updateBalance(id, points, nil, nil)
++	}
++	countEvents := func(accountID, kind, code string) int {
++		var n int
++		if err := db.Read().QueryRowContext(ctx,
++			"SELECT COUNT(*) FROM xhx_events WHERE uid = ? AND kind = ? AND code = ?", accountID, kind, code).Scan(&n); err != nil {
++			t.Fatalf("count events: %v", err)
++		}
++		return n
++	}
++	// 1) 首次绑定与同号重复绑定不记切换事件。
++	p.bindConversationAccount(ctx, "conv-aff", "a-1")
++	p.bindConversationAccount(ctx, "conv-aff", "a-1")
++	if n := countEvents("a-1", "affinity", "switch"); n != 0 {
++		t.Fatalf("same-account rebind switch events = %d, want 0", n)
++	}
++	// 2) 换号绑定在新账号上记 switch 事件，文案含旧号与新号。
++	p.bindConversationAccount(ctx, "conv-aff", "a-2")
++	var msg string
++	if err := db.Read().QueryRowContext(ctx,
++		"SELECT message FROM xhx_events WHERE uid = ? AND kind = 'affinity' AND code = 'switch'", "a-2").Scan(&msg); err != nil {
++		t.Fatalf("switch event not recorded: %v", err)
++	}
++	if !strings.Contains(msg, "a-1") || !strings.Contains(msg, "a-2") {
++		t.Fatalf("switch event message = %q, want old and new account", msg)
++	}
++	// 3) PickAccount 未传 ConversationKey 时回退 req.ConversationID 并命中绑定账号。
++	ref, err := p.PickAccount(ctx, &model.ChatRequest{Model: "m", ConversationID: "conv-aff"}, model.PickPolicy{})
++	if err != nil {
++		t.Fatalf("PickAccount: %v", err)
++	}
++	p.ReleaseAccount(ref.ID)
++	if ref.ID != "a-2" {
++		t.Fatalf("fallback sticky pick = %s, want a-2", ref.ID)
++	}
++	// 4) 会话消耗达余额占比触发轮换：解绑并记 rotate 事件，本次改选 a-1。
++	if _, _, err := p.updateConfig(ctx, map[string]any{"session_credit_share": 10.0}); err != nil {
++		t.Fatalf("updateConfig: %v", err)
++	}
++	if _, err := db.Write().ExecContext(ctx,
++		"INSERT INTO usage_events(request_id, account_id, provider, model, status, credits, conversation_key, created_at) VALUES(?,?,?,?,?,?,?,?)",
++		"req-aff", "a-2", "xhx", "m", 200, 200.0, "conv-aff", time.Now().Unix()); err != nil {
++		t.Fatal(err)
++	}
++	ref2, err := p.PickAccount(ctx, &model.ChatRequest{Model: "m", ConversationID: "conv-aff"}, model.PickPolicy{})
++	if err != nil {
++		t.Fatalf("PickAccount after rotate: %v", err)
++	}
++	p.ReleaseAccount(ref2.ID)
++	if ref2.ID != "a-1" {
++		t.Fatalf("rotate pick = %s, want a-1", ref2.ID)
++	}
++	if _, _, ok := p.store.conversationAffinity(ctx, "xhx:conv-aff"); ok {
++		t.Fatal("binding should be removed after rotate")
++	}
++	if n := countEvents("a-2", "affinity", "rotate"); n != 1 {
++		t.Fatalf("rotate events = %d, want 1", n)
++	}
++	// 5) 事件映射：affinity 归 other 分类，不丢日志。
++	if event, cat := xhxEventKey("affinity", "switch"); event != "affinity_switch" || cat != "other" {
++		t.Fatalf("event key = %s/%s, want affinity_switch/other", event, cat)
++	}
++}
++
+ func TestModelDisabledAccountSkippedForModelRequests(t *testing.T) {
+ 	db, cfg := adminTestStore(t)
+ 	p := New(cfg, db).(*Provider)
+diff --git a/internal/backends/xhx/relay.go b/internal/backends/xhx/relay.go
+index 6b3aeae..cac7406 100644
+--- a/internal/backends/xhx/relay.go
++++ b/internal/backends/xhx/relay.go
+@@ -52,10 +52,7 @@ func (p *Provider) OpenChat(ctx context.Context, req *model.ChatRequest, acct *m
+ 	sessionID, metaTurnID, title := sessionMeta(messages)
+ 	// 文本会话 ID 固定按账号与会话键派生：同一会话稳定复用（对齐官方客户端并保缓存），
+ 	// 不同账号互不相同；无会话键时保留每请求随机值。
+-	convKey := strings.TrimSpace(req.ConversationID)
+-	if convKey == "" {
+-		convKey = strings.TrimSpace(req.ConversationFamily)
+-	}
++	convKey := xhxConversationKeyOf(req)
+ 	if convKey != "" {
+ 		sessionID = xhxSessionIDFor(acc.AccountID, convKey)
+ 	}
+@@ -246,18 +243,18 @@ func (p *Provider) OpenChat(ctx context.Context, req *model.ChatRequest, acct *m
+ 				return p.completionStreamResult(fctx, req, acc, modelName, payload, false), nil
+ 			},
+ 		}
+-		if strings.TrimSpace(req.ConversationID) == "" {
++		if convKey == "" {
+ 			return out, nil
+ 		}
+ 		return &bindOnFirstEventStream{inner: out, bind: func() {
+-			p.bindConversationAccount(context.Background(), req.ConversationID, accountID)
++			p.bindConversationAccount(context.Background(), convKey, accountID)
+ 		}}, nil
+ 	}
+ 	payload := result.(map[string]any)
+ 	usage := parseUsageMap(payload["usage"])
+ 	p.markSuccess(acc.AccountID, usage)
+ 	p.scheduleRequestSettlement(req.RequestID, acc.AccountID, modelName)
+-	p.bindConversationAccount(ctx, req.ConversationID, acc.AccountID)
++	p.bindConversationAccount(ctx, convKey, acc.AccountID)
+ 	return &eventSliceStream{events: completionToEvents(payload)}, nil
+ }
+ 
+@@ -1027,7 +1024,7 @@ func (p *Provider) completionStreamResult(ctx context.Context, req *model.ChatRe
+ 		p.recordUsage(acc.AccountID, usage)
+ 	}
+ 	p.scheduleRequestSettlement(req.RequestID, acc.AccountID, modelName)
+-	p.bindConversationAccount(ctx, req.ConversationID, acc.AccountID)
++	p.bindConversationAccount(ctx, xhxConversationKeyOf(req), acc.AccountID)
+ 	return &eventSliceStream{events: completionToEvents(payload)}
+ }
+ 
+diff --git a/internal/backends/xhx/store.go b/internal/backends/xhx/store.go
+index cb631ae..3997b4c 100644
+--- a/internal/backends/xhx/store.go
++++ b/internal/backends/xhx/store.go
+@@ -787,6 +787,9 @@ func xhxEventKey(kind, code string) (event, category string) {
+ 		return "device_bind_ok", "account"
+ 	case "risk":
+ 		return "status_cooldown", "status"
++	case "affinity":
++		// 会话亲和绑定事件（switch=换号改绑，rotate=余额或消耗占比触发轮换解绑）。
++		return "affinity_" + code, "other"
+ 	case "upstream_model_service_denied":
+ 		// 200114 降级 v1 旁路的观察事件，不改变账号状态。
+ 		return "upstream_model_service_denied", "other"
+diff --git a/internal/backends/xhx/version_policy.go b/internal/backends/xhx/version_policy.go
+new file mode 100644
+index 0000000..f726ac4
+--- /dev/null
++++ b/internal/backends/xhx/version_policy.go
+@@ -0,0 +1,124 @@
++package xhx
++
++import (
++	"context"
++	"errors"
++	"net/http"
++	"regexp"
++	"strings"
++	"sync"
++	"time"
++)
++
++// 版本策略：官方桌面客户端启动时对 GET /api/web/client/v1/version_policy 取值，
++// 按 latest_version / min_supported_version 决定升级动作（见客户端 buildPolicyUrl/parsePolicy）。
++// 网关若把 X-Client-Version 写死成常量，上游抬高 latest_version / min_supported_version 后
++// 仍自称旧版本，可能被当成非官方客户端或落进强制升级分支。
++// 这里用同一接口把 latest_version 作为默认版本号；拉取失败一律回退编译期常量 clientVersion。
++const (
++	versionPolicyPath    = "/api/web/client/v1/version_policy"
++	versionPolicyChannel = "stable"
++	versionPolicyArch    = "x64"
++	versionPolicyTTL     = 6 * time.Hour
++	versionPolicyRetry   = 30 * time.Minute
++	versionPolicyTimeout = 10 * time.Second
++)
++
++var versionSemverRe = regexp.MustCompile(`^\d+\.\d+\.\d+$`)
++
++// versionPolicy 是 version_policy 接口 data 的最小子集（校验项与官方客户端 parsePolicy 一致）。
++type versionPolicy struct {
++	Platform            string
++	Arch                string
++	Channel             string
++	LatestVersion       string
++	MinSupportedVersion string
++	NeedUpgrade         bool
++	ForceUpgrade        bool
++}
++
++var (
++	versionPolicyMu      sync.RWMutex
++	versionPolicyLatest  string // 空表示尚未成功拉取
++	versionPolicyLastTry time.Time
++)
++
++// currentClientVersion 返回对外声明的客户端版本号（不带 v 前缀）：策略命中用 latest_version，否则回退常量。
++func currentClientVersion() string {
++	versionPolicyMu.RLock()
++	v := versionPolicyLatest
++	versionPolicyMu.RUnlock()
++	if v != "" {
++		return v
++	}
++	return clientVersion
++}
++
++// currentClientVersionV 返回带 v 前缀的版本号（渲染层头与 agent 头使用）。
++func currentClientVersionV() string {
++	return "v" + strings.TrimPrefix(currentClientVersion(), "v")
++}
++
++// fetchVersionPolicy 拉取一次版本策略并在成功时更新进程内缓存；失败不改缓存（保持旧值或常量回退）。
++// 接口公开无鉴权，不需要 token。ponytail: 只消费 latest_version，force_upgrade/min_supported_version
++// 不告警不落事件；升级路径 = 拿到 store 后在 refreshVersionPolicyIfDue 里补 addEvent。
++func (c *apiClient) fetchVersionPolicy(ctx context.Context) (versionPolicy, error) {
++	if c == nil {
++		return versionPolicy{}, errors.New("nil api client")
++	}
++	data, err := c.requestJSONWithTimeout(ctx, http.MethodGet, versionPolicyPath, nil, "", nil, map[string]string{
++		"platform":        clientOS, // 服务端只认 windows/macos/linux
++		"arch":            versionPolicyArch,
++		"current_version": currentClientVersion(),
++		"channel":         versionPolicyChannel,
++	}, versionPolicyTimeout)
++	if err != nil {
++		return versionPolicy{}, err
++	}
++	needUpgrade, okNeed := data["need_upgrade"].(bool)
++	forceUpgrade, okForce := data["force_upgrade"].(bool)
++	pol := versionPolicy{
++		Platform:            strValue(data["platform"]),
++		Arch:                strValue(data["arch"]),
++		Channel:             strValue(data["channel"]),
++		LatestVersion:       strValue(data["latest_version"]),
++		MinSupportedVersion: strValue(data["min_supported_version"]),
++		NeedUpgrade:         needUpgrade,
++		ForceUpgrade:        forceUpgrade,
++	}
++	// 与官方 parsePolicy 同源的形状校验：字段缺失或类型不对视为无效响应，不更新缓存。
++	if pol.Platform != clientOS || pol.Arch != versionPolicyArch || !okNeed || !okForce ||
++		!versionSemverRe.MatchString(pol.LatestVersion) || !versionSemverRe.MatchString(pol.MinSupportedVersion) {
++		return versionPolicy{}, &apiError{
++			Status:   http.StatusOK,
++			Code:     "invalid_version_policy",
++			Message:  "版本策略响应字段不符合预期",
++			Endpoint: versionPolicyPath,
++		}
++	}
++	versionPolicyMu.Lock()
++	versionPolicyLatest = pol.LatestVersion
++	versionPolicyMu.Unlock()
++	return pol, nil
++}
++
++// refreshVersionPolicyIfDue 按 TTL 节流刷新版本策略：仅官方域名执行，失败按短退避重试，不阻塞调用方。
++func (p *Provider) refreshVersionPolicyIfDue(ctx context.Context) {
++	if p == nil || p.api == nil || !isOfficialHost(p.api.origin) {
++		return
++	}
++	versionPolicyMu.Lock()
++	if !versionPolicyLastTry.IsZero() {
++		wait := versionPolicyTTL
++		if versionPolicyLatest == "" {
++			wait = versionPolicyRetry // 上次未成功：短退避，尽快拿到可用版本号
++		}
++		if time.Since(versionPolicyLastTry) < wait {
++			versionPolicyMu.Unlock()
++			return
++		}
++	}
++	versionPolicyLastTry = time.Now()
++	versionPolicyMu.Unlock()
++	_, _ = p.api.fetchVersionPolicy(ctx)
++}
+diff --git a/internal/backends/xhx/version_policy_test.go b/internal/backends/xhx/version_policy_test.go
+new file mode 100644
+index 0000000..b75d85c
+--- /dev/null
++++ b/internal/backends/xhx/version_policy_test.go
+@@ -0,0 +1,141 @@
++package xhx
++
++import (
++	"context"
++	"net/http"
++	"net/http/httptest"
++	"testing"
++	"time"
++)
++
++func resetVersionPolicyForTest() {
++	versionPolicyMu.Lock()
++	versionPolicyLatest = ""
++	versionPolicyLastTry = time.Time{}
++	versionPolicyMu.Unlock()
++}
++
++func policyServer(t *testing.T, body string, status int) *httptest.Server {
++	t.Helper()
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		if r.URL.Path != versionPolicyPath {
++			t.Errorf("path = %q, want %q", r.URL.Path, versionPolicyPath)
++		}
++		q := r.URL.Query()
++		if q.Get("platform") != "windows" || q.Get("arch") != "x64" || q.Get("channel") != "stable" || q.Get("current_version") == "" {
++			t.Errorf("query = %q, want platform=windows&arch=x64&channel=stable&current_version=...", r.URL.RawQuery)
++		}
++		w.WriteHeader(status)
++		_, _ = w.Write([]byte(body))
++	}))
++	t.Cleanup(srv.Close)
++	return srv
++}
++
++// 策略拉取成功：全局版本号与各请求头构造器全部改成 latest_version，不再用写死常量。
++func TestVersionPolicyUpdatesClientVersion(t *testing.T) {
++	resetVersionPolicyForTest()
++	t.Cleanup(resetVersionPolicyForTest)
++
++	srv := policyServer(t, `{"code":0,"message":"success","data":{"platform":"windows","arch":"x64","channel":"stable","current_version":"1.3.7","normalized_current_version":"1.3.7","min_supported_version":"1.2.9","latest_version":"1.4.0","need_upgrade":true,"force_upgrade":false}}`, http.StatusOK)
++	c := newAPIClient(srv.URL, 5*time.Second)
++	pol, err := c.fetchVersionPolicy(context.Background())
++	if err != nil {
++		t.Fatalf("fetchVersionPolicy err = %v", err)
++	}
++	if pol.LatestVersion != "1.4.0" || !pol.NeedUpgrade || pol.ForceUpgrade {
++		t.Fatalf("policy = %+v, want latest 1.4.0 need_upgrade force_upgrade=false", pol)
++	}
++	if got := currentClientVersion(); got != "1.4.0" {
++		t.Fatalf("currentClientVersion = %q, want 1.4.0", got)
++	}
++	if got := currentClientVersionV(); got != "v1.4.0" {
++		t.Fatalf("currentClientVersionV = %q, want v1.4.0", got)
++	}
++	if got := c.rendererHeaders("")["X-Client-Version"]; got != "1.4.0" {
++		t.Fatalf("rendererHeaders X-Client-Version = %q, want 1.4.0", got)
++	}
++	if got := c.rendererVersionWithV(); got != "v1.4.0" {
++		t.Fatalf("rendererVersionWithV = %q, want v1.4.0", got)
++	}
++	if got := deviceHeaders("dev-1")["X-Client-Version"]; got != "1.4.0" {
++		t.Fatalf("deviceHeaders X-Client-Version = %q, want 1.4.0", got)
++	}
++	if got := clientHeaders("https://xiaohuanxiong.com", "personal", "10.0.0.26100")["x-client-version"]; got != "v1.4.0" {
++		t.Fatalf("clientHeaders x-client-version = %q, want v1.4.0", got)
++	}
++}
++
++// 响应形状不对（缺字段/类型错/非成功码）必须报错且保持常量回退，不能被坏数据带偏。
++func TestVersionPolicyInvalidKeepsFallback(t *testing.T) {
++	cases := map[string]string{
++		"missing_latest":   `{"code":0,"data":{"platform":"windows","arch":"x64","channel":"stable","min_supported_version":"1.2.9","need_upgrade":false,"force_upgrade":false}}`,
++		"wrong_platform":   `{"code":0,"data":{"platform":"linux","arch":"x64","channel":"stable","min_supported_version":"1.2.9","latest_version":"1.4.0","need_upgrade":false,"force_upgrade":false}}`,
++		"need_upgrade_str": `{"code":0,"data":{"platform":"windows","arch":"x64","channel":"stable","min_supported_version":"1.2.9","latest_version":"1.4.0","need_upgrade":"false","force_upgrade":false}}`,
++		"bad_semver":       `{"code":0,"data":{"platform":"windows","arch":"x64","channel":"stable","min_supported_version":"1.2.9","latest_version":"1.4","need_upgrade":false,"force_upgrade":false}}`,
++	}
++	for name, body := range cases {
++		t.Run(name, func(t *testing.T) {
++			resetVersionPolicyForTest()
++			t.Cleanup(resetVersionPolicyForTest)
++			srv := policyServer(t, body, http.StatusOK)
++			c := newAPIClient(srv.URL, 5*time.Second)
++			if _, err := c.fetchVersionPolicy(context.Background()); err == nil {
++				t.Fatalf("fetchVersionPolicy err = nil, want validation error")
++			}
++			if got := currentClientVersion(); got != clientVersion {
++				t.Fatalf("currentClientVersion = %q, want fallback %q", got, clientVersion)
++			}
++		})
++	}
++}
++
++// 已成功拿到新版本后，后续拉取失败不能把版本回退成常量，也不能改掉旧值。
++func TestVersionPolicyFailureKeepsLastSuccess(t *testing.T) {
++	resetVersionPolicyForTest()
++	t.Cleanup(resetVersionPolicyForTest)
++
++	ok := policyServer(t, `{"code":0,"data":{"platform":"windows","arch":"x64","channel":"stable","min_supported_version":"1.2.9","latest_version":"1.4.1","need_upgrade":true,"force_upgrade":false}}`, http.StatusOK)
++	if _, err := newAPIClient(ok.URL, 5*time.Second).fetchVersionPolicy(context.Background()); err != nil {
++		t.Fatalf("seed fetch err = %v", err)
++	}
++	bad := policyServer(t, `{"code":500,"message":"boom"}`, http.StatusInternalServerError)
++	if _, err := newAPIClient(bad.URL, 5*time.Second).fetchVersionPolicy(context.Background()); err == nil {
++		t.Fatalf("fetchVersionPolicy err = nil, want upstream error")
++	}
++	if got := currentClientVersion(); got != "1.4.1" {
++		t.Fatalf("currentClientVersion = %q, want kept 1.4.1", got)
++	}
++}
++
++// 后台策略只影响默认值；配置里显式定制的版本号必须优先。
++func TestExplicitRendererVersionOverridesPolicy(t *testing.T) {
++	resetVersionPolicyForTest()
++	t.Cleanup(resetVersionPolicyForTest)
++
++	srv := policyServer(t, `{"code":0,"data":{"platform":"windows","arch":"x64","channel":"stable","min_supported_version":"1.2.9","latest_version":"1.4.0","need_upgrade":true,"force_upgrade":false}}`, http.StatusOK)
++	c := newAPIClient(srv.URL, 5*time.Second)
++	if _, err := c.fetchVersionPolicy(context.Background()); err != nil {
++		t.Fatalf("fetchVersionPolicy err = %v", err)
++	}
++	c.applyConfig(Config{RendererPlatform: clientPlatform, RendererClientVersion: "9.9.9"})
++	if got := c.rendererHeaders("")["X-Client-Version"]; got != "9.9.9" {
++		t.Fatalf("rendererHeaders X-Client-Version = %q, want explicit 9.9.9", got)
++	}
++	if got := c.rendererVersionWithV(); got != "v9.9.9" {
++		t.Fatalf("rendererVersionWithV = %q, want v9.9.9", got)
++	}
++}
++
++// 非官方域名（本地上游/测试）不触发后台版本策略请求。
++func TestRefreshVersionPolicySkipsNonOfficialOrigin(t *testing.T) {
++	resetVersionPolicyForTest()
++	t.Cleanup(resetVersionPolicyForTest)
++
++	srv := policyServer(t, `{"code":0,"data":{}}`, http.StatusOK)
++	p := &Provider{api: newAPIClient(srv.URL, 5*time.Second)}
++	p.refreshVersionPolicyIfDue(context.Background())
++	if got := currentClientVersion(); got != clientVersion {
++		t.Fatalf("currentClientVersion = %q, want untouched fallback %q", got, clientVersion)
++	}
++}
+-- 
+2.55.0.windows.3
+

@@ -79,9 +79,9 @@ func defaultConfig() Config {
 		CatalogRefreshTime:     "10:00",
 		CreditRefreshTimes:     "10:00",
 		TokenRefreshTimes:      "09:00,21:00",
-		AccountStaggerSeconds:  30,
-		AccountJitterSeconds:   90,
-		ScheduleJitterMinutes:  60,
+		AccountStaggerSeconds:  5,
+		AccountJitterSeconds:   5,
+		ScheduleJitterMinutes:  10,
 		QuietDefaultsV2:        true,
 	}
 	if v := strings.TrimSpace(os.Getenv("XHX_ORIGIN")); v != "" {
@@ -97,7 +97,7 @@ func normalizeConfig(cfg Config) Config {
 		PreferExpiring: true, MinCredits: 0, CreditShare: 0, DeviceHeartbeat: false,
 		HeartbeatInterval: 60, RuntimeHeartbeat: false, CatalogRefreshHours: 24, CatalogRefreshTime: "10:00",
 		CreditRefreshTimes: "10:00",
-		TokenRefreshTimes:  "09:00,21:00", AccountStaggerSeconds: 30, AccountJitterSeconds: 90, ScheduleJitterMinutes: 60,
+		TokenRefreshTimes:  "09:00,21:00", AccountStaggerSeconds: 5, AccountJitterSeconds: 5, ScheduleJitterMinutes: 10,
 		RendererPlatform: clientPlatform, RendererClientVersion: clientVersion, RendererLanguage: "",
 		AccountRequestsPerHour: defaultAccountRequestsPerHour,
 	}

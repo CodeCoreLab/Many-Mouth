@@ -40,7 +40,8 @@ var persistedSettingKeys = []string{
 	"account_jitter_seconds", "schedule_jitter_minutes", "token_refresh_margin_hours", "keepalive_time",
 	"credit_refresh_times", "catalog_refresh_time", "ide_version", "ide_version_code",
 	"account_rotation_idle_seconds", "conversation_affinity_ttl", "native_history_ttl",
-	"stream_heartbeat", "stream_heartbeat_failover", "stream_smooth",
+	"stream_heartbeat", "stream_heartbeat_failover", "stream_smooth", "native_available_tools",
+	"login_app_version", "native_app_version", "completion_version_code", "native_master_key",
 }
 
 var settingsAllowed = map[string]bool{
@@ -53,9 +54,10 @@ var settingsAllowed = map[string]bool{
 	"billing_scan_seconds": true, "model_catalog_ttl": true, "refresh_interval": true,
 	"reasoning_as_content": true, "reasoning_mapping": true,
 	"models_list_ide": true, "models_list_solo": true, "models_list_agent": true, "models_merge_channels": true,
-	"native_v5":           true,
-	"native_continuation": true,
-	"auto_update":         true, "auto_update_scope": true, "prewarm_catalogs": true,
+	"native_v5":              true,
+	"native_continuation":    true,
+	"native_available_tools": true,
+	"auto_update":            true, "auto_update_scope": true, "prewarm_catalogs": true,
 	"max_request_bytes": true, "tool_result_max_chars": true,
 	"history_max_chars": true, "history_max_messages": true,
 	"model_gateway": true, "auth_host": true,
@@ -65,6 +67,8 @@ var settingsAllowed = map[string]bool{
 	"catalog_refresh_time": true, "ide_version": true, "ide_version_code": true,
 	"account_rotation_idle_seconds": true, "conversation_affinity_ttl": true, "native_history_ttl": true,
 	"stream_heartbeat": true, "stream_heartbeat_failover": true, "stream_smooth": true,
+	"login_app_version": true, "native_app_version": true, "completion_version_code": true,
+	"native_master_key": true,
 }
 
 var settingsIntKeys = map[string]bool{
@@ -92,6 +96,7 @@ var settingsPersistKeys = map[string]bool{
 	"account_failover_limit": true, "min_account_credits": true, "prefer_expiring_credits": true,
 	"token_refresh_enabled": true, "native_interval": true,
 	"native_retries": true, "account_rotation_credit_share": true, "first_token_timeout": true,
+	"native_available_tools": true,
 	"billing_window_seconds": true, "billing_scan_seconds": true, "model_catalog_ttl": true,
 	"refresh_interval": true, "reasoning_as_content": true, "reasoning_mapping": true,
 	"prewarm_catalogs":  true,
@@ -104,6 +109,8 @@ var settingsPersistKeys = map[string]bool{
 	"catalog_refresh_time":          true,
 	"account_rotation_idle_seconds": true, "conversation_affinity_ttl": true, "native_history_ttl": true,
 	"stream_heartbeat": true, "stream_heartbeat_failover": true, "stream_smooth": true,
+	"login_app_version": true, "native_app_version": true, "completion_version_code": true,
+	"native_master_key": true,
 }
 
 var settingsPersistMap = map[string]string{
@@ -180,10 +187,12 @@ func (a *Admin) settingsPayload() map[string]any {
 	return map[string]any{
 		"upstream_mode": "ide", "upstream_base_url": cfg.ModelGateway, "upstream_timeout": 600, "upstream_connect_timeout": 30,
 		"ide_version": cfg.IDEVersion, "ide_version_code": cfg.IDEVersionCode,
+		"completion_version_code": cfg.CompletionVersionCode, "login_app_version": cfg.LoginAppVersion,
+		"native_app_version": cfg.NativeAppVersion, "native_master_key": masked(cfg.NativeMasterKey),
 		"catalog_function":     "chat_v3",
 		"allow_unknown_models": false, "native_tools": true, "native_v5": cfg.NativeV5,
-		"native_continuation": cfg.NativeContinuation,
-		"auto_update":         cfg.AutoUpdate, "auto_update_scope": cfg.AutoUpdateScope,
+		"native_continuation": cfg.NativeContinuation, "native_available_tools": cfg.NativeAvailableTools,
+		"auto_update": cfg.AutoUpdate, "auto_update_scope": cfg.AutoUpdateScope,
 		"send_max_tokens": false, "send_reasoning_effort": true, "sse_heartbeat": 0,
 		"model_cache_ttl": cfg.ModelCatalogTTL, "default_concurrency": cfg.DefaultConcurrency,
 		"account_max_concurrency": cfg.DefaultConcurrency, "account_cooldown_seconds": cfg.AccountCooldown,
@@ -238,8 +247,8 @@ func (a *Admin) settingsResponse(r *http.Request) map[string]any {
 			maxSchema = n
 		}
 	}
-	nativeMaster := ""
-	if strings.TrimSpace(os.Getenv("TRAE_MOUTH_NATIVE_MASTER_KEY")) != "" {
+	nativeMaster := masked(cfg.NativeMasterKey)
+	if nativeMaster == "" && strings.TrimSpace(os.Getenv("TRAE_MOUTH_NATIVE_MASTER_KEY")) != "" {
 		nativeMaster = "***"
 	}
 	bridgeTransport := strings.TrimSpace(os.Getenv("TRAE_BRIDGE_TRANSPORT"))
@@ -285,7 +294,8 @@ func (a *Admin) settingsResponse(r *http.Request) map[string]any {
 		"reasoning_as_content": cfg.ReasoningAsContent, "reasoning_mapping": cfg.ReasoningMapping,
 		"strict_tool_args": true,
 		"native_tools":     true, "native_v5": cfg.NativeV5, "native_continuation": cfg.NativeContinuation,
-		"auto_update_scope": cfg.AutoUpdateScope, "prewarm_catalogs": cfg.PrewarmCatalogs,
+		"native_available_tools": cfg.NativeAvailableTools,
+		"auto_update_scope":      cfg.AutoUpdateScope, "prewarm_catalogs": cfg.PrewarmCatalogs,
 		"max_request_bytes":     cfg.MaxRequestBytes,
 		"tool_result_max_chars": cfg.ToolResultMaxChars, "history_max_chars": cfg.HistoryMaxChars,
 		"history_max_messages": cfg.HistoryMaxMessages,
@@ -308,7 +318,8 @@ func (a *Admin) settingsResponse(r *http.Request) map[string]any {
 		"account_rotation_credit_share": cfg.AccountRotationCreditShare,
 		"trae_web_origin":               cfg.TraeWebOrigin,
 		"usage_api_host":                cfg.UsageAPIHost, "login_app_version": cfg.LoginAppVersion,
-		"native_app_version": cfg.NativeAppVersion, "public_base_url": cfg.PublicBaseURL,
+		"completion_version_code": cfg.CompletionVersionCode,
+		"native_app_version":      cfg.NativeAppVersion, "public_base_url": cfg.PublicBaseURL,
 		"cookie_secure": cfg.CookieSecure, "trust_proxy": cfg.TrustProxy,
 		"disable_self_update": cfg.DisableSelfUpdate, "log_level": cfg.LogLevel,
 		"admin_username": cfg.AdminUsername, "admin_password": masked(cfg.AdminPassword),
@@ -744,6 +755,30 @@ func (a *Admin) applySettingValue(key string, value any, sideEffects bool) (any,
 	case "prewarm_catalogs":
 		cfg.PrewarmCatalogs = asBool(value)
 		return cfg.PrewarmCatalogs, nil
+	case "native_available_tools":
+		var raw string
+		switch v := value.(type) {
+		case nil:
+			raw = ""
+		case string:
+			raw = v
+		case []string:
+			raw = strings.Join(v, ",")
+		case []any:
+			parts := make([]string, 0, len(v))
+			for _, item := range v {
+				s, ok := item.(string)
+				if !ok {
+					return value, errors.New("native_available_tools 数组元素需为字符串")
+				}
+				parts = append(parts, s)
+			}
+			raw = strings.Join(parts, ",")
+		default:
+			return value, errors.New("native_available_tools 需为字符串或字符串数组")
+		}
+		cfg.NativeAvailableTools = config.FormatToolNameList(config.ParseToolNameList(raw))
+		return cfg.NativeAvailableTools, nil
 	case "model_gateway":
 		cfg.ModelGateway = strings.TrimRight(asString(value), "/")
 		return cfg.ModelGateway, nil
@@ -845,6 +880,33 @@ func (a *Admin) applySettingValue(key string, value any, sideEffects bool) (any,
 		}
 		cfg.IDEVersion = text
 		return text, nil
+	case "login_app_version", "native_app_version":
+		text := strings.TrimSpace(asString(value))
+		if text != "" && !versionRe.MatchString(text) {
+			return value, errors.New(key + " 版本号需写成 3.4.46 这种格式")
+		}
+		if key == "login_app_version" {
+			cfg.LoginAppVersion = text
+		} else {
+			cfg.NativeAppVersion = text
+		}
+		return text, nil
+	case "completion_version_code":
+		text := strings.TrimSpace(asString(value))
+		for _, ch := range text {
+			if ch < '0' || ch > '9' {
+				return value, errors.New("completion_version_code 版本码只能填数字；留空回退默认版本码")
+			}
+		}
+		cfg.CompletionVersionCode = text
+		return text, nil
+	case "native_master_key":
+		text := strings.TrimSpace(asString(value))
+		if text != "" && !config.ValidNativeMasterKey(text) {
+			return value, errors.New("native_master_key 需为 64 位 hex 或 32 字节 base64 密钥")
+		}
+		cfg.NativeMasterKey = text
+		return cfg.NativeMasterKey, nil
 	case "ide_version_code":
 		text := strings.TrimSpace(asString(value))
 		if text != "" {

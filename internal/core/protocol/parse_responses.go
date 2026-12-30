@@ -169,12 +169,21 @@ func parseResponsesInputItems(input []byte) ([]json.RawMessage, error) {
 
 func appendResponsesItems(messages []model.Message, items []json.RawMessage) []model.Message {
 	calls := make([]model.ToolCall, 0)
-	flushCalls := func() {
+	var outputs []model.Message
+	var after []model.Message
+	// 同一批工具调用与结果之间若夹了 user/assistant 文本消息，先保证 assistant(tool_calls) 后紧跟其 tool 结果，
+	// 把夹带的文本移到工具组之后输出：既不破坏上游 Chat 配对邻接，也不会让插话凭空消失。
+	flushGroup := func() {
 		if len(calls) > 0 {
 			messages = append(messages, model.Message{Role: model.RoleAssistant, ToolCalls: calls})
-			calls = nil
 		}
+		messages = append(messages, outputs...)
+		messages = append(messages, after...)
+		calls = nil
+		outputs = nil
+		after = nil
 	}
+	hasGroup := func() bool { return len(calls) > 0 || len(outputs) > 0 }
 	for _, rawItem := range items {
 		t := bytes.TrimSpace(rawItem)
 		if len(t) == 0 || t[0] != '{' {
@@ -205,6 +214,9 @@ func appendResponsesItems(messages []model.Message, items []json.RawMessage) []m
 			if callID == "" {
 				callID = item.ID
 			}
+			if len(outputs) > 0 {
+				flushGroup()
+			}
 			calls = append(calls, model.ToolCall{
 				ID:   callID,
 				Type: "function",
@@ -214,17 +226,24 @@ func appendResponsesItems(messages []model.Message, items []json.RawMessage) []m
 				},
 			})
 		case "function_call_output", "custom_tool_call_output", "local_shell_call_output":
-			flushCalls()
-			messages = append(messages, model.Message{
+			var content []model.ContentPart
+			if ot := bytes.TrimSpace(item.Output); len(ot) > 0 && ot[0] == '[' {
+				if parts, ok := parseResponsesContent(item.Output, "user"); ok {
+					content = parts
+				}
+			}
+			if len(content) == 0 {
+				content = []model.ContentPart{{Type: "text", Text: responsesOutputText(item.Output)}}
+			}
+			outputs = append(outputs, model.Message{
 				Role:       model.RoleTool,
 				ToolCallID: item.CallID,
-				Content:    []model.ContentPart{{Type: "text", Text: responsesOutputText(item.Output)}},
+				Content:    content,
 			})
 		case "", "message":
 			if item.Role == "" {
 				continue
 			}
-			flushCalls()
 			role := strings.ToLower(strings.TrimSpace(item.Role))
 			if role == "developer" {
 				role = "system"
@@ -233,12 +252,17 @@ func appendResponsesItems(messages []model.Message, items []json.RawMessage) []m
 			if !ok {
 				continue
 			}
-			messages = append(messages, model.Message{Role: model.Role(role), Content: parts})
+			msg := model.Message{Role: model.Role(role), Content: parts}
+			if hasGroup() {
+				after = append(after, msg)
+			} else {
+				messages = append(messages, msg)
+			}
 		default:
 			// reasoning、item_reference 等条目直接忽略。
 		}
 	}
-	flushCalls()
+	flushGroup()
 	return messages
 }
 
@@ -405,6 +429,7 @@ func parseResponsesTool(raw json.RawMessage) (model.Tool, bool) {
 		Format      *struct {
 			Definition string `json:"definition"`
 		} `json:"format"`
+		Strict *bool `json:"strict"`
 	}
 	if err := json.Unmarshal(t, &wire); err != nil {
 		return model.Tool{}, false
@@ -442,6 +467,7 @@ func parseResponsesTool(raw json.RawMessage) (model.Tool, bool) {
 				Name:        name,
 				Description: wire.Description,
 				Parameters:  append(json.RawMessage(nil), params...),
+				Strict:      wire.Strict,
 			},
 		}, true
 	default:

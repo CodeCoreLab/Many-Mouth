@@ -295,18 +295,8 @@ func (e *responsesStreamEncoder) feedReasoning(text string) ([]byte, error) {
 }
 
 func mergeArguments(previous, fragment string) string {
-	if previous == "" {
-		return fragment
-	}
-	if strings.HasPrefix(fragment, previous) {
-		return fragment
-	}
-	if strings.HasPrefix(previous, fragment) {
-		return previous
-	}
-	if json.Valid([]byte(fragment)) {
-		return fragment
-	}
+	// 到达编码器的参数已经过 postProcessStream 归一化为增量分片，必须顺序拼接：
+	// 纯数字/true 等分片单独看也是合法 JSON，分片也可能是上一段的重复前缀（如嵌套对象的 "{"），不能据此覆盖或丢弃。
 	return previous + fragment
 }
 
@@ -341,13 +331,24 @@ func (e *responsesStreamEncoder) processArguments(item *responsesToolState, frag
 	previous := item.arguments
 	item.arguments = full
 	if item.custom {
-		text := customInputFromArguments(full)
-		if len(text) <= item.emittedInput {
+		var parsed map[string]any
+		if err := json.Unmarshal([]byte(full), &parsed); err != nil || parsed == nil {
+			// 包装 JSON 未收完整前先缓存，避免把半截 {"input":"... 包装串当 input 下发。
 			return nil, nil
 		}
-		delta := text[item.emittedInput:]
-		item.emittedInput = len(text)
+		text, _ := parsed["input"].(string)
+		if text == item.input {
+			return nil, nil
+		}
+		delta := text
+		if strings.HasPrefix(text, item.input) {
+			delta = text[len(item.input):]
+		}
+		if delta == "" {
+			return nil, nil
+		}
 		item.input = text
+		item.emittedInput = len(text)
 		return e.event("response.custom_tool_call_input.delta", map[string]any{
 			"item_id":      item.id,
 			"output_index": item.index,
@@ -466,6 +467,9 @@ func (e *responsesStreamEncoder) Encode(ev model.ChatEvent) ([]byte, error) {
 		}
 	case model.EventFinish:
 		e.finishReason = normalizeFinishReason(ev.FinishReason)
+		if ev.Truncated {
+			e.truncated = true
+		}
 	case model.EventTextDelta:
 		body, err = e.feedText(ev.Text)
 	case model.EventReasoningDelta:
@@ -579,11 +583,27 @@ func (e *responsesStreamEncoder) Finish() ([]byte, error) {
 				continue
 			}
 			if item.custom {
-				text := item.input
-				if text == "" && item.arguments != "" {
+				text := ""
+				if item.arguments != "" {
 					text = customInputFromArguments(item.arguments)
 				}
+				if item.input != text {
+					delta := text
+					if strings.HasPrefix(text, item.input) {
+						delta = text[len(item.input):]
+					}
+					if delta != "" {
+						d, derr := e.event("response.custom_tool_call_input.delta", map[string]any{
+							"item_id": item.id, "output_index": item.index, "delta": delta,
+						})
+						if derr != nil {
+							return nil, derr
+						}
+						out = append(out, d...)
+					}
+				}
 				item.input = text
+				item.emittedInput = len(text)
 				doneInput, err := e.event("response.custom_tool_call_input.done", map[string]any{
 					"item_id": item.id, "output_index": item.index, "input": text,
 				})
@@ -638,7 +658,7 @@ func (e *responsesStreamEncoder) Finish() ([]byte, error) {
 		}
 	}
 	reason := e.finishReason
-	if e.truncated && (reason == "" || reason == "stop") {
+	if e.truncated && (reason == "" || reason == "stop" || reason == "tool_calls") {
 		reason = "length"
 	}
 	if reason == "" {

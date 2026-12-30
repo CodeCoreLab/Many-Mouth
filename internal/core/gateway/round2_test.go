@@ -97,6 +97,40 @@ func TestInputFloorOnlyRaisesClientUsage(t *testing.T) {
 	}
 }
 
+func TestInputFloorSkippedOnContextPartial(t *testing.T) {
+	cfg := testConfig()
+	db := newTestDB(t)
+	reg := provider.NewRegistry()
+	mp := &mockProvider{id: "mock", order: []string{"a1"}}
+	mp.open = func(req *model.ChatRequest, acct *model.AccountRef) (model.ChatStream, error) {
+		return &mockStream{events: []model.ChatEvent{
+			{Type: model.EventTextDelta, Text: "ok"},
+			{Type: model.EventUsage, Usage: &model.Usage{PromptTokens: 1, CompletionTokens: 2, TotalTokens: 3}, ContextPartial: true},
+			{Type: model.EventFinish, FinishReason: "stop"},
+		}}, nil
+	}
+	_ = reg.Register(mp)
+	g := New(cfg, db, reg, nil)
+	mux := http.NewServeMux()
+	g.Routes(mux)
+	body := `{"model":"mock/test","messages":[{"role":"user","content":"hello"}]}`
+	req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer sk-static")
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var resp map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	usage := resp["usage"].(map[string]any)
+	if got := int(usage["prompt_tokens"].(float64)); got != 1 {
+		t.Fatalf("context partial should return real upstream prompt tokens, got %d", got)
+	}
+}
+
 func TestPostProcessStreamForwardsToolEventsImmediately(t *testing.T) {
 	req := &model.ChatRequest{
 		Model: "m", Stream: true,

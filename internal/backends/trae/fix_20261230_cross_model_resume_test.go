@@ -17,7 +17,7 @@ import (
 )
 
 // 切换模型后仍能续聊同一服务端会话：会话列表不再按 Model 过滤，
-// pickV3ResumeSession 只看同账号、无待回传、有 history ids、cont_sig 匹配。
+// pickV3ResumeSession 只看同账号、无待回传、有 history ids、cont_sig + chain_sig 匹配。
 func TestV3ResumeSessionAcceptsDifferentModel(t *testing.T) {
 	messages := []model.Message{
 		{Role: model.RoleUser, Content: []model.ContentPart{{Type: "text", Text: "q1"}}},
@@ -28,12 +28,19 @@ func TestV3ResumeSessionAcceptsDifferentModel(t *testing.T) {
 	session := &upstream.NativeSession{
 		ConversationKey: "conv-xm", ConversationID: "conv-xm-1", AccountID: "acct-1",
 		Protocol: "v3", Model: "ide-old-model", HistoryIDs: []string{"h1", "h2"}, ContSig: sig,
+		ChainSig:  historyChainSig(messages[:2]),
 		UpdatedAt: time.Now().Unix(),
 	}
-	if got := pickV3ResumeSession([]*upstream.NativeSession{session}, messages, "acct-1"); got != session {
+	picker := &Provider{cfg: &config.Config{NativeContinuation: true}}
+	got, release := picker.pickV3ResumeSession([]*upstream.NativeSession{session}, messages, "acct-1")
+	if got != session {
 		t.Fatalf("pickV3ResumeSession rejected session with different model: %+v", got)
 	}
-	if got := pickV3ResumeSession([]*upstream.NativeSession{session}, messages, "acct-other"); got != nil {
+	if release == nil {
+		t.Fatal("expected non-nil lease release")
+	}
+	release()
+	if got, _ := picker.pickV3ResumeSession([]*upstream.NativeSession{session}, messages, "acct-other"); got != nil {
 		t.Fatalf("pickV3ResumeSession must still require same account, got %+v", got)
 	}
 
@@ -41,6 +48,9 @@ func TestV3ResumeSessionAcceptsDifferentModel(t *testing.T) {
 	var mu sync.Mutex
 	var bodies []map[string]any
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if replyNativeState(w, r) {
+			return
+		}
 		body := decodeCapturedNativeBody(t, r)
 		mu.Lock()
 		idx := len(bodies)

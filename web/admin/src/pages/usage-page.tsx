@@ -21,8 +21,8 @@ import {
 } from "../lib/chart";
 import {
   ChartSwap,
+  fixedYAxisProps,
   morphXAxisProps,
-  niceTicks,
   useEntranceChart,
   useFadedValue,
   useMeasuredWidth,
@@ -34,7 +34,6 @@ import { cn } from "../lib/cn";
 import { formatNumber, formatTokenCount } from "../lib/format";
 import { PageHeader, SectionCard, StatCard } from "../components/patterns";
 import { Hint } from "../components/ui/hint";
-import { RollingNumber } from "../components/ui/rolling-number";
 import { SegmentedControl } from "../components/ui/segmented";
 import { Skeleton } from "../components/ui/skeleton";
 import {
@@ -185,6 +184,7 @@ const EMPTY_USAGE_ROWS: UsageRow[] = [];
 const EMPTY_PER_MINUTE: number[] = [];
 // 区间变形时参与插值的数值字段（requests 轴隐藏，但同样需要跟随变形）。
 const TREND_KEYS = ["tokens", "credits", "requests"] as const;
+const TREND_FIXED_AXIS_GROUPS = [["tokens"], ["credits"]] as const;
 
 
 const RequestRateCard = memo(function RequestRateCard({
@@ -227,7 +227,7 @@ const RequestRateCard = memo(function RequestRateCard({
           <p className="mt-1 text-xs text-muted">近 24 分钟每分钟请求数</p>
         </div>
         <p className="text-28 font-medium tabular-nums leading-8 text-ink">
-          <RollingNumber value={current} format={formatNumber} />
+          {formatNumber(current)}
           <span className="ml-1 text-13 font-normal text-muted">/ min</span>
         </p>
       </div>
@@ -272,28 +272,28 @@ const RequestRateCard = memo(function RequestRateCard({
         <div className="text-left">
           <p className="text-xs text-muted">今日均值</p>
           <p className="mt-0.5 text-13 font-medium tabular-nums text-ink">
-            <RollingNumber value={todayAvg} format={formatNumber} />
+            {formatNumber(todayAvg)}
             <span className="ml-0.5 text-xs font-normal text-muted">/min</span>
           </p>
         </div>
         <div className="text-center">
           <p className="text-xs text-muted">今日峰值</p>
           <p className="mt-0.5 text-13 font-medium tabular-nums text-ink">
-            <RollingNumber value={todayPeak} format={formatNumber} />
+            {formatNumber(todayPeak)}
             <span className="ml-0.5 text-xs font-normal text-muted">/min</span>
           </p>
         </div>
         <div className="text-center">
           <p className="text-xs text-muted">最大峰值</p>
           <p className="mt-0.5 text-13 font-medium tabular-nums text-ink">
-            <RollingNumber value={maxPeak} format={formatNumber} />
+            {formatNumber(maxPeak)}
             <span className="ml-0.5 text-xs font-normal text-muted">/min</span>
           </p>
         </div>
         <div className="text-right">
           <p className="text-xs text-muted">最小峰值</p>
           <p className="mt-0.5 text-13 font-medium tabular-nums text-ink">
-            <RollingNumber value={minPeak} format={formatNumber} />
+            {formatNumber(minPeak)}
             <span className="ml-0.5 text-xs font-normal text-muted">/min</span>
           </p>
         </div>
@@ -322,10 +322,6 @@ const BackendTrendChart = memo(function BackendTrendChart({
   themeColor: string;
 }) {
   const [wrapRef, width] = useMeasuredWidth<HTMLDivElement>();
-  const tokensDomain: [number, number] | undefined = tokensMax > 0 ? [0, tokensMax] : undefined;
-  const creditsDomain: [number, number] | undefined = creditsMax > 0 ? [0, creditsMax] : undefined;
-  const tokensTicks = tokensMax > 0 ? niceTicks(tokensMax) : undefined;
-  const creditsTicks = creditsMax > 0 ? niceTicks(creditsMax) : undefined;
   const labels = data.map((item) => item.label);
   const axisWidth = Math.max(0, width - 100);
   return (
@@ -351,8 +347,7 @@ const BackendTrendChart = memo(function BackendTrendChart({
             axisLine={false}
             tickFormatter={formatChartTokens}
             width={56}
-            domain={tokensDomain}
-            ticks={tokensTicks}
+            {...fixedYAxisProps(tokensMax)}
           />
           <YAxis
             yAxisId="credits"
@@ -361,8 +356,7 @@ const BackendTrendChart = memo(function BackendTrendChart({
             tickLine={false}
             axisLine={false}
             width={44}
-            domain={creditsDomain}
-            ticks={creditsTicks}
+            {...fixedYAxisProps(creditsMax)}
           />
           <YAxis yAxisId="requests" orientation="right" hide />
           <ChartTooltip
@@ -437,6 +431,8 @@ const BackendTrendSection = memo(function BackendTrendSection({
     query.isPlaceholderData,
     TREND_KEYS,
     "label",
+    800,
+    TREND_FIXED_AXIS_GROUPS,
   );
   const morphSeries = trendMorph.data;
   const animateTrend = useEntranceChart(
@@ -680,15 +676,9 @@ function TraeUsagePage() {
           <StatCard
             label="并发占用"
             value={
-              liveLoading ? (
-                "—"
-              ) : (
-                <>
-                  <RollingNumber value={live?.concurrency.active ?? 0} format={formatNumber} />
-                  {" / "}
-                  <RollingNumber value={live?.concurrency.limit ?? 0} format={formatNumber} />
-                </>
-              )
+              liveLoading
+                ? "—"
+                : `${formatNumber(live?.concurrency.active ?? 0)} / ${formatNumber(live?.concurrency.limit ?? 0)}`
             }
             hint={
               <span className="block leading-4">
@@ -704,16 +694,7 @@ function TraeUsagePage() {
           />
           <StatCard
             label="平均 Token/s"
-            value={
-              liveLoading ? (
-                "—"
-              ) : (
-                <RollingNumber
-                  value={live?.avg_tokens_per_second ?? 0}
-                  format={formatNumber}
-                />
-              )
-            }
+            value={liveLoading ? "—" : formatNumber(live?.avg_tokens_per_second ?? 0)}
             hint={
               <span className="block leading-4">
                 <span className="block">{PERIOD_LABEL[period]}平均输出速率</span>
@@ -728,13 +709,7 @@ function TraeUsagePage() {
           />
           <StatCard
             label="在途账号数"
-            value={
-              liveLoading ? (
-                "—"
-              ) : (
-                <RollingNumber value={live?.concurrency.accounts ?? 0} format={formatNumber} />
-              )
-            }
+            value={liveLoading ? "—" : formatNumber(live?.concurrency.accounts ?? 0)}
             hint={
               <span className="block leading-4">
                 <span className="block">处理请求中的账号</span>
@@ -749,13 +724,7 @@ function TraeUsagePage() {
           />
           <StatCard
             label="在途模型数"
-            value={
-              liveLoading ? (
-                "—"
-              ) : (
-                <RollingNumber value={live?.concurrency.models ?? 0} format={formatNumber} />
-              )
-            }
+            value={liveLoading ? "—" : formatNumber(live?.concurrency.models ?? 0)}
             hint={
               <span className="block leading-4">
                 <span className="block">调用中的模型</span>

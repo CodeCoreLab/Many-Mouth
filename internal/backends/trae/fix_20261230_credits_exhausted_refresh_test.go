@@ -37,7 +37,35 @@ func TestCreditsRefreshMarksActiveAccountExhausted(t *testing.T) {
 	assertAccountEvent(t, p, rec.ID, "credit_exhausted")
 }
 
-// 余额恢复后：处于「积分用尽」停用态（disabled + cooldown_until>0）的账号自动恢复为 active。
+// 余额只有一点（<= 500）时：处于「积分用尽」停用态的账号保持停用，不自动恢复。
+func TestCreditsRefreshKeepsExhaustedAccountUnderThreshold(t *testing.T) {
+	p := newTestProvider(t, nil, newTestDB(t))
+	ctx := context.Background()
+	rec := addTestAccount(t, p, "user-refresh-under-threshold", time.Now().Unix()+3600)
+	if err := p.accounts.MarkCreditsExhaustedIfZero(ctx, rec.ID, 0, testCreditCooldown); err != nil {
+		t.Fatalf("mark exhausted: %v", err)
+	}
+	for _, balance := range []float64{5, 500} {
+		if err := p.accounts.MarkCreditsExhaustedIfZero(ctx, rec.ID, balance, testCreditCooldown); err != nil {
+			t.Fatalf("MarkCreditsExhaustedIfZero(%v): %v", balance, err)
+		}
+		got, err := p.accounts.Get(ctx, rec.ID)
+		if err != nil || got == nil {
+			t.Fatalf("get account: %v", err)
+		}
+		if got.Status != account.StatusDisabled {
+			t.Fatalf("balance=%v status = %q, want %q", balance, got.Status, account.StatusDisabled)
+		}
+		if got.CooldownUntil <= 0 {
+			t.Fatalf("balance=%v cooldown_until = %d, want > 0", balance, got.CooldownUntil)
+		}
+	}
+	if events := accountEvents(t, p, rec.ID, "credit_restored"); len(events) != 0 {
+		t.Fatalf("under-threshold balance should not emit credit_restored, got %d events", len(events))
+	}
+}
+
+// 全局积分刷新余额大于 500：处于「积分用尽」停用态（disabled + cooldown_until>0）的账号自动恢复为 active。
 func TestCreditsRefreshRestoresExhaustedAccount(t *testing.T) {
 	p := newTestProvider(t, nil, newTestDB(t))
 	ctx := context.Background()
@@ -45,7 +73,7 @@ func TestCreditsRefreshRestoresExhaustedAccount(t *testing.T) {
 	if err := p.accounts.MarkCreditsExhaustedIfZero(ctx, rec.ID, 0, testCreditCooldown); err != nil {
 		t.Fatalf("mark exhausted: %v", err)
 	}
-	if err := p.accounts.MarkCreditsExhaustedIfZero(ctx, rec.ID, 5, testCreditCooldown); err != nil {
+	if err := p.accounts.MarkCreditsExhaustedIfZero(ctx, rec.ID, 501, testCreditCooldown); err != nil {
 		t.Fatalf("MarkCreditsExhaustedIfZero: %v", err)
 	}
 	got, err := p.accounts.Get(ctx, rec.ID)

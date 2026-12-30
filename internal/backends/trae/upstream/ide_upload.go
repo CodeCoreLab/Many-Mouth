@@ -302,7 +302,7 @@ func resourceUploadHeaders(ep Endpoints, token, userID string, device account.De
 	h["sec-fetch-mode"] = "no-cors"
 	h["sec-fetch-site"] = "none"
 	h["x-tt-trace-id"] = "00-" + randomHex(16) + "-" + randomHex(8) + "-01"
-	h["Referer"] = strings.TrimRight(DefaultModelGateway, "/") + path
+	h["Referer"] = refererForGateway(ep.ModelGateway, path)
 	delete(h, "X-Ide-Function")
 	delete(h, "X-Plugin-Channel")
 	delete(h, "request-traffic-type")
@@ -437,94 +437,43 @@ func UploadImage(ctx context.Context, ep Endpoints, token, userID string, device
 	})
 }
 
-// UploadUserImage 按官方用户发图链路调用 /api/ide/v1/report/multimodal，返回 ToB-... image_id。
-// 注意：与工具结果图片/媒体资源使用的 UploadImage（TOS store_uri）不同，用户消息 messages[].image_id 填这里返回的 ID。
-func UploadUserImage(ctx context.Context, ep Endpoints, token, userID string, device account.DeviceProfile, dataURL string, opts UploadOptions) string {
-	value := strings.TrimSpace(dataURL)
-	if strings.HasPrefix(value, "http://") || strings.HasPrefix(value, "https://") {
-		value = RemoteImageDataURL(ctx, opts.Client, value)
-		if value == "" {
-			return ""
-		}
-	}
-	mime, raw, ok := ParseDataURL(value)
-	if !ok || len(raw) == 0 {
-		return ""
-	}
-	digestSum := sha256.Sum256(raw)
-	digest := hex.EncodeToString(digestSum[:])
-	if cached := cacheGet(opts.AccountID, "user_image", digest); cached != "" {
-		return cached
+// CheckImageContent 调用官方 /api/ide/v1/check_content 对 TOS 图片做内容安检。
+// 只有 HTTP 200 且返回 {"pass":true} 才视为通过（文件名需为无点号格式，UploadImage 已按此命名）。
+func CheckImageContent(ctx context.Context, ep Endpoints, token, userID string, device account.DeviceProfile, storeURI string, client *http.Client) bool {
+	storeURI = strings.TrimSpace(storeURI)
+	if storeURI == "" {
+		return false
 	}
 	base := strings.TrimRight(ep.ModelGateway, "/")
 	if base == "" {
 		base = strings.TrimRight(DefaultModelGateway, "/")
 	}
-	width, height := ImageSize(raw)
-	if width <= 0 {
-		width = 1
-	}
-	if height <= 0 {
-		height = 1
-	}
-	ext := "png"
-	switch strings.ToLower(mime) {
-	case "image/jpeg":
-		ext = "jpg"
-	case "image/webp":
-		ext = "webp"
-	case "image/gif":
-		ext = "gif"
-	}
-	const base36 = "0123456789abcdefghijklmnopqrstuvwxyz"
-	var rnd [8]byte
-	_, _ = randRead(rnd[:])
-	randPart := make([]byte, len(rnd))
-	for i, b := range rnd {
-		randPart[i] = base36[int(b)%len(base36)]
-	}
-	imageID := "ToB-" + strings.TrimSpace(userID) + "_" + strconv.FormatInt(time.Now().UnixMilli(), 10) + "_" + string(randPart) +
-		"_" + ext + "_" + strconv.Itoa(width) + "_" + strconv.Itoa(height)
-	dispRaw, _ := json.Marshal(map[string]any{"image_id": imageID, "width": width, "height": height})
-	wireDataURL := "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(raw)
-	payload := map[string]any{
-		"raw_body":            wireDataURL,
-		"content_disposition": string(dispRaw),
-		"content_type":        "Multimodal_Image",
-	}
-	body, _ := json.Marshal(payload)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/api/ide/v1/report/multimodal", bytes.NewReader(body))
+	body, _ := json.Marshal(map[string]any{"uri": storeURI})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/api/ide/v1/check_content", bytes.NewReader(body))
 	if err != nil {
-		return ""
+		return false
 	}
-	headers := IDEHeaders(ep, token, userID, device, "chat_v3", "", "")
-	headers["Content-Type"] = "application/json"
-	for k, v := range headers {
+	for k, v := range resourceUploadHeaders(ep, token, userID, device, "/api/ide/v1/check_content") {
 		req.Header.Set(k, v)
 	}
-	client := opts.Client
 	if client == nil {
-		client = egress.NewHTTPClient(120 * time.Second)
+		client = egress.NewHTTPClient(30 * time.Second)
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return ""
+		return false
 	}
-	data, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	resp.Body.Close()
+	defer resp.Body.Close()
+	data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode >= http.StatusBadRequest {
-		return ""
+		return false
 	}
 	var parsed map[string]any
-	if json.Unmarshal(data, &parsed) == nil && parsed != nil {
-		if c, exists := parsed["code"]; exists && c != nil {
-			if n, ok := toInt(c); !ok || n != 0 {
-				return ""
-			}
-		}
+	if json.Unmarshal(data, &parsed) != nil {
+		return false
 	}
-	cachePut(opts.AccountID, "user_image", digest, imageID)
-	return imageID
+	pass, ok := parsed["pass"].(bool)
+	return ok && pass
 }
 
 // UploadVideo 上传参考视频并返回上游引用编号。

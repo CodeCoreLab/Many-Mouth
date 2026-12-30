@@ -14,9 +14,13 @@ import (
 func TestExchangeRefreshTokenNativeUsesOldAccessTokenHeader(t *testing.T) {
 	device := BuildDevice("3.4.42", "3.4.42", "20250325", "web-t2", "83DG")
 	var gotHeader string
+	var gotUA, gotAppVersion, gotNeptune string
 	var gotBody map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotHeader = r.Header.Get("x-cloudide-token")
+		gotUA = r.Header.Get("User-Agent")
+		gotAppVersion = r.Header.Get("app-version")
+		gotNeptune = r.Header.Get("x-neptune")
 		raw, _ := io.ReadAll(r.Body)
 		_ = json.Unmarshal(raw, &gotBody)
 		w.Header().Set("Content-Type", "application/json")
@@ -36,6 +40,9 @@ func TestExchangeRefreshTokenNativeUsesOldAccessTokenHeader(t *testing.T) {
 	}
 	if gotBody["RefreshToken"] != "refresh-1" {
 		t.Fatalf("body RefreshToken = %#v, want refresh-1", gotBody["RefreshToken"])
+	}
+	if gotUA != "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) TraeCN/1.107.1 Chrome/142.0.7444.235 Electron/39.2.7 Safari/537.36" || gotAppVersion != "3.4.42" || gotNeptune != "-11|50:51:59:00:09" {
+		t.Fatalf("native refresh headers UA=%q app-version=%q x-neptune=%q", gotUA, gotAppVersion, gotNeptune)
 	}
 	if res.Endpoint != "native" || res.Token != "access-new" {
 		t.Fatalf("result = %+v", res)

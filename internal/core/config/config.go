@@ -48,6 +48,11 @@ type Config struct {
 
 	NativeTools bool
 	NativeV5    bool
+	// NativeAvailableTools 自定义写入上游 available_tool_list 的基础名单（逗号分隔或 JSON 数组字符串）；
+	// 留空时依次回退环境变量 TRAE_MOUTH_NATIVE_AVAILABLE_TOOLS 与代码默认冷门名单。
+	NativeAvailableTools string
+	// NativeMasterKey 自定义原生请求体加密主密钥；优先级：设置项 > env > boot-config > 内置默认值。
+	NativeMasterKey string
 	// NativeContinuation 控制系统服务端续聊（V3/V5 跨用户轮复用服务端 history，设置项 native_continuation）。
 	NativeContinuation bool
 
@@ -195,31 +200,31 @@ func Load(root string) (*Config, error) {
 	trae := DefaultTraeProfile()
 
 	return &Config{
-		Root:                         base,
-		DataDir:                      dataDir,
-		DBPath:                       dbPath,
-		MasterKey:                    masterKey,
-		AdminUsername:                env("TRAE_MOUTH_ADMIN_USERNAME", "admin"),
-		AdminPassword:                env("TRAE_MOUTH_ADMIN_PASSWORD", ""),
-		Host:                         env("TRAE_MOUTH_HOST", "127.0.0.1"),
-		Port:                         envInt("TRAE_MOUTH_PORT", 18792),
-		Workers:                      workers,
-		SessionTTL:                   envInt("TRAE_MOUTH_SESSION_TTL", 7*SecondsPerDay),
-		ImportCodeTTL:                envInt("TRAE_MOUTH_IMPORT_CODE_TTL", 600),
-		APIKey:                       env("TRAE_MOUTH_API_KEY", ""),
-		DefaultConcurrency:           envInt("TRAE_MOUTH_DEFAULT_CONCURRENCY", 3),
-		ModelCatalogTTL:              envInt("TRAE_MOUTH_MODEL_CATALOG_TTL", SecondsPerDay),
-		AllowLocalImport:             EnvBool("TRAE_MOUTH_ALLOW_LOCAL_IMPORT", true),
-		AllowLocalNoAuth:             EnvBool("TRAE_MOUTH_ALLOW_LOCAL_NO_AUTH", false),
-		TrustProxy:                   EnvBool("TRAE_MOUTH_TRUST_PROXY", false),
-		CookieSecure:                 envTristate("TRAE_MOUTH_COOKIE_SECURE", "auto"),
-		PublicBaseURL:                strings.TrimRight(env("TRAE_MOUTH_PUBLIC_BASE_URL", ""), "/"),
-		LogLevel:                     strings.ToUpper(env("TRAE_MOUTH_LOG_LEVEL", "INFO")),
-		ModelsListIDE:                EnvBool("TRAE_MOUTH_MODELS_IDE", true),
-		ModelsListSolo:               EnvBool("TRAE_MOUTH_MODELS_SOLO", true),
-		ModelsListAgent:              EnvBool("TRAE_MOUTH_MODELS_AGENT", false),
-		ModelsMergeChannels:          EnvBool("TRAE_MOUTH_MODELS_MERGE_CHANNELS", false),
-		NativeTools:                  true,
+		Root:                base,
+		DataDir:             dataDir,
+		DBPath:              dbPath,
+		MasterKey:           masterKey,
+		AdminUsername:       env("TRAE_MOUTH_ADMIN_USERNAME", "admin"),
+		AdminPassword:       env("TRAE_MOUTH_ADMIN_PASSWORD", ""),
+		Host:                env("TRAE_MOUTH_HOST", "127.0.0.1"),
+		Port:                envInt("TRAE_MOUTH_PORT", 18792),
+		Workers:             workers,
+		SessionTTL:          envInt("TRAE_MOUTH_SESSION_TTL", 7*SecondsPerDay),
+		ImportCodeTTL:       envInt("TRAE_MOUTH_IMPORT_CODE_TTL", 600),
+		APIKey:              env("TRAE_MOUTH_API_KEY", ""),
+		DefaultConcurrency:  envInt("TRAE_MOUTH_DEFAULT_CONCURRENCY", 3),
+		ModelCatalogTTL:     envInt("TRAE_MOUTH_MODEL_CATALOG_TTL", SecondsPerDay),
+		AllowLocalImport:    EnvBool("TRAE_MOUTH_ALLOW_LOCAL_IMPORT", true),
+		AllowLocalNoAuth:    EnvBool("TRAE_MOUTH_ALLOW_LOCAL_NO_AUTH", false),
+		TrustProxy:          EnvBool("TRAE_MOUTH_TRUST_PROXY", false),
+		CookieSecure:        envTristate("TRAE_MOUTH_COOKIE_SECURE", "auto"),
+		PublicBaseURL:       strings.TrimRight(env("TRAE_MOUTH_PUBLIC_BASE_URL", ""), "/"),
+		LogLevel:            strings.ToUpper(env("TRAE_MOUTH_LOG_LEVEL", "INFO")),
+		ModelsListIDE:       EnvBool("TRAE_MOUTH_MODELS_IDE", true),
+		ModelsListSolo:      EnvBool("TRAE_MOUTH_MODELS_SOLO", true),
+		ModelsListAgent:     EnvBool("TRAE_MOUTH_MODELS_AGENT", false),
+		ModelsMergeChannels: EnvBool("TRAE_MOUTH_MODELS_MERGE_CHANNELS", false),
+		NativeTools:         true,
 		// V5 上游通道默认关闭（通道不稳定）；需要时用 TRAE_MOUTH_NATIVE_V5=1 或后台开关显式开启
 		NativeV5:                     EnvBool("TRAE_MOUTH_NATIVE_V5", false),
 		NativeContinuation:           EnvBool("TRAE_MOUTH_NATIVE_CONTINUATION", true),
@@ -263,9 +268,9 @@ func Load(root string) (*Config, error) {
 		CheckinAuto:                false,
 		CheckinAutoTime:            "09:00,21:00",
 		CheckinUngrouped:           true,
-		AccountStaggerSeconds:      30,
-		AccountJitterSeconds:       90,
-		ScheduleJitterMinutes:      60,
+		AccountStaggerSeconds:      5,
+		AccountJitterSeconds:       5,
+		ScheduleJitterMinutes:      10,
 		TokenRefreshMarginHours:    24,
 		KeepaliveTime:              "10:30",
 		CreditRefreshTimes:         "08:30,14:30,20:30",
@@ -282,6 +287,7 @@ func Load(root string) (*Config, error) {
 		IDEVersion:            env("TRAE_IDE_VERSION", trae.IDEVersion),
 		IDEVersionCode:        env("TRAE_IDE_VERSION_CODE", trae.IDEVersionCode),
 		CompletionVersionCode: env("TRAE_COMPLETION_VERSION_CODE", trae.CompletionVersionCode),
+		NativeMasterKey:       env("TRAE_MOUTH_NATIVE_MASTER_KEY", ""),
 	}, nil
 }
 

@@ -105,6 +105,7 @@ type AccountMaintenance struct {
 	running  map[string]bool
 	manual   map[string]bool
 	progress map[string]int
+	current  map[string]string
 }
 
 func NewAccountMaintenance(cfg *config.Config, db *store.DB, accounts *account.Store, refresher *account.Refresher, client *http.Client) *AccountMaintenance {
@@ -114,7 +115,7 @@ func NewAccountMaintenance(cfg *config.Config, db *store.DB, accounts *account.S
 	return &AccountMaintenance{
 		Config: cfg, DB: db, Accounts: accounts, Refresher: refresher, HTTPClient: client,
 		Shared:  cfg != nil && cfg.Workers > 1,
-		running: map[string]bool{}, manual: map[string]bool{}, progress: map[string]int{},
+		running: map[string]bool{}, manual: map[string]bool{}, progress: map[string]int{}, current: map[string]string{},
 	}
 }
 
@@ -124,6 +125,16 @@ func (m *AccountMaintenance) setProgress(job string, done int) {
 		m.progress = map[string]int{}
 	}
 	m.progress[job] = done
+	m.mu.Unlock()
+}
+
+// setCurrent 记录任务当前正在处理的账号，供前端按账号显示刷新状态。
+func (m *AccountMaintenance) setCurrent(job, accountID string) {
+	m.mu.Lock()
+	if m.current == nil {
+		m.current = map[string]string{}
+	}
+	m.current[job] = accountID
 	m.mu.Unlock()
 }
 
@@ -432,6 +443,7 @@ func (m *AccountMaintenance) Run(ctx context.Context, job, trigger string, only 
 		m.mu.Lock()
 		delete(m.running, job)
 		delete(m.progress, job)
+		delete(m.current, job)
 		m.mu.Unlock()
 	}()
 	started := time.Now().Unix()
@@ -470,6 +482,7 @@ func (m *AccountMaintenance) Run(ctx context.Context, job, trigger string, only 
 			}
 		}
 		previous = true
+		m.setCurrent(job, rec.ID)
 		status := "ok"
 		var details []string
 		for _, action := range actions {
@@ -479,6 +492,9 @@ func (m *AccountMaintenance) Run(ctx context.Context, job, trigger string, only 
 				details = append(details, detail)
 			}
 		}
+		// 该账号处理完立刻清掉当前账号标记，避免错峰等待期间它一直显示刷新中、
+		// 新余额要等到轮到下一个账号才显示出来。
+		m.setCurrent(job, "")
 		items = append(items, m.item(rec, status, strings.Join(details, "；")))
 	}
 	okCount, failCount, skipCount := 0, 0, 0
@@ -635,8 +651,8 @@ func (m *AccountMaintenance) act(ctx context.Context, action string, rec account
 		if err != nil {
 			return "failed", err.Error()
 		}
-		// 积分刷新后按余额同步账号状态：0 积分立刻进入「积分用尽」停用（与 4008 同一冷却），
-		// 余额恢复后自动启用，不再等到请求失败才被 MarkFailure 停用。
+		// 积分刷新后按余额同步账号状态：0 积分立刻进入「用尽·仅签到」停用（与 4008 同一冷却，默认 7 天），
+		// 停用模型请求但继续自动签到；只有刷新余额大于 500 才自动解除。
 		if balance != nil {
 			_ = m.Accounts.MarkCreditsExhaustedIfZero(ctx, rec.ID, *balance, m.creditCooldownSeconds())
 		}
@@ -937,6 +953,7 @@ func (m *AccountMaintenance) Status(ctx context.Context) map[string]any {
 	now := time.Now()
 	running := map[string]bool{}
 	progress := map[string]int{}
+	current := map[string]string{}
 	// 先取运行状态再读持久化结果：任务完成时先落库再解除「进行中」，
 	// 反过来读会短暂出现 running=false 但 last 仍是旧值。
 	m.mu.Lock()
@@ -953,6 +970,11 @@ func (m *AccountMaintenance) Status(ctx context.Context) map[string]any {
 	for k, v := range m.progress {
 		progress[k] = v
 	}
+	for k, v := range m.current {
+		if v != "" {
+			current[k] = v
+		}
+	}
 	for k := range running {
 		if _, ok := progress[k]; !ok {
 			progress[k] = 0
@@ -961,7 +983,7 @@ func (m *AccountMaintenance) Status(ctx context.Context) map[string]any {
 	m.mu.Unlock()
 	state := m.loadState(ctx)
 	return map[string]any{
-		"state": state, "running": running, "progress": progress,
+		"state": state, "running": running, "progress": progress, "current": current,
 		"next": map[string]any{
 			"keepalive": m.NextRun(ctx, "keepalive", now),
 			"credits":   m.NextRun(ctx, "credits", now),

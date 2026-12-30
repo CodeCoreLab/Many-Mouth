@@ -168,10 +168,12 @@ func (g *Gateway) prepareAndServe(w http.ResponseWriter, r *http.Request, req *m
 	if len(req.Tools) == 0 {
 		req.ToolChoice = nil
 	}
-	// 带工具结果的轮次不再强制调用工具。
+	// 带工具结果的轮次不再强制调用工具（但用户显式 tool_choice:none 必须保留）。
 	for _, msg := range req.Messages {
 		if msg.Role == model.RoleTool {
-			req.ToolChoice = nil
+			if req.ToolChoice != nil && req.ToolChoice.Mode != "none" {
+				req.ToolChoice = nil
+			}
 			break
 		}
 	}
@@ -1375,7 +1377,7 @@ func (g *Gateway) streamResponse(
 		if ev.Usage != nil {
 			u := *ev.Usage
 			rawUsage = &u
-			ev.Usage = applyInputFloor(ev.Usage, opts.inputFloor, ev.ContextCompacted)
+			ev.Usage = applyInputFloor(ev.Usage, opts.inputFloor, ev.ContextCompacted || ev.ContextPartial)
 		}
 		if ev.Truncated {
 			opts.truncated = true
@@ -1584,7 +1586,7 @@ func (g *Gateway) nonStreamResponse(
 		if ev.Usage != nil {
 			u := *ev.Usage
 			rawUsage = &u
-			ev.Usage = applyInputFloor(ev.Usage, opts.inputFloor, ev.ContextCompacted)
+			ev.Usage = applyInputFloor(ev.Usage, opts.inputFloor, ev.ContextCompacted || ev.ContextPartial)
 		}
 		if ev.Truncated {
 			opts.truncated = true

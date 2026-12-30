@@ -484,6 +484,31 @@ func (r *Router) affinityOrRotate(ctx context.Context, conversationKey string) s
 	return bound
 }
 
+// ShouldCompressSwitch 判断本次全量重放是否属于「闸值换号」：对话原本粘在另一个账号上，
+// 而那个账号余额已低于最低积分闸值（或已耗尽），说明换号是积分原因触发的主动换号，
+// 新账号拿不到服务端上下文，重放应走网关侧压缩而不是单纯裁切。
+func (r *Router) ShouldCompressSwitch(ctx context.Context, conversationKey, currentAccountID string) bool {
+	if r == nil || r.store == nil || conversationKey == "" || currentAccountID == "" {
+		return false
+	}
+	r.mu.Lock()
+	minCredits := r.opts.MinCredits
+	ttl := r.opts.AffinityTTL
+	r.mu.Unlock()
+	prev := r.store.ConversationAccount(ctx, conversationKey, ttl)
+	if prev == "" || prev == currentAccountID {
+		return false
+	}
+	balance := r.store.AccountCreditBalance(ctx, prev)
+	if balance == nil {
+		return false
+	}
+	if *balance <= 0 {
+		return true
+	}
+	return minCredits > 0 && *balance < minCredits
+}
+
 // selectIndex 选出最空闲且未满容量的账号；全满时退回最空闲的账号。
 // cursor 用于在负载相同时轮转，避免总落在同一账号上。
 func selectIndex(records []AccountRecord, inflight map[string]int, defaultConcurrency, cursor int) int {

@@ -288,6 +288,28 @@ export function niceTicks(max: number): number[] {
   return [0, 1, 2, 3, 4].map((i) => Number((step * i).toPrecision(12)));
 }
 
+/** 纵轴实际显示上限：有数据时取对齐上限，全 0 时取 4（与 Recharts 默认零值刻度 [0,1,2,3,4] 一致）。 */
+function axisUpperBound(max: number): number {
+  return max > 0 ? max : 4;
+}
+
+/**
+ * 固定纵轴配置：刻度与网格全程钉在目标区间位置，不随动画移动。
+ * 必须开 allowDataOverflow，否则 Recharts 在曲线值高于目标上限（数值变小）时会按当前数据峰值撑大 domain，
+ * 导致按目标上限生成的 ticks 全挤在底部再逐帧跳开。
+ */
+export function fixedYAxisProps(max: number): {
+  domain: [number, number];
+  ticks: number[];
+  allowDataOverflow: true;
+} {
+  return {
+    domain: [0, axisUpperBound(max)],
+    ticks: max > 0 ? niceTicks(max) : [0, 1, 2, 3, 4],
+    allowDataOverflow: true,
+  };
+}
+
 /** 取若干数值字段在数据里的最大值（已对齐到刻度上限），用作纵轴上限。 */
 function seriesLimits<T extends object>(items: T[], keys: readonly string[]): Record<string, number> {
   const out: Record<string, number> = {};
@@ -349,13 +371,60 @@ function buildMorphGrid(
 
 export type MorphFrame<T> = { data: T[]; limits: Record<string, number>; xMorph: XMorph | null };
 
+function resolveAxisGroups(
+  keys: readonly string[],
+  axisGroups?: readonly (readonly string[])[],
+): string[][] {
+  if (!axisGroups) return keys.map((key) => [key]);
+  const groups: string[][] = [];
+  for (const group of axisGroups) {
+    const present = group.filter((key) => keys.includes(key));
+    if (present.length > 0) groups.push(present);
+  }
+  return groups;
+}
+
+/**
+ * 纵轴上限直接切到目标值时，把起点曲线按「当前轴上限 → 目标轴上限」等比换算到目标坐标系。
+ * 换算后第一帧曲线像素位置与切换前完全重合（不顶出图表、不突然压低），随后在目标轴内插值到真实目标值，
+ * 且起止两端都落在 [0, 目标轴上限] 内，插值全程不越界。
+ */
+function rescaleFromForAxes<T extends object>(
+  from: T[],
+  fromLimits: Record<string, number>,
+  toLimits: Record<string, number>,
+  groups: string[][],
+): T[] {
+  const ratioOf = new Map<string, number>();
+  for (const group of groups) {
+    let fromMax = 0;
+    let toMax = 0;
+    for (const key of group) {
+      fromMax = Math.max(fromMax, fromLimits[key] ?? 0);
+      toMax = Math.max(toMax, toLimits[key] ?? 0);
+    }
+    const ratio = axisUpperBound(toMax) / axisUpperBound(fromMax);
+    for (const key of group) ratioOf.set(key, ratio);
+  }
+  return from.map((row) => {
+    const item: Record<string, unknown> = { ...(row as Record<string, unknown>) };
+    for (const [key, ratio] of ratioOf) {
+      const value = item[key];
+      if (typeof value === "number") item[key] = value * ratio;
+    }
+    return item as T;
+  });
+}
+
 /**
  * 区间切换后的曲线过渡：用 rAF 逐帧插值驱动曲线变形（不依赖 Recharts 动画、不重挂载），
  * 因此动画中途再次切换也能从当前画面无缝接续，不会闪断。
  * - 缩小范围（点数变少）：网格取旧曲线（保留旧日期轴），把新曲线采样到旧网格上变形，结束后换成新网格；
  * - 扩大范围（点数变多）：网格取新曲线（新日期轴），把旧曲线采样到新网格上作为起点。
- * 同时返回纵轴上限 limits（变形期间在旧/新上限之间插值，避免峰值位置变化时纵轴逐帧缩放抽搐）
- * 与横轴标签过渡 xMorph（让底部日期刻度跟着动画渐进变化）。
+ * 纵轴 limits 直接取目标区间上限（刻度数字不做动画），起点曲线先等比换算到该上限对应的坐标系再插值。
+ * axisGroups 用于声明共用同一根固定纵轴的字段（如 requests + errors 共用一个 Y 轴）；
+ * 不传则每个字段各自对应一根纵轴；传入后未列出的字段（如隐藏自动轴）不做换算。
+ * 同时返回横轴标签过渡 xMorph（让底部日期刻度跟着动画渐进变化）。
  */
 export function useRangeMorphData<T extends object>(
   target: T[],
@@ -364,6 +433,7 @@ export function useRangeMorphData<T extends object>(
   keys: readonly string[],
   labelKey: string,
   duration = 800,
+  axisGroups?: readonly (readonly string[])[],
 ): MorphFrame<T> {
   const [frame, setFrame] = useState<MorphFrame<T>>(() => ({
     data: target,
@@ -403,10 +473,10 @@ export function useRangeMorphData<T extends object>(
     }
     // 公共网格包含旧点与新点：起点是旧曲线、终点是新曲线，两端都不跳变
     const grid = buildMorphGrid(fromCurve.length, target.length, labelKey, keys) as unknown as T[];
-    const from = sampleSeriesOnGrid(fromCurve, grid);
+    const fromRaw = sampleSeriesOnGrid(fromCurve, grid);
     const to = sampleSeriesOnGrid(target, grid);
-    const fromLimits = seriesLimits(fromCurve, keys);
     const toLimits = seriesLimits(target, keys);
+    const from = rescaleFromForAxes(fromRaw, frameRef.current.limits, toLimits, resolveAxisGroups(keys, axisGroups));
     const labelsOf = (items: T[]) =>
       items.map((item) => String((item as Record<string, unknown>)[labelKey] ?? ""));
     const newLabels = labelsOf(target);
@@ -426,15 +496,9 @@ export function useRangeMorphData<T extends object>(
         return;
       }
       const eased = 1 - Math.pow(1 - elapsed, 3);
-      const limits: Record<string, number> = {};
-      for (const key of keys) {
-        const a = fromLimits[key] ?? 0;
-        const b = toLimits[key] ?? 0;
-        limits[key] = a + (b - a) * eased;
-      }
       setFrame({
         data: lerpSeries(from, to, grid, eased),
-        limits,
+        limits: toLimits,
         xMorph: { progress: eased, newLabels, newValues },
       });
       st.raf = requestAnimationFrame(step);

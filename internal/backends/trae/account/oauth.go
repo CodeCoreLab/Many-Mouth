@@ -180,7 +180,24 @@ func ExchangeRefreshToken(ctx context.Context, refreshToken string, opts Exchang
 		if headerToken == "" {
 			headerToken = refreshToken
 		}
-		body, status, text, err := postJSON(ctx, client, base+nativePath, payload, map[string]string{"x-cloudide-token": headerToken})
+		refreshVersion := firstNonEmpty(opts.IDEVersion, ideVersion, config.TraeDefaultAppVersion)
+		body, status, text, err := postJSON(ctx, client, base+nativePath, payload, map[string]string{
+			"x-cloudide-token":   headerToken,
+			"User-Agent":         config.TraeDesktopUserAgent(),
+			"Accept":             "*/*",
+			"accept-language":    "zh-CN",
+			"app-version":        refreshVersion,
+			"package-type":       "stable_cn",
+			"x-lgw-req-sdk-type": "3",
+			"x-lscbd-aid":        "787976",
+			"x-lscbd-platform":   "windows",
+			"x-neptune":          config.TraeNeptuneValue,
+			"sec-fetch-dest":     "empty",
+			"sec-fetch-mode":     "no-cors",
+			"sec-fetch-site":     "none",
+			"x-request-id":       security.UUID4(),
+			"x-tt-trace-id":      accountTraceID(),
+		})
 		if err != nil {
 			return nil, fmt.Errorf("native: %w", err)
 		}
@@ -307,6 +324,7 @@ func ExchangeAuthCode(ctx context.Context, authCode, codeVerifier string, opts E
 		"x-lgw-req-sdk-type": "3",
 		"x-lscbd-aid":        "787976",
 		"x-lscbd-platform":   "windows",
+		"x-neptune":          config.TraeNeptuneValue,
 		"sec-fetch-dest":     "empty",
 		"sec-fetch-mode":     "no-cors",
 		"sec-fetch-site":     "none",

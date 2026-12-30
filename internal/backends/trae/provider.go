@@ -58,6 +58,10 @@ type Provider struct {
 
 	mu sync.Mutex
 
+	// sessionLeases 防止同一进程内两个请求同时续接/提交同一个上游 conversation_id（防服务端历史分叉）。
+	sessionLeaseMu sync.Mutex
+	sessionLeases  map[string]bool
+
 	// 账单回灌重试：usage_events 尚未落库或 SQLite 瞬时错误时按 requestID 去重重试，
 	// 避免 floor 已推进却永久丢失真实账单。
 	billingAttachMu      sync.Mutex

@@ -127,7 +127,10 @@ func TestOpenAIMaxTokensAndFingerprint(t *testing.T) {
 	e1, _ := errEnc.Encode(model.ChatEvent{Type: model.EventError, Err: model.NewAPIError(502, "x", "boom")})
 	e2, _ := errEnc.Finish()
 	joined := string(append(e1, e2...))
-	if !strings.Contains(joined, `"type":"upstream_error"`) || !strings.Contains(joined, `"finish_reason":"stop"`) || !strings.Contains(joined, "data: [DONE]") {
+	if !strings.Contains(joined, `"type":"upstream_error"`) || !strings.Contains(joined, "data: [DONE]") {
 		t.Fatalf("unexpected error stream: %s", joined)
+	}
+	if strings.Contains(joined, `"finish_reason":"stop"`) {
+		t.Fatalf("error stream must not fake finish_reason=stop: %s", joined)
 	}
 }

@@ -33,9 +33,9 @@ func TestV3CommitNativeUnavailableFallsBackNoRetry(t *testing.T) {
 	req := &model.ChatRequest{ConversationID: "conv-commit-fb", RequestID: "req-commit-fb", Model: "ide-m"}
 	acct := &model.AccountRef{ID: "acct-1", UserID: "user-1"}
 	fallback := &fakeEventStream{events: []model.ChatEvent{{Type: model.EventTextDelta, Text: "fallback"}}}
-	stream, ok := p.startNativeV3Stream(ctx, req, acct, "tok", account.DeviceProfile{DeviceID: "dev"}, "conv-commit-fb", "ide-m", turn, map[string]any{}, upstream.NativeCommitPath, true, nil, nil, 2, func() (model.ChatStream, error) {
+	stream, ok := p.startNativeV3Stream(ctx, req, acct, "tok", account.DeviceProfile{DeviceID: "dev"}, "conv-commit-fb", "ide-m", turn, map[string]any{}, upstream.NativeCommitPath, true, nil, nil, 2, false, func() (model.ChatStream, error) {
 		return fallback, nil
-	})
+	}, nil)
 	if !ok || stream != fallback {
 		t.Fatalf("commit NativeUnavailable should fall back to text bridge: ok=%v stream=%v", ok, stream)
 	}
@@ -983,7 +983,7 @@ func TestV3CommitNativeStreamRetries4011(t *testing.T) {
 	turn := &upstream.NativeTurn{ConversationID: "conv-commit-4011", SessionID: "conv-commit-4011", TaskID: "task-1", RequestSeq: 2, Protocol: "v3"}
 	req := &model.ChatRequest{ConversationID: "conv-commit-4011", RequestID: "req-commit-4011", Model: "ide-m"}
 	acct := &model.AccountRef{ID: "acct-1", UserID: "user-1"}
-	stream, ok := p.startNativeV3Stream(ctx, req, acct, "tok", account.DeviceProfile{DeviceID: "dev"}, "conv-commit-4011", "ide-m", turn, map[string]any{"x": 1}, upstream.NativeCommitPath, true, nil, nil, 3, nil)
+	stream, ok := p.startNativeV3Stream(ctx, req, acct, "tok", account.DeviceProfile{DeviceID: "dev"}, "conv-commit-4011", "ide-m", turn, map[string]any{"x": 1}, upstream.NativeCommitPath, true, nil, nil, 3, false, nil, nil)
 	if !ok || stream == nil {
 		t.Fatalf("startNativeV3Stream ok=%v stream=%v", ok, stream)
 	}

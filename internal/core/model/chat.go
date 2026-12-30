@@ -176,6 +176,9 @@ type ChatEvent struct {
 	Synthetic bool `json:"-"`
 	// ContextCompacted 标记本轮上游服务端对上下文做了压缩，网关据此豁免 inputFloor；不写入客户端 JSON。
 	ContextCompacted bool `json:"-"`
+	// ContextPartial 标记本轮发往上游的 prompt 只是客户端请求的一部分（服务端续聊只发尾段，或全量重放被预算裁剪），
+	// 上游上报的 prompt_tokens 才是模型真实上下文，网关据此豁免 inputFloor；不写入客户端 JSON。
+	ContextPartial bool `json:"-"`
 }
 
 // ChatStream 是 Provider 返回的流式事件迭代器；结束返回 io.EOF。

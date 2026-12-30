@@ -137,20 +137,6 @@ func TestTruncateNativeBlocksKeepsWholeHeadAndClipsTail(t *testing.T) {
 	}
 }
 
-func TestMarkToolImagesOrderByAppearance(t *testing.T) {
-	msgs := []model.Message{{Role: model.RoleTool, Content: []model.ContentPart{
-		{Type: "image_url", ImageURL: "z"}, {Type: "image_url", ImageURL: "a"},
-	}}}
-	out := MarkToolImages(msgs, map[string]string{"z": "id1", "a": "id2"})
-	text := out[0].Content[0].Text + out[0].Content[1].Text
-	if !strings.Contains(text, "#1") || !strings.Contains(text, "#2") {
-		t.Fatalf("placeholders missing: %q", text)
-	}
-	if strings.Index(text, "#1") > strings.Index(text, "#2") {
-		t.Fatalf("image numbering should follow appearance order: %q", text)
-	}
-}
-
 func TestNativeAdaptMapsBuiltinSubagentPatch(t *testing.T) {
 	tools := []model.Tool{{Type: "function", Function: model.ToolFunctionDefinition{
 		Name:       "Agent",

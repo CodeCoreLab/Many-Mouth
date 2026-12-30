@@ -1,4 +1,12 @@
-﻿import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+﻿import {
+  memo,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ComponentType,
+  type ReactNode,
+} from "react";
 import { flushSync } from "react-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -30,6 +38,7 @@ import {
   ScrollText,
   Search,
   ShieldCheck,
+  Snowflake,
   TicketCheck,
   Trash2,
   UserRound,
@@ -266,15 +275,27 @@ function formatCooldownRemaining(cooldownUntil: number | null | undefined, nowSe
   return `·${Math.max(1, remaining)}s`;
 }
 
-function accountHealth(account: Account) {
+type AccountHealth = {
+  key: string;
+  label: string;
+  detail: string;
+  tone: StatusTone;
+  /** 可选图标（如冷却用雪花图标代替文字） */
+  icon?: ComponentType<{ className?: string }>;
+  /** 冷却到期时间（unix 秒），用于实时倒计时 */
+  cooldownUntil?: number | null;
+  /** 上游错误码，默认换行显示在状态下方 */
+  code?: string;
+};
+
+function accountHealth(account: Account): AccountHealth {
   if (account.status === "disabled" || account.status === "cooldown") {
     // 额度用尽按停用保存并带冷却到期时间：这类账号仍会正常签到（只是不接模型请求），
-    // 所以标签写「用尽·仅签到」并带上剩余天数，面板可直接启用。
+    // 标签固定写「用尽·仅签到」，剩余停用时间放到右侧红色感叹号的悬浮提示里。
     if (isQuotaExhaustedAccount(account)) {
-      const days = daysUntil(account.cooldown_until);
       return {
         key: "disabled",
-        label: days && days > 0 ? `用尽·仅签到（${days}天）` : "用尽·仅签到",
+        label: "用尽·仅签到",
         detail: describeAccountReason(account.status_reason) || "积分/额度耗尽，仅签到",
         tone: "warning" as const,
       };
@@ -285,6 +306,7 @@ function accountHealth(account: Account) {
     return {
       key: "disabled",
       label: status.label,
+      code: extractErrorCode(account.status_reason) || undefined,
       detail: describeAccountReason(account.status_reason) || "已停用",
       // 停用与「用尽·仅签到」同色（warning 橙黄），两者都是不参与模型请求的停用态。
       tone: "warning" as const,
@@ -296,13 +318,14 @@ function accountHealth(account: Account) {
     const reason = account.status_reason || "";
     const code = extractErrorCode(reason);
     const status = resolveStatus("cooldown", "account");
-    // 冷却剩余时间随 30s 轮询刷新：超过 1 小时显示「1h20m」，否则显示剩余秒数。
-    const remaining = formatCooldownRemaining(account.cooldown_until);
+    // 状态用 lucide 的雪花图标代替「冷却中」文字，剩余时间由 CooldownRemaining 每秒倒计时，
+    // 错误码单独换行显示在状态下方。
     return {
       key: "abnormal",
-      label: code
-        ? `${status.label}${remaining}（${code}）`
-        : `${status.label}${remaining}`,
+      label: formatCooldownRemaining(account.cooldown_until),
+      icon: Snowflake,
+      cooldownUntil: account.cooldown_until,
+      code: code || undefined,
       detail: describeAccountReason(reason) || "风控/配额冷却",
       tone: status.tone,
     };
@@ -311,6 +334,7 @@ function accountHealth(account: Account) {
     return {
       key: "invalid",
       label: "风控",
+      code: extractErrorCode(account.status_reason) || undefined,
       detail: describeAccountReason(account.status_reason) || "被上游风控限制，重新登录无效",
       tone: "danger" as const,
     };
@@ -320,6 +344,7 @@ function accountHealth(account: Account) {
     return {
       key: "invalid",
       label: status.label,
+      code: extractErrorCode(account.status_reason) || undefined,
       detail: describeAccountReason(account.status_reason) || "需要重新登录",
       tone: status.tone,
     };
@@ -333,6 +358,24 @@ function accountHealth(account: Account) {
     tone: "success" as const,
   };
 }
+
+/** 冷却倒计时：每秒刷新剩余时间，不用等 30 秒账号轮询才跳动。 */
+const CooldownRemaining = memo(function CooldownRemaining({
+  until,
+}: {
+  until: number;
+}) {
+  const [text, setText] = useState(() => formatCooldownRemaining(until));
+  useEffect(() => {
+    setText(formatCooldownRemaining(until));
+    const timer = window.setInterval(
+      () => setText(formatCooldownRemaining(until)),
+      1000,
+    );
+    return () => window.clearInterval(timer);
+  }, [until]);
+  return <>{text}</>;
+});
 
 const AccountValidity = memo(function AccountValidity({
   account,
@@ -392,6 +435,7 @@ function TraeAccountsPage() {
   const [powerFor, setPowerFor] = useState<Account | null>(null);
   const [modelOnly, setModelOnly] = useState(true);
   const [checkinOpen, setCheckinOpen] = useState(false);
+  const [checkinRunning, setCheckinRunning] = useState(false);
   const [logsFor, setLogsFor] = useState<Account | null>(null);
   const [dragView, setDragView] = useState<AccountDragView | null>(null);
   const rowRefs = useRef(new Map<string, HTMLTableRowElement>());
@@ -424,19 +468,7 @@ function TraeAccountsPage() {
   });
   const creditsQuery = useQuery({
     queryKey: ["admin", "credits", provider],
-    queryFn: () =>
-      apiGet<
-        CreditSummary & {
-          refreshing?: boolean;
-          accounts?: {
-            account_id: string;
-            balance: number;
-            plan?: string;
-            /** 临期权益包（页面按 7 天内提醒），按到期时间升序 */
-            expiring?: { name: string; remaining: number; expire_at: number }[];
-          }[];
-        }
-      >("/credits"),
+    queryFn: () => apiGet<CreditSummary>("/credits"),
     // 后台刷新进行中时加快轮询，结果出来得更快；空闲时保持 60 秒
     refetchInterval: (query) =>
       query.state.data?.refreshing ? 2_000 : 60_000,
@@ -446,6 +478,16 @@ function TraeAccountsPage() {
     queryFn: () => apiGet<PoolListResponse>("/pools"),
     refetchInterval: 60_000,
   });
+  // 设备注册状态：只给 trae 账号页用，有未注册/未确认设备时在「设备注册」按钮上提醒
+  const deviceStatusQuery = useQuery({
+    queryKey: ["admin", "device-status"],
+    queryFn: () => apiGet<DeviceStatusResponse>("/accounts/device-status"),
+    enabled: provider === "trae",
+    refetchInterval: 30_000,
+  });
+  const unregisteredDevices =
+    (deviceStatusQuery.data?.summary.unregistered ?? 0) +
+    (deviceStatusQuery.data?.summary.unknown ?? 0);
   const detailQuery = useQuery({
     queryKey: ["admin", "account-detail", detail?.id],
     queryFn: () =>
@@ -471,6 +513,16 @@ function TraeAccountsPage() {
     () =>
       new Map(
         (creditsQuery.data?.accounts ?? []).map((item) => [item.account_id, item.balance]),
+      ),
+    [creditsQuery.data?.accounts],
+  );
+  // 后端标记为「正在刷新」的账号，只有这些账号的余额列显示转圈
+  const refreshingCredits = useMemo(
+    () =>
+      new Set(
+        (creditsQuery.data?.accounts ?? [])
+          .filter((item) => item.refreshing)
+          .map((item) => item.account_id),
       ),
     [creditsQuery.data?.accounts],
   );
@@ -933,16 +985,36 @@ function TraeAccountsPage() {
                 刷新令牌
               </Button>
             </Hint>
-            <Button variant="outline" onClick={() => setCheckinOpen(true)}>
-              <CheckCircle2 className="h-4 w-4" />
-              每日签到
+            <Button variant="outline" className="checkin-breathe" onClick={() => setCheckinOpen(true)}>
+              {checkinRunning ? (
+                <>
+                  <LoaderCircle className="h-4 w-4 animate-spin" />
+                  正在签到
+                </>
+              ) : (
+                <>
+                  <CheckCircle2 className="h-4 w-4" />
+                  每日签到
+                </>
+              )}
             </Button>
             {/* WorkBuddy 没有账号与设备绑定的流程，buddy 不显示设备注册 */}
             {provider !== "buddy" ? (
-              <Button variant="outline" onClick={() => setDeviceOpen(true)}>
-                <Fingerprint className="h-4 w-4" />
-                {provider === "xhx" ? "设备绑定" : "设备注册"}
-              </Button>
+              <span className="relative inline-flex">
+                <Button variant="outline" onClick={() => setDeviceOpen(true)}>
+                  <Fingerprint className="h-4 w-4" />
+                  {provider === "xhx" ? "设备绑定" : "设备注册"}
+                </Button>
+                {provider === "trae" && unregisteredDevices > 0 ? (
+                  <span
+                    title={`${unregisteredDevices} 个账号设备未注册，可能触发上游 4011`}
+                    aria-label={`${unregisteredDevices} 个账号设备未注册`}
+                    className="pointer-events-none absolute -right-1.5 -top-1.5 inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-full bg-danger px-1 text-[11px] font-semibold leading-none text-white"
+                  >
+                    {unregisteredDevices}
+                  </span>
+                ) : null}
+              </span>
             ) : null}
             <Button onClick={() => setAddOpen(true)}>
               <ArrowLeftRight className="h-4 w-4" />
@@ -1073,6 +1145,9 @@ function TraeAccountsPage() {
             <TableBody>
               {filtered.map((account, index) => {
                 const health = accountHealth(account);
+                const exhaustedUntil = isQuotaExhaustedAccount(account)
+                  ? account.cooldown_until || null
+                  : null;
                 const plan = account.plan || creditPlans.get(account.id) || "";
                 const dragging = dragView?.id === account.id;
                 const powerOff =
@@ -1148,34 +1223,61 @@ function TraeAccountsPage() {
                     <TableCell className="text-center">
                       <span className="inline-flex items-center justify-center gap-1.5">
                         <Hint label={health.detail}>
-                          <span className="inline-flex items-center gap-1.5">
-                            <span
-                              className={cn(
-                                "h-1.5 w-1.5 rounded-full",
-                                health.tone === "success"
-                                  ? "bg-success"
-                                  : health.tone === "warning"
-                                    ? "bg-warning"
-                                    : health.tone === "danger"
-                                      ? "bg-danger"
-                                      : "bg-muted",
+                          <span className="inline-flex flex-col items-center gap-0.5 whitespace-nowrap">
+                            <span className="inline-flex items-center gap-1.5">
+                              <span
+                                className={cn(
+                                  "h-1.5 w-1.5 shrink-0 rounded-full",
+                                  health.tone === "success"
+                                    ? "bg-success"
+                                    : health.tone === "warning"
+                                      ? "bg-warning"
+                                      : health.tone === "danger"
+                                        ? "bg-danger"
+                                        : "bg-muted",
+                                )}
+                              />
+                              {health.icon || health.cooldownUntil ? (
+                                <span
+                                  className={cn(
+                                    "inline-flex items-center gap-1",
+                                    health.tone === "warning"
+                                      ? "text-warning"
+                                      : undefined,
+                                  )}
+                                >
+                                  {health.icon ? (
+                                    <health.icon className="h-3.5 w-3.5 shrink-0" />
+                                  ) : null}
+                                  {health.cooldownUntil ? (
+                                    <CooldownRemaining until={health.cooldownUntil} />
+                                  ) : (
+                                    health.label
+                                  )}
+                                </span>
+                              ) : (
+                                health.label
                               )}
-                            />
-                            {health.label}
-                            {account.status !== "disabled" &&
-                            account.model_requests_enabled === false ? (
-                              <span className="text-muted">·仅签到</span>
+                              {account.status !== "disabled" &&
+                              account.model_requests_enabled === false ? (
+                                <span className="text-muted">·仅签到</span>
+                              ) : null}
+                            </span>
+                            {health.code ? (
+                              <span className="text-[11px] leading-none text-muted">
+                                {health.code}
+                              </span>
                             ) : null}
                           </span>
                         </Hint>
-                        {account.detached_models?.length ? (
+                        {exhaustedUntil || account.detached_models?.length ? (
                           <TooltipProvider delayDuration={100}>
                             <Tooltip>
                               <TooltipTrigger asChild>
                                 <button
                                   type="button"
-                                  aria-label="模型限流"
-                                  className="text-warning transition-colors hover:text-danger"
+                                  aria-label={exhaustedUntil ? "额度用尽详情" : "模型限流"}
+                                  className="inline-flex shrink-0 items-center text-warning transition-colors hover:text-danger"
                                 >
                                   <CircleAlert className="h-3.5 w-3.5" />
                                 </button>
@@ -1184,24 +1286,48 @@ function TraeAccountsPage() {
                                 side="left"
                                 className="rounded-card px-3.5 py-3"
                               >
-                                <p className="text-xs font-medium text-ink">
-                                  模型限流
-                                </p>
-								<ul className="mt-2 flex flex-col gap-1.5 text-xs text-muted">
-									{(account.detached_models ?? []).map((model) => {
-										const until = account.detached_until?.[model];
-										return (
-											<li key={model} className="flex flex-col gap-0.5">
-												<span>{model}</span>
-												{until ? (
-													<span>
-														恢复时间：{formatTime(until)}（剩余 {formatRemaining(until)}）
-													</span>
-												) : null}
-											</li>
-										);
-									})}
-								</ul>
+                                {exhaustedUntil ? (
+                                  <>
+                                    <p className="text-xs font-medium text-ink">
+                                      积分/额度用尽
+                                    </p>
+                                    <div className="mt-1.5 flex flex-col gap-0.5 text-xs text-muted">
+                                      <span>
+                                        剩余停用：{formatRemaining(exhaustedUntil)}
+                                      </span>
+                                      <span>
+                                        恢复时间：{formatTime(exhaustedUntil)}
+                                      </span>
+                                    </div>
+                                  </>
+                                ) : null}
+                                {account.detached_models?.length ? (
+                                  <div
+                                    className={cn(
+                                      exhaustedUntil &&
+                                        "mt-3 border-t border-border/60 pt-3",
+                                    )}
+                                  >
+                                    <p className="text-xs font-medium text-ink">
+                                      模型限流
+                                    </p>
+                                    <ul className="mt-2 flex flex-col gap-1.5 text-xs text-muted">
+                                      {(account.detached_models ?? []).map((model) => {
+                                        const until = account.detached_until?.[model];
+                                        return (
+                                          <li key={model} className="flex flex-col gap-0.5">
+                                            <span>{model}</span>
+                                            {until ? (
+                                              <span>
+                                                恢复时间：{formatTime(until)}（剩余 {formatRemaining(until)}）
+                                              </span>
+                                            ) : null}
+                                          </li>
+                                        );
+                                      })}
+                                    </ul>
+                                  </div>
+                                ) : null}
                               </TooltipContent>
                             </Tooltip>
                           </TooltipProvider>
@@ -1209,7 +1335,16 @@ function TraeAccountsPage() {
                       </span>
                     </TableCell>
                     <TableCell className="text-center tabular-nums">
-                      {credits.has(account.id) ? (
+                      {refreshingCredits.has(account.id) ||
+                      (refreshAccountCredits.isPending &&
+                        refreshAccountCredits.variables?.id === account.id) ? (
+                        <span
+                          className="flex items-center justify-center leading-none"
+                          aria-label="积分刷新中"
+                        >
+                          <LoaderCircle className="h-4 w-4 animate-spin text-ink" />
+                        </span>
+                      ) : credits.has(account.id) ? (
                         <span className="inline-flex items-center justify-center gap-1">
                           {formatNumber(credits.get(account.id))}
                           {expiringCredits.get(account.id)?.length ? (
@@ -1410,7 +1545,17 @@ function TraeAccountsPage() {
                   ["版本", detailInfo.edition || "—"],
                   ["Host", detailInfo.host || "—"],
                   ["Plan", detailInfo.plan || "—"],
-                  ["状态", accountHealth(detailInfo).label],
+                  [
+                    "状态",
+                    (() => {
+                      const health = accountHealth(detailInfo);
+                      if (!health.icon) return health.label;
+                      const remaining = formatCooldownRemaining(
+                        health.cooldownUntil,
+                      );
+                      return `冷却中${remaining}${health.code ? `（${health.code}）` : ""}`;
+                    })(),
+                  ],
                   ["状态原因", describeAccountReason(detailInfo.status_reason) || "—"],
                   ["冷却/停用到期", formatTime(detailInfo.cooldown_until)],
                   ["并发限制", String(detailInfo.concurrency_limit)],
@@ -1569,6 +1714,7 @@ function TraeAccountsPage() {
           onOpenChange={setCheckinOpen}
           accounts={accounts}
           pools={pools}
+          onRunningChange={setCheckinRunning}
         />
       )}
     </>
@@ -3044,11 +3190,13 @@ function CheckinDialog({
   onOpenChange,
   accounts,
   pools,
+  onRunningChange,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   accounts: Account[];
   pools: AccountPool[];
+  onRunningChange?: (running: boolean) => void;
 }) {
   const { provider } = useProviderFilter();
   const queryClient = useQueryClient();
@@ -3093,15 +3241,12 @@ function CheckinDialog({
       .catch(() => undefined);
 
   // 今日已签以后台记录为准：自动签到完成后同步左上角计数与列表状态
-  const refreshSignedToday = (reset = false) =>
+  const refreshSignedToday = () =>
     apiGet<CheckinToday>("/checkin/today")
       .then((data) => {
         const signed = Array.isArray(data.signed) ? data.signed : [];
         setSignedToday(signed);
         setState((current) => {
-          if (reset) {
-            return Object.fromEntries(signed.map((id) => [id, { status: "今日已签" }]));
-          }
           const next = { ...current };
           for (const id of signed) {
             const status = next[id]?.status;
@@ -3117,15 +3262,20 @@ function CheckinDialog({
       })
       .catch(() => undefined);
 
+  // 手动签到在弹窗关闭后仍会继续，把运行状态同步给账号页的「每日签到」按钮
+  useEffect(() => {
+    onRunningChange?.(running);
+  }, [running, onRunningChange]);
+
+  useEffect(() => () => onRunningChange?.(false), [onRunningChange]);
+
   // 弹窗打开时读一次自动签到设置、今天已签的账号和自动签到状态；打开期间定时刷新，
   // 后台自动签到完成后左上角计数、列表状态与自动签到状态都能实时更新。
+  // 关闭弹窗不会清空手动签到的进度与结果，重新打开仍能看到当前签到状态。
   useEffect(() => {
     setPoolDialogOpen(false);
     if (!open) return;
     let cancelled = false;
-    setState({});
-    setSignedToday([]);
-    setSummary("");
     setAutoMessage("");
     void queryClient.invalidateQueries({ queryKey: ["admin", "pools"] });
     apiGet<{ settings?: AutoCheckinSettings }>("/settings")
@@ -3138,7 +3288,7 @@ function CheckinDialog({
         setUngroupedEnabled(data.settings?.checkin_ungrouped !== false);
       })
       .catch(() => undefined);
-    void refreshSignedToday(true);
+    void refreshSignedToday();
     void refreshAutoStatus();
     const poll = window.setInterval(() => {
       if (cancelled) return;

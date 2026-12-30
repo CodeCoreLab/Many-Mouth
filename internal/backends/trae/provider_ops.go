@@ -595,8 +595,8 @@ func (p *Provider) RefreshAccountCredits(ctx context.Context, accountID string) 
 	if err != nil {
 		return nil, err
 	}
-	// 积分刷新后按余额同步账号状态：0 积分立刻进入「积分用尽」停用（与 4008 同一冷却），
-	// 余额恢复后自动启用，不再等到请求失败才被 MarkFailure 停用。
+	// 积分刷新后按余额同步账号状态：0 积分立刻进入「用尽·仅签到」停用（与 4008 同一冷却，默认 7 天），
+	// 停用模型请求但继续自动签到；只有刷新余额大于 500 才自动解除。
 	if balance != nil {
 		_ = p.accounts.MarkCreditsExhaustedIfZero(ctx, accountID, *balance, int64(p.cfg.CreditExhaustedCooldownFor(providerID)))
 	}

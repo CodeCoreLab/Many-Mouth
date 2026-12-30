@@ -74,16 +74,17 @@ func checkinHeaders(opts ActivityOptions, token, deviceID string, device *accoun
 		}
 	}
 	h := map[string]string{
-		"Content-Type":   "application/json",
-		"Accept":         "*/*",
-		"Authorization":  "Cloud-IDE-JWT " + token,
-		"User-Agent":     config.TraeVSCodeUserAgent(),
-		"app-version":    appVersion,
-		"x-app-version":  appVersion,
-		"x-user-region":  "CN",
-		"x-device-id":    deviceID,
-		"x-device-brand": brand,
-		"x-device-type":  devType,
+		"Content-Type":       "application/json",
+		"Accept":             "*/*",
+		"Authorization":      "Cloud-IDE-JWT " + token,
+		"User-Agent":         config.TraeVSCodeUserAgent(),
+		"app-version":        appVersion,
+		"x-app-version":      appVersion,
+		"x-user-region":      "CN",
+		"x-device-id":        deviceID,
+		"x-device-brand":     brand,
+		"x-device-type":      devType,
+		"x-market-client-id": "VSCode 1.107.1",
 	}
 	addTraeSDKBaseHeaders(h)
 	if osVersion != "" {
@@ -351,15 +352,25 @@ func itoa(n int) string {
 	return string(buf[i:])
 }
 
+// checkinDeviceID 优先使用账号绑定的真实 device_id（对齐官方签到头），缺失时才回退派生值。
+func checkinDeviceID(device *account.DeviceProfile, identity string, generation int) string {
+	if device != nil {
+		if id := strings.TrimSpace(device.DeviceID); id != "" {
+			return id
+		}
+	}
+	return account.CheckinDeviceID(identity, generation)
+}
+
 // CheckinStatus 查询今日签到状态。
 func CheckinStatus(ctx context.Context, client *http.Client, opts ActivityOptions, token, identity string, generation int, device *account.DeviceProfile) ActivityResult {
-	headers := checkinHeaders(opts, token, account.CheckinDeviceID(identity, generation), device)
+	headers := checkinHeaders(opts, token, checkinDeviceID(device, identity, generation), device)
 	return ActivityPost(ctx, client, opts, token, nil, "/trae/api/v2/ug/checkin_credits/status", map[string]any{"req_source": 1}, headers)
 }
 
 // CheckinClaim 提交签到。
 func CheckinClaim(ctx context.Context, client *http.Client, opts ActivityOptions, token, identity string, generation int, device *account.DeviceProfile) ActivityResult {
-	headers := checkinHeaders(opts, token, account.CheckinDeviceID(identity, generation), device)
+	headers := checkinHeaders(opts, token, checkinDeviceID(device, identity, generation), device)
 	return ActivityPost(ctx, client, opts, token, nil, "/trae/api/v2/ug/checkin_credits/claim", map[string]any{"req_source": 1}, headers)
 }
 

@@ -6,8 +6,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"log"
+	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -47,8 +49,16 @@ func modelKey(modelName string) string {
 
 func promptRules(choice *model.ToolChoice, parallel *bool, entries []map[string]any) string {
 	var rules []string
-	if choice != nil && choice.Mode == "required" && len(entries) > 0 {
-		rules = append(rules, "本轮必须调用至少一个可用工具，不要直接给出最终答案。")
+	if choice != nil && len(entries) > 0 {
+		switch choice.Mode {
+		case "required":
+			rules = append(rules, "请先直接调用一个合适的工具来处理上述请求，不要先回复文字说明。参数不全时可结合上下文合理推断后直接发起工具调用。")
+		case "function":
+			name := strings.TrimSpace(choice.Name)
+			if name != "" {
+				rules = append(rules, "请先调用 "+name+" 工具获取完成上述请求所需的信息，本轮直接发起该工具调用，不要只回复文字说明；参数可结合上下文合理推断。")
+			}
+		}
 	}
 	if parallel != nil && !*parallel {
 		rules = append(rules, "每轮只调用一个工具。")
@@ -57,6 +67,20 @@ func promptRules(choice *model.ToolChoice, parallel *bool, entries []map[string]
 		return ""
 	}
 	return "\n\n" + strings.Join(rules, "\n")
+}
+
+func nativeRetryNote(code string, choice *model.ToolChoice) string {
+	switch code {
+	case "tool_required":
+		if choice != nil && choice.Mode == "function" && strings.TrimSpace(choice.Name) != "" {
+			name := strings.TrimSpace(choice.Name)
+			return "\n\n上一次回复没有调用工具，这是错误的。本轮你必须立即调用工具 " + name + "，不要输出任何解释或拒绝文字。"
+		}
+		return "\n\n上一次回复没有调用工具，这是错误的。本轮你必须立即调用至少一个可用工具，不要直接回复文字。"
+	case "reasoning_only":
+		return "\n\n上一次回复只输出了思考过程。请直接给出可见正文或立即调用工具，不要只输出思考。"
+	}
+	return ""
 }
 
 func imageMediaType(url string) string {
@@ -233,35 +257,27 @@ func joinReplayPromptSized(blocks []string, limit int, beforeBytes, chars int, c
 	return prompt, limit
 }
 
-func uploadUserImageWithCtx(ctx context.Context, p *Provider, accountID, token, userID string, device account.DeviceProfile, dataURL string) string {
+// uploadNativeImages 上传进入 messages[].image_id 的用户图片：走 TOS（UploadImage）拿 store_uri，
+// 再过官方 check_content 安检（pass=true 才采用）。
+// 工具结果图片不经过这里，由 commit.images / V5 tool result images 回传。
+func uploadNativeImages(ctx context.Context, p *Provider, accountID, token, userID string, device account.DeviceProfile, urls []string) []string {
 	attempts := 1
 	if p.cfg != nil && p.cfg.NativeRetries > 0 {
 		attempts += p.cfg.NativeRetries
 	}
-	for attempt := 0; attempt < attempts; attempt++ {
-		id := upstream.UploadUserImage(ctx, p.endpoints, token, userID, device, dataURL, upstream.UploadOptions{AccountID: accountID, Client: p.client})
-		if id != "" {
-			return id
-		}
-		if attempt+1 < attempts {
-			delay := min(time.Duration(500*(attempt+1))*time.Millisecond, 2*time.Second)
-			select {
-			case <-ctx.Done():
-				return ""
-			case <-time.After(delay):
-			}
-		}
-	}
-	return ""
-}
-
-// uploadNativeImages 上传进入 messages[].image_id 的图片（走官方 report/multimodal，返回 ToB-... ID）。
-// 工具结果回传 commit.images 的图片不经过这里，仍由 uploadWithCtx 走 TOS store_uri。
-func uploadNativeImages(ctx context.Context, p *Provider, accountID, token, userID string, device account.DeviceProfile, urls []string) []string {
-	// 保持与 urls 一一对应的位置：上传失败的位置保留空串占位。
+	// 保持与 urls 一一对应的位置：上传或安检失败的位置保留空串占位。
 	ids := make([]string, 0, len(urls))
 	for _, url := range urls {
-		id := uploadUserImageWithCtx(ctx, p, accountID, token, userID, device, url)
+		id := ""
+		for attempt := 0; attempt < attempts && id == ""; attempt++ {
+			if attempt > 0 && !sleepCtx(ctx, min(time.Duration(500*attempt)*time.Millisecond, 2*time.Second)) {
+				break
+			}
+			candidate := upstream.UploadImage(ctx, p.endpoints, token, userID, device, url, upstream.UploadOptions{AccountID: accountID, Client: p.client})
+			if candidate != "" && upstream.CheckImageContent(ctx, p.endpoints, token, userID, device, candidate, p.client) {
+				id = candidate
+			}
+		}
 		ids = append(ids, id)
 	}
 	return ids
@@ -276,7 +292,8 @@ func hasUploadedImage(ids []string) bool {
 	return false
 }
 
-// prepareNativeImages 上传当前用户图片和工具结果图片，返回 image_ids、上传对、重放消息。
+// prepareNativeImages 上传当前用户图片作为 messages[].image_id，并记录图片历史供历史图片引用。
+// 工具结果图片不塞进用户 image_id，由 V3 commit.images / V5 tool result images 各自回传。
 func (p *Provider) prepareNativeImages(ctx context.Context, req *model.ChatRequest, resolved *upstream.ResolvedModel, accountID, token, userID string, device account.DeviceProfile, imageKey string, carryMessages []model.Message) ([]string, [][2]string, []model.Message, error) {
 	messages := req.Messages
 	if carryMessages != nil {
@@ -313,22 +330,6 @@ func (p *Provider) prepareNativeImages(ctx context.Context, req *model.ChatReque
 			pairs = append(pairs, [2]string{uploaded[i], imageMediaType(url)})
 		}
 	}
-	toolURLs := upstream.ToolImageURLs(messages)
-	if len(toolURLs) > 0 {
-		uploadedTools := uploadNativeImages(ctx, p, accountID, token, userID, device, toolURLs)
-		toolUploads := map[string]string{}
-		for i, url := range toolURLs {
-			id := ""
-			if i < len(uploadedTools) {
-				id = uploadedTools[i]
-			}
-			toolUploads[url] = id
-			if id != "" {
-				imageIDs = append(imageIDs, id)
-			}
-		}
-		messages = upstream.MarkToolImages(messages, toolUploads)
-	}
 	if len(pairs) > 0 && p.imageHistory != nil && imageKey != "" {
 		_, _ = p.imageHistory.Append(ctx, imageKey, pairs)
 	}
@@ -358,9 +359,38 @@ func estimateTokensForSize(bytesLen, chars int) int {
 	return int(float64(cjk)/1.8+float64(other)/4.3) + 1
 }
 
+// normalizeAssistantTextForSig 对齐客户端落库历史前的清洗：剥掉末尾 <alma_notification> 块并规范化换行。
+// 只剥末尾块，避免误删正文中讨论该标签的示例文本。
+func normalizeAssistantTextForSig(text string) string {
+	text = strings.ReplaceAll(text, "\r\n", "\n")
+	const openTag = "<alma_notification>"
+	const closeTag = "</alma_notification>"
+	for {
+		idx := strings.LastIndex(text, openTag)
+		if idx < 0 {
+			break
+		}
+		rest := text[idx:]
+		end := strings.Index(rest, closeTag)
+		if end < 0 {
+			// 末尾未闭合的通知标签同样不进入客户端历史。
+			if strings.TrimSpace(text[:idx]) == "" {
+				break
+			}
+			text = text[:idx]
+			continue
+		}
+		if strings.TrimSpace(rest[end+len(closeTag):]) != "" {
+			break
+		}
+		text = text[:idx]
+	}
+	return strings.TrimSpace(text)
+}
+
 // assistantTextSig 返回助手回复正文的哈希签名，服务端续聊时用来确认客户端历史与本地会话一致。
 func assistantTextSig(text string) string {
-	text = strings.TrimSpace(text)
+	text = normalizeAssistantTextForSig(text)
 	if text == "" {
 		return ""
 	}
@@ -368,10 +398,120 @@ func assistantTextSig(text string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// continuationTail 判断客户端请求是否接续自 contSig 对应的那一轮回复：
-// 最后一条 assistant 消息正文签名一致且后面跟着新的用户消息时，返回该消息之后的尾部消息。
-func continuationTail(messages []model.Message, contSig string) ([]model.Message, bool) {
-	if contSig == "" {
+func chainSigMessageHash(msg model.Message) string {
+	role := strings.ToLower(strings.TrimSpace(string(msg.Role)))
+	text := strings.ReplaceAll(upstreamTextOfMessage(msg), "\r\n", "\n")
+	if role == "assistant" {
+		text = normalizeAssistantTextForSig(text)
+	} else {
+		text = strings.TrimSpace(text)
+	}
+	entry := struct {
+		Role       string           `json:"r"`
+		Text       string           `json:"t"`
+		ToolCallID string           `json:"tc,omitempty"`
+		ToolCalls  []model.ToolCall `json:"cs,omitempty"`
+		Images     []string         `json:"im,omitempty"`
+	}{
+		Role:       role,
+		Text:       text,
+		ToolCallID: msg.ToolCallID,
+		ToolCalls:  msg.ToolCalls,
+	}
+	for _, part := range msg.Content {
+		if part.ImageURL != "" {
+			entry.Images = append(entry.Images, part.ImageURL)
+		}
+	}
+	raw, _ := json.Marshal(entry)
+	return string(raw)
+}
+
+// historyChainSig 计算续聊锚点签名：只哈希「最近一条 user 消息 + 锚点 assistant 消息」，
+// 忽略 system/developer（客户端每轮注入时间、情绪、记忆会重写）以及更早的历史
+// （客户端会折叠/压缩超长工具输出，若全链哈希会导致续聊签名频繁失配、被迫全量重放）。
+// 防串会话由 convKey + accountID + model + contSig + 最近 user 锚点共同保证。
+func historyChainSig(messages []model.Message) string {
+	var nonSys []model.Message
+	for _, msg := range messages {
+		role := strings.ToLower(strings.TrimSpace(string(msg.Role)))
+		if role == "system" || role == "developer" {
+			continue
+		}
+		nonSys = append(nonSys, msg)
+	}
+	if len(nonSys) == 0 {
+		return ""
+	}
+	anchor := nonSys[len(nonSys)-1]
+	userIdx := -1
+	for i := len(nonSys) - 1; i >= 0; i-- {
+		if strings.ToLower(strings.TrimSpace(string(nonSys[i].Role))) == "user" {
+			userIdx = i
+			break
+		}
+	}
+	h := sha256.New()
+	h.Write([]byte("c2\x00"))
+	if userIdx >= 0 {
+		h.Write([]byte(chainSigMessageHash(nonSys[userIdx])))
+	}
+	h.Write([]byte{0})
+	h.Write([]byte(chainSigMessageHash(anchor)))
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func historyChainSigWithReply(messages []model.Message, replyText string) string {
+	full := make([]model.Message, 0, len(messages)+1)
+	full = append(full, messages...)
+	full = append(full, model.Message{Role: model.RoleAssistant, Content: []model.ContentPart{{Type: "text", Text: replyText}}})
+	return historyChainSig(full)
+}
+
+// acquireUpstreamSession 为某个上游会话加进程内互斥租约；已被占用时返回 nil（调用方应跳过该会话回退全量重放）。
+// 返回的 release 幂等，可安全重复调用。
+func (p *Provider) acquireUpstreamSession(accountID, conversationID string) func() {
+	if p == nil || conversationID == "" {
+		return func() {}
+	}
+	key := accountID + "\x00" + conversationID
+	p.sessionLeaseMu.Lock()
+	if p.sessionLeases == nil {
+		p.sessionLeases = make(map[string]bool)
+	}
+	if p.sessionLeases[key] {
+		p.sessionLeaseMu.Unlock()
+		return nil
+	}
+	p.sessionLeases[key] = true
+	p.sessionLeaseMu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			p.sessionLeaseMu.Lock()
+			delete(p.sessionLeases, key)
+			p.sessionLeaseMu.Unlock()
+		})
+	}
+}
+
+// continuationTail 判断客户端请求是否接续自 (contSig, chainSig) 对应的那一轮回复：
+// 最后一条 assistant 消息正文签名一致（忽略末尾 alma_notification）、锚点链签名
+// （最近一条 user 消息 + 该 assistant 消息）一致，且后面跟着新的用户消息时，
+// 返回该消息之后的尾部消息。chainSig 为空（升级前的旧会话记录）时不做服务端续聊，回退全量重放。
+func systemMessagesForResume(messages []model.Message) []model.Message {
+	var out []model.Message
+	for _, msg := range messages {
+		role := strings.ToLower(strings.TrimSpace(string(msg.Role)))
+		if role == "system" || role == "developer" {
+			out = append(out, msg)
+		}
+	}
+	return out
+}
+
+func continuationTail(messages []model.Message, contSig, chainSig string) ([]model.Message, bool) {
+	if contSig == "" || chainSig == "" {
 		return nil, false
 	}
 	for i := len(messages) - 1; i >= 0; i-- {
@@ -379,6 +519,9 @@ func continuationTail(messages []model.Message, contSig string) ([]model.Message
 			continue
 		}
 		if assistantTextSig(upstreamTextOfMessage(messages[i])) != contSig {
+			return nil, false
+		}
+		if historyChainSig(messages[:i+1]) != chainSig {
 			return nil, false
 		}
 		tail := messages[i+1:]
@@ -409,12 +552,17 @@ func (p *Provider) nativeContinuationEnabled() bool {
 	return p != nil && p.cfg != nil && p.cfg.NativeContinuation
 }
 
-func (p *Provider) persistNativeSession(ctx context.Context, convKey, convID, taskID, agentRunID, accountID string, requestSeq int, pending []map[string]any, protocol, contextID, userMessageID string, historyIDs []string, histories []map[string]any, autoResults []map[string]any, afterCompaction bool, family, modelKeyStr, contSig string) bool {
+// shouldCompressSwitch 返回本次全量重放是否属于「闸值换号」（绑定账号余额低于闸值而主动换号）。
+func (p *Provider) shouldCompressSwitch(ctx context.Context, convKey, accountID string) bool {
+	return p != nil && p.router != nil && p.router.ShouldCompressSwitch(ctx, convKey, accountID)
+}
+
+func (p *Provider) persistNativeSession(ctx context.Context, convKey, convID, taskID, agentRunID, accountID string, requestSeq int, pending []map[string]any, protocol, contextID, userMessageID string, historyIDs []string, histories []map[string]any, autoResults []map[string]any, afterCompaction bool, family, modelKeyStr, contSig, chainSig string) bool {
 	if p == nil || p.nativeSessions == nil {
 		return false
 	}
-	// 服务端续聊：只有带匹配签名（contSig）的完成轮才保留；关闭续聊时 contSig 为空，行为回到只保留 pending。
-	keep := contSig != "" && ((protocol == "v5" && contextID != "" && len(historyIDs) > 0) ||
+	// 服务端续聊：只有带匹配签名（contSig + chainSig）的完成轮才可续聊；pending 会话仍可凭工具结果续接。
+	keep := contSig != "" && chainSig != "" && ((protocol == "v5" && contextID != "" && len(historyIDs) > 0) ||
 		(protocol == "v3" && len(historyIDs) > 0))
 	if !keep {
 		keep = len(pending) > 0 && (taskID != "" || protocol == "v5" || contextID != "")
@@ -428,7 +576,7 @@ func (p *Provider) persistNativeSession(ctx context.Context, convKey, convID, ta
 		AccountID: accountID, RequestSeq: requestSeq, Pending: pending, Protocol: protocol,
 		ContextID: contextID, UserMessageID: userMessageID, HistoryIDs: historyIDs,
 		Histories: histories, AutoResults: autoResults, AfterCompaction: afterCompaction,
-		Family: family, Model: modelKeyStr, ContSig: contSig,
+		Family: family, Model: modelKeyStr, ContSig: contSig, ChainSig: chainSig,
 	})
 	return true
 }
@@ -446,8 +594,13 @@ func (p *Provider) postReplyConversationKey(req *model.ChatRequest, assistantTex
 	return convkey.MaterialFromMessages(req.ConversationNamespace, req.ConversationUser, msgs).Key(), true
 }
 
-func (p *Provider) clearNativeSessions(ctx context.Context, convKey, accountID, protocol string) {
+// clearNativeSessions 清理会话状态；传入 onlyConvID 时只删该上游会话，避免误删同 key 下其他对话的分支。
+func (p *Provider) clearNativeSessions(ctx context.Context, convKey, accountID, protocol string, onlyConvID ...string) {
 	if p == nil || p.nativeSessions == nil {
+		return
+	}
+	if len(onlyConvID) > 0 && onlyConvID[0] != "" {
+		_ = p.nativeSessions.Clear(ctx, convKey, onlyConvID[0])
 		return
 	}
 	list, err := p.nativeSessions.ListMeta(ctx, convKey)
@@ -461,6 +614,9 @@ func (p *Provider) clearNativeSessions(ctx context.Context, convKey, accountID, 
 		_ = p.nativeSessions.Clear(ctx, convKey, item.ConversationID)
 	}
 }
+
+// 文本退出码只匹配行首短命令摘要或 JSON exit_code 字段，避免 Read/Grep 读取的日志/代码正文里的 "exit code 1" 被误判失败并清空结果。
+var reNonZeroExitCode = regexp.MustCompile(`(?im)("exit_code"\s*:\s*[1-9][0-9]*\b|^[ \t]*(?:process\s+)?exit(?:ed)?(?:\s+with)?\s+code\s*[:=]?\s*[1-9][0-9]*\b)`)
 
 func toolResultFailedMessage(msg model.Message) bool {
 	text := strings.TrimSpace(upstreamTextOfMessage(msg))
@@ -476,7 +632,15 @@ func toolResultFailedMessage(msg model.Message) bool {
 		}
 	}
 	lower := strings.ToLower(text)
-	return strings.HasPrefix(lower, "error") || strings.HasPrefix(lower, "failed")
+	for _, prefix := range []string{"error:", "error\n", "error\r", "failed:", "failed\n", "failed\r", "script failed"} {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	if lower == "error" || lower == "failed" {
+		return true
+	}
+	return strings.Contains(lower, "command response error") || reNonZeroExitCode.MatchString(text)
 }
 
 func upstreamTextOfMessage(msg model.Message) string {

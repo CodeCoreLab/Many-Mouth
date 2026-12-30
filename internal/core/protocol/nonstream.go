@@ -16,6 +16,7 @@ type collectedEvents struct {
 	order        []int
 	usage        *model.Usage
 	finishReason string
+	truncated    bool
 }
 
 func collectEvents(events []model.ChatEvent) (*collectedEvents, error) {
@@ -40,6 +41,9 @@ func collectEvents(events []model.ChatEvent) (*collectedEvents, error) {
 		case model.EventFinish:
 			if ev.FinishReason != "" {
 				out.finishReason = ev.FinishReason
+			}
+			if ev.Truncated {
+				out.truncated = true
 			}
 		case model.EventError:
 			if ev.Err != nil {
@@ -106,6 +110,9 @@ func encodeAnthropicNonStream(req *model.ChatRequest, events []model.ChatEvent, 
 	}
 	stopReason := anthropicStopReason(reason)
 	if clipped && len(content) > 0 && content[0]["type"] != "tool_use" {
+		stopReason = "max_tokens"
+	}
+	if col.truncated {
 		stopReason = "max_tokens"
 	}
 	payload := map[string]any{
@@ -200,6 +207,9 @@ func encodeResponsesNonStream(req *model.ChatRequest, events []model.ChatEvent, 
 		status, incomplete = "incomplete", map[string]any{"reason": "max_output_tokens"}
 	case "content_filter":
 		status, incomplete = "incomplete", map[string]any{"reason": "content_filter"}
+	}
+	if col.truncated {
+		status, incomplete = "incomplete", map[string]any{"reason": "max_output_tokens"}
 	}
 	if clipped {
 		status, incomplete = "incomplete", map[string]any{"reason": "max_output_tokens"}

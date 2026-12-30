@@ -128,6 +128,9 @@ func (e *openAIStreamEncoder) Encode(ev model.ChatEvent) ([]byte, error) {
 		return nil, nil
 	case model.EventFinish:
 		e.finishReason = normalizeFinishReason(ev.FinishReason)
+		if ev.Truncated {
+			e.truncated = true
+		}
 		return nil, nil
 	}
 
@@ -195,12 +198,9 @@ func (e *openAIStreamEncoder) Finish() ([]byte, error) {
 	}
 	e.finished = true
 	if e.failed {
-		// 错误事件后补一个终态块，避免客户端一直停在思考中。
-		chunk, err := e.chunk(map[string]any{}, "stop", nil)
-		if err != nil {
-			return nil, err
-		}
-		return append(chunk, "data: [DONE]\n\n"...), nil
+		// 错误事件已经收尾，只补 SSE 结束标记；不能再伪造 finish_reason=stop，
+		// 否则客户端和监控会把上游失败当成正常结束。
+		return []byte("data: [DONE]\n\n"), nil
 	}
 	start, err := e.startChunk()
 	if err != nil {
@@ -213,7 +213,7 @@ func (e *openAIStreamEncoder) Finish() ([]byte, error) {
 	if e.toolCalls > 0 && reason == "stop" {
 		reason = "tool_calls"
 	}
-	if e.truncated && reason == "stop" {
+	if e.truncated && (reason == "stop" || reason == "tool_calls") {
 		reason = "length"
 	}
 	chunk, err := e.chunk(map[string]any{}, reason, openAIUsageMap(e.usage))
@@ -274,6 +274,7 @@ func encodeOpenAINonStreamWithMeta(req *model.ChatRequest, events []model.ChatEv
 	order := make([]int, 0)
 	var usage *model.Usage
 	finishReason := ""
+	sawTruncated := false
 	for _, ev := range events {
 		switch ev.Type {
 		case model.EventTextDelta:
@@ -294,6 +295,9 @@ func encodeOpenAINonStreamWithMeta(req *model.ChatRequest, events []model.ChatEv
 		case model.EventFinish:
 			if ev.FinishReason != "" {
 				finishReason = ev.FinishReason
+			}
+			if ev.Truncated {
+				sawTruncated = true
 			}
 		case model.EventError:
 			if ev.Err != nil {
@@ -342,7 +346,10 @@ func encodeOpenAINonStreamWithMeta(req *model.ChatRequest, events []model.ChatEv
 	if len(order) > 0 && finish == "stop" {
 		finish = "tool_calls"
 	}
-	if truncated && finish == "stop" {
+	if sawTruncated {
+		truncated = true
+	}
+	if truncated && (finish == "stop" || finish == "tool_calls") {
 		finish = "length"
 	}
 	result := map[string]any{

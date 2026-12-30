@@ -90,7 +90,11 @@ func (s *v5RecoverStream) Next(ctx context.Context) (model.ChatEvent, error) {
 				return s.stopWithError(503, "context_unavailable", ev.Err.Message)
 			}
 			s.rebuildsLeft--
-			s.clearLocalV5Sessions(ctx)
+			failedConvID := ""
+			if ider, ok := s.inner.(interface{ NativeConversationID() string }); ok {
+				failedConvID = ider.NativeConversationID()
+			}
+			s.clearLocalV5Sessions(ctx, failedConvID)
 			if s.reopenInner(true) {
 				continue
 			}
@@ -122,7 +126,8 @@ func (s *v5RecoverStream) reopenInner(rebuild bool) bool {
 	return true
 }
 
-func (s *v5RecoverStream) clearLocalV5Sessions(ctx context.Context) {
+// clearLocalV5Sessions 只清理本次失败的上游会话以及同 key 下本身不可续聊的死会话，不动有效兄弟分支。
+func (s *v5RecoverStream) clearLocalV5Sessions(ctx context.Context, failedConvID string) {
 	if s.p == nil || s.acct == nil {
 		return
 	}
@@ -130,8 +135,36 @@ func (s *v5RecoverStream) clearLocalV5Sessions(ctx context.Context) {
 	if convKey == "" {
 		convKey = s.req.RequestID
 	}
-	if convKey != "" {
-		s.p.clearNativeSessions(ctx, convKey, s.acct.ID, "v5")
+	if convKey == "" {
+		return
+	}
+	if failedConvID != "" {
+		s.p.clearNativeSessions(ctx, convKey, s.acct.ID, "v5", failedConvID)
+	}
+	pruneUnresumableV5Sessions(s.p, ctx, convKey, s.acct.ID)
+}
+
+// pruneUnresumableV5Sessions 回收没有 pending 工具待回传、且缺少完整续聊条件
+// （ContSig / ChainSig / HistoryIDs / ContextID 任一为空）的 V5 会话行；有效兄弟分支不受影响。
+func pruneUnresumableV5Sessions(p *Provider, ctx context.Context, convKey, accountID string) {
+	if p == nil || p.nativeSessions == nil || convKey == "" {
+		return
+	}
+	list, err := p.nativeSessions.ListMeta(ctx, convKey)
+	if err != nil {
+		return
+	}
+	for _, item := range list {
+		if item == nil || item.Protocol != "v5" || (accountID != "" && item.AccountID != accountID) {
+			continue
+		}
+		if len(item.Pending) > 0 {
+			continue
+		}
+		if item.ContSig != "" && item.ChainSig != "" && len(item.HistoryIDs) > 0 && item.ContextID != "" {
+			continue
+		}
+		_ = p.nativeSessions.Clear(ctx, convKey, item.ConversationID)
 	}
 }
 
@@ -178,21 +211,6 @@ func (s *v5RecoverStream) AfterCompaction() bool {
 		return hs.AfterCompaction()
 	}
 	return false
-}
-
-func pruneReplacedV5Sessions(p *Provider, ctx context.Context, convKey, accountID, modelKey, keepConvID string) {
-	if p == nil || p.nativeSessions == nil || convKey == "" {
-		return
-	}
-	list, err := p.nativeSessions.ListMeta(ctx, convKey)
-	if err != nil {
-		return
-	}
-	for _, item := range list {
-		if item != nil && item.Protocol == "v5" && item.AccountID == accountID && item.Model == modelKey && item.ConversationID != keepConvID {
-			_ = p.nativeSessions.Clear(ctx, convKey, item.ConversationID)
-		}
-	}
 }
 
 func (s *v5RecoverStream) UsageSessionID() string {

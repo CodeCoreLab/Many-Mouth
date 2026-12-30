@@ -310,10 +310,14 @@ func fetchIDEAll(ctx context.Context, client *http.Client, ep Endpoints, token, 
 	return result
 }
 
-func fetchIDEAllChecked(ctx context.Context, client *http.Client, ep Endpoints, token, userID string, device account.DeviceProfile, functions []string) (map[string][]map[string]any, error) {
+func fetchIDEAllChecked(ctx context.Context, client *http.Client, ep Endpoints, token, userID string, device account.DeviceProfile, functions []string, batchFns ...string) (map[string][]map[string]any, error) {
 	result := map[string][]map[string]any{}
+	reqFunctions := functions
+	if len(batchFns) > 0 {
+		reqFunctions = batchFns
+	}
 	body := map[string]any{
-		"functions": functions, "mode_type": 0, "access_type": 1,
+		"functions": reqFunctions, "mode_type": 0, "access_type": 1,
 		"ab_force_vids": "", "ab_autotest_advanced_mode": 0,
 		"agent_type": "", "current_config_info": map[string]any{"config_name": "", "is_custom_model": false},
 	}
@@ -408,7 +412,9 @@ func FetchCatalog(ctx context.Context, ep Endpoints, token, userID string, devic
 		}
 		sort.Strings(rest)
 		functions = append(functions, rest...)
-		rowsByFunction, ideErr := fetchIDEAllChecked(ctx, client, ep, token, userID, device, functions)
+		// 批量接口请求函数清单对齐官方 7 项；目录分组仍只消费 IDEGroups 内的函数。
+		batchFunctions := []string{"builder", "builder_v3", "chat_v3", "code_reviewer", "code_review_summary", "refactor", "solo_agent"}
+		rowsByFunction, ideErr := fetchIDEAllChecked(ctx, client, ep, token, userID, device, functions, batchFunctions...)
 		if ideErr != nil {
 			for _, meta := range IDEGroups {
 				errorsMap[meta[0]] = truncateStr(ideErr.Error(), 300)

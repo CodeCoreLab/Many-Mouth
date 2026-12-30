@@ -23,6 +23,9 @@ func TestV3ImplicitSessionPersistedUnderPostReplyKey(t *testing.T) {
 	var mu sync.Mutex
 	var bodies []map[string]any
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if replyNativeState(w, r) {
+			return
+		}
 		body := decodeCapturedNativeBody(t, r)
 		mu.Lock()
 		idx := len(bodies)

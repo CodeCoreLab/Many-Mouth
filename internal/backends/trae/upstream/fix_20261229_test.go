@@ -70,7 +70,7 @@ func TestNativeBuildCommitBodyOfficialShape(t *testing.T) {
 	if _, ok := imgs[0]["media_type"]; ok {
 		t.Fatalf("image item should not carry media_type: %#v", imgs[0])
 	}
-	if trs[1]["toolcall_status"] != "failed" || trs[1]["toolcall_resp"] != "command failed" {
+	if trs[1]["toolcall_status"] != "failed" || trs[1]["toolcall_resp"] != "" || trs[1]["toolcall_error_message"] != "command failed" {
 		t.Fatalf("failed tr = %#v", trs[1])
 	}
 }

@@ -157,6 +157,11 @@ func parseOpenAIContent(raw json.RawMessage) ([]model.ContentPart, error) {
 			return nil, err
 		}
 		return []model.ContentPart{{Type: "text", Text: s}}, nil
+	case '{':
+		if part, ok := convertOpenAIBlock(t); ok {
+			return []model.ContentPart{part}, nil
+		}
+		return nil, nil
 	case '[':
 		var blocks []json.RawMessage
 		if err := json.Unmarshal(t, &blocks); err != nil {

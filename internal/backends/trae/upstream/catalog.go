@@ -13,7 +13,6 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -29,6 +28,7 @@ func addTraeSDKBaseHeaders(h map[string]string) {
 	h["x-lgw-req-sdk-type"] = "3"
 	h["x-lscbd-aid"] = "787976"
 	h["x-lscbd-platform"] = "windows"
+	h["x-neptune"] = config.TraeNeptuneValue
 }
 
 func IDEHeaders(ep Endpoints, token, userID string, device account.DeviceProfile, function, requestID, channel string) map[string]string {
@@ -148,7 +148,7 @@ func batchDetailHeaders(ep Endpoints, token, userID string, device account.Devic
 	h["x-harness"] = "1"
 	h["x-agent-host-type"] = "0"
 	h["x-bridge-transport"] = "aha"
-	h["Referer"] = strings.TrimRight(DefaultModelGateway, "/") + "/api/ide/v1/batch_get_detail_param"
+	h["Referer"] = refererForGateway(ep.ModelGateway, "/api/ide/v1/batch_get_detail_param")
 	h["sec-fetch-dest"] = "empty"
 	h["sec-fetch-mode"] = "no-cors"
 	h["sec-fetch-site"] = "none"

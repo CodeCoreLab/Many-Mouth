@@ -2,6 +2,7 @@ package upstream
 
 import (
 	"encoding/json"
+	"log"
 	"strings"
 
 	"github.com/many-mouth/many-mouth/internal/core/model"
@@ -234,6 +235,8 @@ func (t *Translator) streamCallParams(data map[string]any) []model.ChatEvent {
 			continue
 		}
 		if _, streamed := record.streamedValues[key]; streamed && key != openKey {
+			// 已闭合的字段又在变长：已下发的 JSON 无法回头追加，
+			// 收尾时按最终值重发同名键覆盖（见 finishStreamedArguments）。
 			continue
 		}
 		if !t.streamableField(name, key) {
@@ -242,18 +245,23 @@ func (t *Translator) streamCallParams(data map[string]any) []model.ChatEvent {
 		grew = append(grew, grewField{key, value})
 	}
 	var out []model.ChatEvent
+	// 先补当前未闭合字段的增量：同一帧里既有老字段增长又有新字段出现时，
+	// 不能先闭合老字段，否则老字段后续增长只能靠收尾重发。
+	initialOpen := openKey
 	for _, item := range grew {
-		key, value := item.key, item.value
-		if value == "" {
+		if item.key != initialOpen || item.value == "" {
 			continue
 		}
-		if key == openKey {
-			emitted := record.streamedValues[key]
-			if !strings.HasPrefix(value, emitted) || len(value) <= len(emitted) {
-				continue
-			}
-			record.streamedValues[key] = value
-			out = append(out, t.emitArgsFragment(record, jsonStringFragment(value[len(emitted):]))...)
+		emitted := record.streamedValues[item.key]
+		if !strings.HasPrefix(item.value, emitted) || len(item.value) <= len(emitted) {
+			continue
+		}
+		record.streamedValues[item.key] = item.value
+		out = append(out, t.emitArgsFragment(record, jsonStringFragment(item.value[len(emitted):]))...)
+	}
+	for _, item := range grew {
+		key, value := item.key, item.value
+		if key == initialOpen || value == "" {
 			continue
 		}
 		if _, streamed := record.streamedValues[key]; streamed {
@@ -294,17 +302,40 @@ func (t *Translator) finishStreamedArguments(record *streamCallRecord, parsed ma
 	}
 	openKey := record.openKey
 	var suffix strings.Builder
+	// completed 记录已经完整出现在已下发 JSON 里的字段；其余字段（从未下发的、
+	// 以及闭合后又继续增长的）在收尾时按最终值补发。重发的键名与前面重复，
+	// JSON 解析按后写覆盖先写，保证最终参数完整。
+	completed := map[string]bool{}
 	if openKey != "" {
-		finalValue, ok := parsed[openKey]
 		emitted := record.streamedValues[openKey]
-		if finalStr, isStr := finalValue.(string); ok && isStr && strings.HasPrefix(finalStr, emitted) {
+		if finalStr, ok := parsed[openKey].(string); ok && strings.HasPrefix(finalStr, emitted) {
 			suffix.WriteString(jsonStringFragment(finalStr[len(emitted):]))
+			completed[openKey] = true
+		} else {
+			// 最终参数没有以已下发内容为前缀：上游或拼装阶段少了一段，记录便于定位。
+			finalLen := -1
+			if finalStr, ok := parsed[openKey].(string); ok {
+				finalLen = len(finalStr)
+			}
+			log.Printf("[trae] native v5 streamed args mismatch: tool=%s key=%s emitted_bytes=%d final_bytes=%d", name, openKey, len(emitted), finalLen)
 		}
 		suffix.WriteString("\"")
 	}
-	emittedKeys := record.streamedValues
+	for key, emitted := range record.streamedValues {
+		if key == openKey || completed[key] {
+			continue
+		}
+		finalStr, ok := parsed[key].(string)
+		if ok && finalStr == emitted {
+			completed[key] = true
+			continue
+		}
+		if !ok || len(finalStr) < len(emitted) {
+			log.Printf("[trae] native v5 streamed args shorter than emitted: tool=%s key=%s emitted_bytes=%d final_bytes=%d", name, key, len(emitted), len(finalStr))
+		}
+	}
 	for _, key := range finishArgumentKeys(parsed, parsedOrder) {
-		if _, ok := emittedKeys[key]; ok {
+		if completed[key] {
 			continue
 		}
 		value := parsed[key]

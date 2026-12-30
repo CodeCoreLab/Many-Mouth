@@ -66,7 +66,32 @@ func SplitModelPrefix(name string) (string, string) {
 	return "", requested
 }
 
+// IsAutoResolved 判断解析结果是否为 Auto 自动选模型模式。
+func IsAutoResolved(resolved *ResolvedModel) bool {
+	if resolved == nil {
+		return false
+	}
+	if flag, ok := resolved.Entry["is_auto"].(bool); ok && flag {
+		return true
+	}
+	return strings.TrimSpace(resolved.ConfigName) == "" && strings.TrimSpace(resolved.ModelName) == ""
+}
+
+func autoResolvedModel(channel string) *ResolvedModel {
+	channel = strings.ToLower(strings.TrimSpace(channel))
+	switch channel {
+	case "ide", "solo", "agent":
+	default:
+		channel = "ide"
+	}
+	return &ResolvedModel{
+		RawChatFunction: "solo_agent", ConfigSource: 1, Channel: channel,
+		Entry: map[string]any{"is_auto": true},
+	}
+}
+
 // ResolveModel 在目录快照中解析模型 ID，规则参考 ide_chat.py resolve_model。
+// 另支持显式 Auto 模式：模型名 "auto" / "ide-auto" / "solo-auto" / "agent-auto" / "trae-auto"。
 func ResolveModel(catalog map[string]any, requested string, preferMax bool, channel string) *ResolvedModel {
 	requested = strings.TrimSpace(requested)
 	if requested == "" {
@@ -77,13 +102,23 @@ func ResolveModel(catalog map[string]any, requested string, preferMax bool, chan
 		if rest == "" {
 			return nil
 		}
+		if strings.EqualFold(rest, "auto") {
+			return autoResolvedModel(channel)
+		}
 		return resolveModelInChannel(catalog, rest, preferMax, "ide")
 	}
 	if prefixed, stripped := SplitModelPrefix(requested); prefixed != "" {
 		channel = prefixed
 		requested = stripped
 	} else if channel == "" {
-		return nil
+		if strings.EqualFold(requested, "auto") {
+			channel = "ide"
+		} else {
+			return nil
+		}
+	}
+	if strings.EqualFold(requested, "auto") {
+		return autoResolvedModel(channel)
 	}
 	return resolveModelInChannel(catalog, requested, preferMax, channel)
 }
@@ -568,8 +603,14 @@ func (t *Translator) expandCalls(name string, arguments any) []expandedCall {
 func (t *Translator) addExpanded(name string, arguments any, callID string) []model.ChatEvent {
 	t.initState()
 	var out []model.ChatEvent
-	for _, item := range t.expandCalls(name, arguments) {
-		out = append(out, t.addCall(item.name, item.arguments, callID)...)
+	expanded := t.expandCalls(name, arguments)
+	for i, item := range expanded {
+		subID := callID
+		if callID != "" && len(expanded) > 1 {
+			// multi_tool_use.parallel 展开多个子调用时必须使用各自独立的 ID，避免共用 Index/ID 串参数。
+			subID = fmt.Sprintf("%s_%d", callID, i+1)
+		}
+		out = append(out, t.addCall(item.name, item.arguments, subID)...)
 	}
 	return out
 }

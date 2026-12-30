@@ -1,6 +1,8 @@
 package config
 
 import (
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -30,6 +32,8 @@ const (
 	TraeDefaultUsageAPIHost = "https://trae-api-cn.mchost.guru"
 	TraeLegacyUsageAPIHost  = "https://api5-normal.mchost.guru"
 	TraeDefaultWebOrigin    = "https://solo.trae.cn"
+	// TraeNeptuneValue 是官方客户端固定风控头 x-neptune 的值（3.4.46 抓包恒为该常量）。
+	TraeNeptuneValue = "-11|50:51:59:00:09"
 	// TraeBootConfigMasticateKey 是官方 boot-config 中 masticate 主密钥的键名。
 	TraeBootConfigMasticateKey = "mics_sj3gy"
 	// TraeNativeMasterKeyHex 是原生通道 masticate 请求体加密主密钥兜底值。
@@ -264,6 +268,45 @@ func TraeBootConfigValue(key string) string {
 		return strings.TrimSpace(snapshot[key])
 	}
 	return ""
+}
+
+// DecodeNativeMasterKey 解析 32 字节原生主密钥：支持 64 位 hex（可带 hex: 前缀）、base64（可带 base64: 前缀）或原始 32 字节字符串。
+func DecodeNativeMasterKey(raw string) ([]byte, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, false
+	}
+	lower := strings.ToLower(raw)
+	if strings.HasPrefix(lower, "hex:") {
+		raw = strings.TrimSpace(raw[4:])
+		if key, err := hex.DecodeString(raw); err == nil && len(key) == 32 {
+			return key, true
+		}
+		return nil, false
+	}
+	if strings.HasPrefix(lower, "base64:") {
+		raw = strings.TrimSpace(raw[7:])
+	}
+	if len(raw) == 64 {
+		if key, err := hex.DecodeString(raw); err == nil && len(key) == 32 {
+			return key, true
+		}
+	}
+	for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding} {
+		if key, err := enc.DecodeString(raw); err == nil && len(key) == 32 {
+			return key, true
+		}
+	}
+	if len(raw) == 32 {
+		return []byte(raw), true
+	}
+	return nil, false
+}
+
+// ValidNativeMasterKey 判断字符串是否能解析为合法的 32 字节主密钥。
+func ValidNativeMasterKey(raw string) bool {
+	_, ok := DecodeNativeMasterKey(raw)
+	return ok
 }
 
 // TraeCloudUserAgent 返回官方云端通道 User-Agent（TraeClient/TTNet），支持环境变量覆盖。

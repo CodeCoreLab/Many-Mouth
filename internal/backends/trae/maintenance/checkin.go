@@ -471,7 +471,7 @@ func (a *AutoCheckin) poolEnabledMap(ctx context.Context) map[string]bool {
 // autoCheckinEligible 判断账号是否参与自动签到。
 //
 // 积分用尽的账号由 MarkCreditsExhaustedIfZero / MarkFailure 标为 status=disabled 且带
-// cooldown_until（到期自动恢复），面板上显示为「用尽·仅签到」，因此仍要自动签到；
+// cooldown_until（到期自动恢复，默认 7 天；余额刷新大于 500 时也会提前解除），面板上显示为「用尽·仅签到」，因此仍要自动签到；
 // 手动停用（disabled 且无 cooldown_until）、待重登、已失效的账号不签到。
 func autoCheckinEligible(status string, cooldownUntil int64) bool {
 	switch status {

@@ -2,10 +2,13 @@ package gateway
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/many-mouth/many-mouth/internal/core/config"
@@ -18,6 +21,7 @@ type pendingTool struct {
 	id       string
 	name     string
 	args     strings.Builder
+	emitted  int
 	opened   bool // 调用头（id/name）已下发给客户端
 	streamed bool // 已有参数增量下发给客户端
 	done     bool
@@ -35,6 +39,8 @@ type postProcessStream struct {
 	toolsRequired  bool
 	schemas        map[string]any
 	pending        map[int]*pendingTool
+	finished       map[int]bool
+	lowerNames     map[string]string
 	dropped        map[int]bool
 	order          []int
 	queue          []model.ChatEvent
@@ -59,13 +65,27 @@ func newPostProcessStream(req *model.ChatRequest, inner model.ChatStream, cfg *c
 	}
 	s := &postProcessStream{
 		inner: inner, reasoningAs: reasoningAs, strictToolArgs: strict,
-		pending: map[int]*pendingTool{}, dropped: map[int]bool{}, schemas: map[string]any{},
+		pending: map[int]*pendingTool{}, finished: map[int]bool{}, dropped: map[int]bool{},
+		schemas: map[string]any{}, lowerNames: map[string]string{},
 		queueNotice: req != nil && req.Stream,
 	}
 	if req == nil {
 		return s
 	}
 	if !web {
+		lowerCount := map[string]int{}
+		for _, tool := range req.Tools {
+			name := strings.TrimSpace(tool.Function.Name)
+			if name != "" {
+				lowerCount[strings.ToLower(name)]++
+				s.lowerNames[strings.ToLower(name)] = name
+			}
+		}
+		for k, n := range lowerCount {
+			if n > 1 {
+				delete(s.lowerNames, k)
+			}
+		}
 		for _, tool := range req.Tools {
 			name := strings.TrimSpace(tool.Function.Name)
 			if name == "" {
@@ -165,10 +185,7 @@ func (s *postProcessStream) allowedTool(name string) bool {
 
 func (s *postProcessStream) handleTool(ev model.ChatEvent) {
 	tc := ev.ToolCall
-	if tc == nil {
-		return
-	}
-	if s.dropped[tc.Index] {
+	if tc == nil || s.dropped[tc.Index] || s.finished[tc.Index] {
 		return
 	}
 	item := s.pending[tc.Index]
@@ -181,7 +198,11 @@ func (s *postProcessStream) handleTool(ev model.ChatEvent) {
 		item.id = tc.ID
 	}
 	if tc.Name != "" {
-		item.name = tc.Name
+		name := tc.Name
+		if canon, ok := s.lowerNames[strings.ToLower(name)]; ok {
+			name = canon
+		}
+		item.name = name
 	}
 	if item.name != "" && !s.allowedTool(item.name) {
 		s.dropped[tc.Index] = true
@@ -193,52 +214,67 @@ func (s *postProcessStream) handleTool(ev model.ChatEvent) {
 		s.finishTool(tc.Index, item, tc.Arguments)
 		return
 	}
-	if item.name == "" {
-		// 没有名字无法路由，也不应下发调用头。
-		return
+	if tc.Arguments != "" {
+		item.args.WriteString(tc.Arguments)
 	}
-	if tc.Arguments == "" {
-		// tool_call_start：调用头立即转发，让首字预检与客户端尽早看到。
-		if !item.opened {
-			item.opened = true
-			s.queue = append(s.queue, model.ChatEvent{
-				Type:     model.EventToolCallDelta,
-				ToolCall: &model.ToolCallDelta{Index: tc.Index, ID: item.id, Name: item.name},
-			})
-		}
+	s.flushTool(item, tc.Index)
+}
+
+// flushTool 在 id 与 name 都齐备后再下发调用头，随后按顺序补发缓存的参数增量，
+// 避免参数早于 name 到达被丢弃，或空 ID 头让下游编码器永远等不到 id。
+func (s *postProcessStream) flushTool(item *pendingTool, index int) {
+	if item == nil || item.name == "" || item.id == "" {
 		return
 	}
 	if !item.opened {
 		item.opened = true
 		s.queue = append(s.queue, model.ChatEvent{
 			Type:     model.EventToolCallDelta,
-			ToolCall: &model.ToolCallDelta{Index: tc.Index, ID: item.id, Name: item.name},
+			ToolCall: &model.ToolCallDelta{Index: index, ID: item.id, Name: item.name},
 		})
 	}
-	item.args.WriteString(tc.Arguments)
-	item.streamed = true
-	s.queue = append(s.queue, model.ChatEvent{
-		Type:     model.EventToolCallDelta,
-		ToolCall: &model.ToolCallDelta{Index: tc.Index, Arguments: tc.Arguments},
-	})
+	raw := item.args.String()
+	if len(raw) > item.emitted {
+		delta := raw[item.emitted:]
+		item.emitted = len(raw)
+		item.streamed = true
+		s.queue = append(s.queue, model.ChatEvent{
+			Type:     model.EventToolCallDelta,
+			ToolCall: &model.ToolCallDelta{Index: index, Arguments: delta},
+		})
+	}
 }
 
-// finishTool 处理调用收尾：未增量下发时按 schema 规范化后一次性下发；
-// 已增量下发时只补收尾标记，避免重复参数。
 func (s *postProcessStream) finishTool(index int, item *pendingTool, finalArgs string) {
-	if item == nil || item.done {
-		return
-	}
-	if item.name == "" {
-		delete(s.pending, index)
-		return
-	}
-	if !s.allowedTool(item.name) {
-		delete(s.pending, index)
+	if item == nil || item.done || s.finished[index] {
 		return
 	}
 	item.done = true
+	s.finished[index] = true
+	if item.name == "" || !s.allowedTool(item.name) {
+		delete(s.pending, index)
+		return
+	}
+	// Done 事件可能携带未下发的尾部分片（增量）或全量快照，先并入 item.args 再统一算未下发后缀。
+	if finalArgs != "" {
+		cur := item.args.String()
+		switch {
+		case strings.HasPrefix(finalArgs, cur):
+			item.args.Reset()
+			item.args.WriteString(finalArgs)
+		case finalArgs != cur:
+			item.args.WriteString(finalArgs)
+		}
+	}
 	if item.streamed {
+		raw := item.args.String()
+		if len(raw) > item.emitted {
+			s.queue = append(s.queue, model.ChatEvent{
+				Type:     model.EventToolCallDelta,
+				ToolCall: &model.ToolCallDelta{Index: index, Arguments: raw[item.emitted:]},
+			})
+			item.emitted = len(raw)
+		}
 		s.emittedTool = true
 		delete(s.pending, index)
 		s.queue = append(s.queue, model.ChatEvent{
@@ -247,10 +283,11 @@ func (s *postProcessStream) finishTool(index int, item *pendingTool, finalArgs s
 		})
 		return
 	}
-	rawArgs := finalArgs
-	if rawArgs == "" {
-		rawArgs = item.args.String()
+	if item.id == "" {
+		sum := sha256.Sum256([]byte(item.name + "\x00" + strconv.Itoa(index) + "\x00" + item.args.String()))
+		item.id = "call_" + hex.EncodeToString(sum[:])[:24]
 	}
+	rawArgs := item.args.String()
 	if rawArgs == "" {
 		rawArgs = "{}"
 	}
@@ -278,9 +315,11 @@ func (s *postProcessStream) finishTool(index int, item *pendingTool, finalArgs s
 	}
 	s.emittedTool = true
 	tc := &model.ToolCallDelta{Index: index, Arguments: argsText, Done: true}
+	// 调用头已在 flushTool 下发过时只补参数，避免客户端把 id/name 重复拼接两遍。
 	if !item.opened {
 		tc.ID = item.id
 		tc.Name = item.name
+		item.opened = true
 	}
 	delete(s.pending, index)
 	s.queue = append(s.queue, model.ChatEvent{Type: model.EventToolCallDelta, ToolCall: tc})
@@ -289,21 +328,9 @@ func (s *postProcessStream) finishTool(index int, item *pendingTool, finalArgs s
 func (s *postProcessStream) finalize() {
 	s.done = true
 	for _, index := range s.order {
-		item := s.pending[index]
-		if item == nil {
-			continue
+		if item := s.pending[index]; item != nil {
+			s.finishTool(index, item, "")
 		}
-		if item.streamed {
-			item.done = true
-			s.emittedTool = true
-			delete(s.pending, index)
-			s.queue = append(s.queue, model.ChatEvent{
-				Type:     model.EventToolCallDone,
-				ToolCall: &model.ToolCallDelta{Index: index, Done: true},
-			})
-			continue
-		}
-		s.finishTool(index, item, "")
 	}
 	if s.failed {
 		return
@@ -334,8 +361,11 @@ func (s *postProcessStream) finalize() {
 		return
 	}
 	reason := s.finishReason
-	if s.emittedTool {
+	if s.emittedTool && reason != "length" && reason != "content_filter" && !s.truncated {
 		reason = "tool_calls"
+	}
+	if s.truncated && (reason == "" || reason == "stop" || reason == "tool_calls") {
+		reason = "length"
 	} else if s.invalidArgs && (reason == "" || reason == "stop") {
 		reason = "length"
 	}

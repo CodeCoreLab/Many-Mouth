@@ -28,7 +28,7 @@ func TestSettingsDefaultsMatchRelayCompat(t *testing.T) {
 		"max_concurrency": float64(0), "billing_scan_seconds": float64(0), "model_catalog_ttl": float64(0), "refresh_interval": float64(0),
 		"checkin_auto": false, "checkin_auto_time": "09:00,21:00", "checkin_ungrouped": true,
 		"credit_refresh_times": "10:00", "token_refresh_times": "10:30",
-		"schedule_jitter_minutes": float64(60), "account_stagger_seconds": float64(30), "account_jitter_seconds": float64(90),
+		"schedule_jitter_minutes": float64(10), "account_stagger_seconds": float64(10), "account_jitter_seconds": float64(10),
 		"endpoint": cfg.Endpoint, "prefix_path": cfg.PrefixPath, "platform": cfg.Platform,
 		"user_agent": cfg.UserAgent, "ide_version": cfg.IDEVersion,
 		"account_min_interval":         float64(1),

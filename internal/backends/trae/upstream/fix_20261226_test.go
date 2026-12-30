@@ -184,15 +184,15 @@ func TestV5RunContextToolListPassesRiskMinimum(t *testing.T) {
 	rc := V5BuildRunContext(&ResolvedModel{ConfigName: "cfg"}, nil)
 	caps := rc["capabilities"].(map[string]any)
 	list, ok := caps["available_tool_list"].([]string)
-	if !ok || len(list) < 100 {
-		t.Fatalf("V5 available_tool_list must include full builtin list, got len=%d", len(list))
+	if !ok || len(list) < 10 {
+		t.Fatalf("V5 available_tool_list must have >=10 items to pass risk check, got len=%d", len(list))
 	}
 	seen := map[string]bool{}
 	for _, n := range list {
 		seen[n] = true
 	}
-	if !seen[V5SearchTool] || !seen[V5DeferTool] || !seen["Read"] {
-		t.Fatalf("V5 available_tool_list missing required entries: ToolSearch=%v Defer=%v Read=%v", seen[V5SearchTool], seen[V5DeferTool], seen["Read"])
+	if !seen[V5SearchTool] || !seen[V5DeferTool] || seen["Read"] || seen["Shell"] {
+		t.Fatalf("V5 available_tool_list should include ToolSearch/Defer without bare builtins: ToolSearch=%v Defer=%v Read=%v Shell=%v", seen[V5SearchTool], seen[V5DeferTool], seen["Read"], seen["Shell"])
 	}
 }
 

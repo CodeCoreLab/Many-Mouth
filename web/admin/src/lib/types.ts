@@ -290,10 +290,14 @@ export type CreditSummary = {
   week_net: number | null;
   month_net: number | null;
   entries: CreditEntry[];
+  /** 是否有一轮积分刷新正在进行 */
+  refreshing?: boolean;
   accounts?: {
     account_id: string;
     balance: number;
     plan?: string;
+    /** 该账号当前是否正在刷新积分 */
+    refreshing?: boolean;
     expiring?: { name: string; remaining: number; expire_at: number }[];
   }[];
 };

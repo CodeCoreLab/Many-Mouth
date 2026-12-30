@@ -17,8 +17,9 @@ func isNativeRewriteError(err *model.APIError) bool {
 	if err == nil {
 		return false
 	}
+	// history_missing（服务端找不到上下文）不在此列：不再同账号重建，直接交给网关换号后裁切重放。
 	switch err.Code {
-	case "reasoning_only", "tool_call_failed", "unrecognized_tool_call", "history_missing":
+	case "reasoning_only", "tool_call_failed", "unrecognized_tool_call", "tool_required":
 		return true
 	}
 	return false
@@ -26,12 +27,13 @@ func isNativeRewriteError(err *model.APIError) bool {
 
 // nativeRewriteStream 在同请求内对只出思考/调用被截断/参数写坏的原生轮次重建。
 type nativeRewriteStream struct {
-	inner        model.ChatStream
-	opened       bool
-	rewrites     int
-	max          int
-	beforeReopen func()
-	reopen       func(attempt int) (model.ChatStream, bool)
+	inner          model.ChatStream
+	opened         bool
+	rewrites       int
+	max            int
+	beforeReopen   func()
+	reopen         func(attempt int) (model.ChatStream, bool)
+	reopenWithCode func(attempt int, errCode string) (model.ChatStream, bool)
 }
 
 func (s *nativeRewriteStream) Next(ctx context.Context) (model.ChatEvent, error) {
@@ -43,12 +45,20 @@ func (s *nativeRewriteStream) Next(ctx context.Context) (model.ChatEvent, error)
 		if ev.Type == model.EventToolCallDelta && ev.ToolCall != nil && (ev.ToolCall.ID != "" || ev.ToolCall.Name != "") {
 			s.opened = true
 		}
-		if ev.Type == model.EventError && isNativeRewriteError(ev.Err) && s.rewrites < s.max && s.reopen != nil {
-			if ev.Err.Code == "reasoning_only" || !s.opened {
+		if ev.Type == model.EventError && isNativeRewriteError(ev.Err) && s.rewrites < s.max && (s.reopen != nil || s.reopenWithCode != nil) {
+			// 已向下游发出过工具调用头后不能再原地拼接重开的新流，否则两轮工具事件混流损坏。
+			if !s.opened {
 				if s.beforeReopen != nil {
 					s.beforeReopen()
 				}
-				if next, ok := s.reopen(s.rewrites); ok && next != nil {
+				var next model.ChatStream
+				var ok bool
+				if s.reopenWithCode != nil {
+					next, ok = s.reopenWithCode(s.rewrites, ev.Err.Code)
+				} else {
+					next, ok = s.reopen(s.rewrites)
+				}
+				if ok && next != nil {
 					_ = s.inner.Close()
 					s.inner = next
 					s.rewrites++
@@ -104,6 +114,13 @@ func (s *peekedStream) Close() error { return s.inner.Close() }
 func (s *peekedStream) UsageSessionID() string {
 	if p, ok := s.inner.(interface{ UsageSessionID() string }); ok {
 		return p.UsageSessionID()
+	}
+	return ""
+}
+
+func (s *peekedStream) NativeConversationID() string {
+	if p, ok := s.inner.(interface{ NativeConversationID() string }); ok {
+		return p.NativeConversationID()
 	}
 	return ""
 }
@@ -375,6 +392,21 @@ type nativeChatStream struct {
 	afterComp   bool
 	// text 累积已下发的正文增量，结束后用来生成服务端续聊的匹配签名（只在发送 goroutine 内读写）。
 	text strings.Builder
+
+	convID       string
+	leaseOnce    sync.Once
+	leaseRelease func()
+}
+
+// NativeConversationID 返回该流对应的上游 conversation_id（用于精确清理坏上下文）。
+func (s *nativeChatStream) NativeConversationID() string { return s.convID }
+
+func (s *nativeChatStream) releaseLease() {
+	s.leaseOnce.Do(func() {
+		if s.leaseRelease != nil {
+			s.leaseRelease()
+		}
+	})
 }
 
 // textSnapshot 返回已下发的正文全文。
@@ -442,12 +474,14 @@ func (s *nativeChatStream) finish() { s.finished = true }
 
 func (s *nativeChatStream) Next(ctx context.Context) (model.ChatEvent, error) {
 	if s.done.Load() {
+		s.releaseLease()
 		return model.ChatEvent{}, io.EOF
 	}
 	select {
 	case ev, ok := <-s.out:
 		if !ok {
 			s.done.Store(true)
+			s.releaseLease()
 			return model.ChatEvent{}, io.EOF
 		}
 		if ev.Type == model.EventFinish {
@@ -460,6 +494,7 @@ func (s *nativeChatStream) Next(ctx context.Context) (model.ChatEvent, error) {
 		case ev, ok := <-s.out:
 			if !ok {
 				s.done.Store(true)
+				s.releaseLease()
 				return model.ChatEvent{}, io.EOF
 			}
 			if ev.Type == model.EventFinish {
@@ -469,6 +504,7 @@ func (s *nativeChatStream) Next(ctx context.Context) (model.ChatEvent, error) {
 		default:
 		}
 		s.done.Store(true)
+		s.releaseLease()
 		return model.ChatEvent{}, ctx.Err()
 	}
 }
@@ -478,6 +514,7 @@ func (s *nativeChatStream) Close() error {
 	if s.cancel != nil {
 		s.cancel()
 	}
+	s.releaseLease()
 	return nil
 }
 

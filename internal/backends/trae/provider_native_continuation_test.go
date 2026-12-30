@@ -83,6 +83,20 @@ func decodeCapturedNativeBody(t *testing.T, r *http.Request) map[string]any {
 	return body
 }
 
+// replyNativeState 为 V3 续聊握手的两个状态接口返回明文 JSON；命中时返回 true。
+func replyNativeState(w http.ResponseWriter, r *http.Request) bool {
+	w.Header().Set("Content-Type", "application/json")
+	switch r.URL.Path {
+	case "/api/agent/v3/query_history_state":
+		_, _ = io.WriteString(w, `{"missing":null,"code":null,"message":null}`)
+		return true
+	case "/api/agent/v3/sync_history_state":
+		_, _ = io.WriteString(w, `{"code":null,"message":"History state synced successfully"}`)
+		return true
+	}
+	return false
+}
+
 func capturedStringList(v any) []string {
 	switch list := v.(type) {
 	case []string:
@@ -127,6 +141,9 @@ func TestV3ServerContinuationUsesHistoryIDList(t *testing.T) {
 	var bodies []map[string]any
 	replies := []string{"answer one", "answer two", "answer three"}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if replyNativeState(w, r) {
+			return
+		}
 		if r.URL.Path != "/api/agent/v3/create_agent_task" {
 			t.Errorf("unexpected path: %s", r.URL.Path)
 			w.WriteHeader(http.StatusNotFound)
@@ -389,10 +406,13 @@ func TestV5ServerContinuationResumesContext(t *testing.T) {
 	}
 }
 
-func TestV3HistoryMissingFallsBackToFullReplay(t *testing.T) {
+func TestV3HistoryMissingSwitchesAccountWithoutSameAccountReplay(t *testing.T) {
 	var mu sync.Mutex
 	var bodies []map[string]any
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if replyNativeState(w, r) {
+			return
+		}
 		if r.URL.Path != "/api/agent/v3/create_agent_task" {
 			w.WriteHeader(http.StatusNotFound)
 			return
@@ -453,22 +473,36 @@ func TestV3HistoryMissingFallsBackToFullReplay(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenChat turn2: %v", err)
 	}
-	if text := drainTestStream(t, ctx, stream2); text != "answer replay" {
-		t.Fatalf("turn2 text = %q, want full replay after missing_history", text)
+	var gotErr *model.APIError
+	for {
+		ev, nerr := stream2.Next(ctx)
+		if nerr == io.EOF {
+			break
+		}
+		if nerr != nil {
+			t.Fatalf("turn2 Next: %v", nerr)
+		}
+		if ev.Type == model.EventError {
+			gotErr = ev.Err
+		}
 	}
-	if len(bodies) != 3 {
-		t.Fatalf("bodies = %d, want 3 (continuation, missing_history, full replay)", len(bodies))
+	_ = stream2.Close()
+	// 服务端找不到上下文：不再同账号重放，返回可换号错误交给网关换号后裁切重放。
+	if gotErr == nil || gotErr.Code != "history_missing" || gotErr.Status != http.StatusBadGateway {
+		t.Fatalf("turn2 error = %+v, want history_missing 502", gotErr)
+	}
+	if gotErr.AccountFault == nil || *gotErr.AccountFault {
+		t.Fatalf("history_missing must not be account fault: %+v", gotErr)
+	}
+	if len(bodies) != 2 {
+		t.Fatalf("bodies = %d, want 2 (initial create, continuation attempt) — no same-account replay", len(bodies))
 	}
 	if got := capturedStringList(bodies[1]["history_id_list"]); len(got) == 0 {
 		t.Fatalf("second request should have used history_id_list: %+v", bodies[1])
 	}
-	if got := capturedStringList(bodies[2]["history_id_list"]); len(got) != 0 {
-		t.Fatalf("retry after missing_history should be a full replay, got %v", got)
-	}
-	if convID, _ := bodies[1]["conversation_id"].(string); convID != "" {
-		if same, _ := bodies[2]["conversation_id"].(string); same == convID {
-			t.Fatalf("retry should start a fresh conversation id, got %q", same)
-		}
+	// 本地坏会话应已清理，避免下次再续接同一个已丢的上游上下文。
+	if list, lerr := p.nativeSessions.ListMeta(ctx, convKey); lerr != nil || len(list) != 0 {
+		t.Fatalf("native sessions after missing_history = %v (err=%v), want empty", list, lerr)
 	}
 }
 

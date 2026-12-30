@@ -856,6 +856,7 @@ var nativeSessionColumns = []columnDef{
 	{"family", "TEXT NOT NULL DEFAULT ''"},
 	{"model", "TEXT NOT NULL DEFAULT ''"},
 	{"cont_sig", "TEXT NOT NULL DEFAULT ''"},
+	{"chain_sig", "TEXT NOT NULL DEFAULT ''"},
 }
 
 const schemaSQL = `
@@ -1192,6 +1193,8 @@ CREATE TABLE IF NOT EXISTS native_sessions (
     model TEXT NOT NULL DEFAULT '',
     -- 服务端续聊匹配签名：上一轮助手回复正文的哈希，用来确认客户端历史与本地会话一致
     cont_sig TEXT NOT NULL DEFAULT '',
+    -- 完整历史链签名（角色+正文+工具调用+图片）：续聊必须整条前缀一致，防止套话回复碰撞串话
+    chain_sig TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (conversation_key, conversation_id)
 );
 

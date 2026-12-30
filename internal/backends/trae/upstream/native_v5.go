@@ -75,12 +75,13 @@ func V5PromptWithRules(prompt string, entries []map[string]any, rule string) str
 }
 
 // v5RunContextToolList 返回 V5 run_context.capabilities.available_tool_list。
-// 上游风控会校验该清单（少于 10 项直接 403 access_rejected [U002]，2026-12-30 实测），
-// 因此必须携带官方内置工具清单，同时附上增量工具 ToolSearch / DeferExecuteTool。
-func v5RunContextToolList() []string {
-	out := make([]string, 0, len(NativeAvailableToolList)+2)
+// 上游风控只校验清单不少于 10 项（403 access_rejected [U002]），默认用 10 个冷门占位名
+// 避免模型绕过 ToolSearch 直接裸调 Shell/Read 等内置工具，同时附上 ToolSearch / DeferExecuteTool。
+func v5RunContextToolList(customSetting string) []string {
+	base := config.ResolveNativeAvailableTools(customSetting)
+	out := make([]string, 0, len(base)+2)
 	seen := map[string]bool{}
-	for _, name := range append(append([]string{}, NativeAvailableToolList...), V5SearchTool, V5DeferTool) {
+	for _, name := range append(base, V5SearchTool, V5DeferTool) {
 		if name == "" || seen[name] {
 			continue
 		}
@@ -92,12 +93,16 @@ func v5RunContextToolList() []string {
 
 // V5BuildRunContext 构造 V5 新上下文所需 run_context。
 func V5BuildRunContext(resolved *ResolvedModel, entries []map[string]any) map[string]any {
+	return v5BuildRunContext(resolved, entries, "")
+}
+
+func v5BuildRunContext(resolved *ResolvedModel, entries []map[string]any, customToolList string) map[string]any {
 	configName := resolved.ConfigName
 	if configName == "" {
 		configName = resolved.ModelName
 	}
 	capabilities := map[string]any{
-		"available_tool_list":        v5RunContextToolList(),
+		"available_tool_list":        v5RunContextToolList(customToolList),
 		"mcp_tool_names":             map[string]any{},
 		"mcp_tools":                  []any{},
 		"sub_session_agents":         []any{},
@@ -136,12 +141,13 @@ func v5TurnPayload(turn *NativeTurn) map[string]string {
 
 // V5BuildNewBody 构造新 V5 上下文 generate 请求体。
 type V5BodyOptions struct {
-	Effort          string
-	ImageIDs        []string
-	HistoryIDList   []string
-	Histories       []map[string]any
-	AfterCompaction bool
-	BodyExtra       map[string]any
+	Effort               string
+	ImageIDs             []string
+	HistoryIDList        []string
+	Histories            []map[string]any
+	AfterCompaction      bool
+	BodyExtra            map[string]any
+	NativeAvailableTools string
 }
 
 // v5TextMessageChunkRunes / v5TextMessageChunkBytes 是 V5 单条 text_content 的字符与字节预算；
@@ -204,7 +210,7 @@ func V5BuildNewBody(resolved *ResolvedModel, entries []map[string]any, prompt st
 		"history_id_list":                  nonNilStrings(opts.HistoryIDList),
 		"input":                            map[string]any{"user_message": map[string]any{"messages": messages}},
 		"turn":                             v5TurnPayload(turn),
-		"run_context":                      V5BuildRunContext(resolved, entries),
+		"run_context":                      v5BuildRunContext(resolved, entries, opts.NativeAvailableTools),
 		"biz_context":                      map[string]any{"window_type": "IDE"},
 		"output_length_recovery_supported": true,
 	}
@@ -355,7 +361,7 @@ func v5PostJSON(ctx context.Context, client *http.Client, cfg *config.Config, ep
 	_, _ = randRead(pinBytes)
 	pin := hexString(pinBytes)
 	wirePlain, compressed := compressV5Body(plain)
-	encrypted, err := encryptNativeBodyReuse(wirePlain, pinBytes, at)
+	encrypted, err := encryptNativeBodyReuse(wirePlain, pinBytes, at, cfg)
 	if err != nil {
 		return nil, 0, "", err
 	}
@@ -387,7 +393,7 @@ func v5PostJSON(ctx context.Context, client *http.Client, cfg *config.Config, ep
 		}
 		// 上游不接受 zstd 编码时回退未压缩请求一次，避免新编码影响原有可用性。
 		if resp.StatusCode == http.StatusBadRequest && compressed {
-			if plainEnc, encErr := encryptNativeBodyReuse(plain, pinBytes, at); encErr == nil {
+			if plainEnc, encErr := encryptNativeBodyReuse(plain, pinBytes, at, cfg); encErr == nil {
 				if retryReq, rerr := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(plainEnc)); rerr == nil {
 					for k, v := range headers {
 						if k == v5BodyEncodingHeader {

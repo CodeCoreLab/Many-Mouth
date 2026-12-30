@@ -50,6 +50,15 @@ func TestV5MissingHistoryFallsBackWithoutInlineHistories(t *testing.T) {
 			data, _ := ev["data"].(map[string]any)
 			if strings.Contains(fmt.Sprint(data["message"]), "missing history") {
 				gotErr = true
+				if code, _ := data["code"].(string); code != "history_missing" {
+					t.Fatalf("missing history error code = %q, want history_missing", code)
+				}
+				if fallback, _ := data["fallback"].(bool); fallback {
+					t.Fatal("missing history must switch account, not fall back on the same account")
+				}
+				if fault, ok := data["account_fault"].(bool); !ok || fault {
+					t.Fatalf("missing history must carry account_fault=false: %#v", data)
+				}
 			}
 		}
 	}

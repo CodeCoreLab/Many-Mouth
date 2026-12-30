@@ -120,6 +120,7 @@ var xhxWritableConfigKeys = map[string]bool{
 	"auto_renew": true, "token_refresh_enabled": true, "prefer_expiring": true,
 	"min_account_credits": true, "session_credit_share": true, "device_heartbeat": true,
 	"runtime_heartbeat": true, "forward_sampling_params": true, "renderer_platform": true,
+	"v1_fallback_on_200114":   true,
 	"renderer_client_version": true, "renderer_language": true, "account_requests_per_hour": true,
 }
 

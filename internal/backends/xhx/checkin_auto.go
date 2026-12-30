@@ -364,15 +364,7 @@ func (p *Provider) checkinOneAccount(ctx context.Context, acc *Account) (bool, s
 	if acc != nil {
 		ctx = egress.WithAccount(ctx, providerID, acc.AccountID)
 	}
-	// 优先走官方活动签到链（社区日历 -> 今日案例 -> local_turns）；
-	// 活动未开启/接口不可用时自动回退旧的每日积分领取与登录报到路径。
-	if done, handled, detail := p.tryActivityCheckin(ctx, acc); handled {
-		if done {
-			p.markCheckinDone(ctx, acc.AccountID)
-			return true, "signed", detail
-		}
-		return false, "pending", detail
-	}
+	// 不再走社区活动 local_turns 假轮次签到链（也不自动替用户同意社区协议），只查 setting_info 并做桌面登录报到。
 	org := orgCodeForAccount(acc)
 	queryStatus := func() (enabled bool, claimed bool, err error) {
 		data, err := p.api.settingInfo(ctx, acc.AccessToken, org)

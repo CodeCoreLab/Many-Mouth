@@ -104,9 +104,6 @@ func TestNativeModelServiceUnavailableDoesNotFallbackText(t *testing.T) {
 			if v5Hits.Load()+v3Hits.Load() == 0 {
 				t.Fatal("native channel was not attempted")
 			}
-			if p.nativeUnsupported(rec.ID, "ide-m1") {
-				t.Fatal("3003 must not poison account+model native cache")
-			}
 		})
 	}
 }

@@ -284,11 +284,6 @@ func uuid5(namespace []byte, name string) string {
 	return security.UUID5(namespace, name)
 }
 
-// uuid4 生成每请求独立的上游会话 UUID（对应 Python uuid.uuid4()）。
-func uuid4() string {
-	return security.UUID4()
-}
-
 // asUUID 规范化外部会话 ID；非法输入按 Python uuid5(NAMESPACE_URL, ...) 派生。
 func asUUID(value string) string {
 	return security.AsUUID(value)
@@ -308,17 +303,6 @@ func explicitSessionKey(value, namespace string) (string, string) {
 		return "", ""
 	}
 	return scopedSessionKey(external, namespace), external
-}
-
-// modelKey 去掉上下档位后缀。
-func modelKey(modelName string) string {
-	key := strings.ToLower(strings.TrimSpace(modelName))
-	for _, suffix := range []string{":1m", "-1m", "__max"} {
-		if strings.HasSuffix(key, suffix) {
-			return key[:len(key)-len(suffix)]
-		}
-	}
-	return key
 }
 
 // randomHex 生成指定字节数的十六进制随机串。

@@ -17,22 +17,13 @@ import (
 )
 
 // 模型目录与 remote models 对齐官方客户端。
-var WebGroups = map[string][2]string{
-	"solo_agent_remote": {"remote", "Remote"},
-	"solo_work_remote":  {"work", "Work"},
-}
-
 var IDEGroups = map[string][2]string{
 	"chat_v3":    {"ide", "IDE Agent"},
 	"solo_agent": {"solo", "Solo"},
 	"builder_v3": {"solo", "Solo"},
 }
 
-const (
-	IDEScope = "ide"
-	WebScope = "web"
-	WebTTL   = 7 * config.SecondsPerDay
-)
+const IDEScope = "ide"
 
 // ModelVariant 是模型目录里的一个 provider 变体。
 type ModelVariant struct {
@@ -155,49 +146,6 @@ func parseJSONMap(v any) map[string]any {
 	return map[string]any{}
 }
 
-func webModelEntry(raw map[string]any, function, endpoint string) *ModelEntry {
-	configName := strings.TrimSpace(firstString(raw, "config_name", "name", "model_name"))
-	if configName == "" {
-		return nil
-	}
-	window := parseJSONMap(raw["context_window_tokens"])
-	context := intPtrPositive(window["dev"])
-	maxContext := intPtrPositive(window["max"])
-	if maxContext == nil {
-		maxContext = context
-	}
-	reasoning := parseJSONMap(raw["reasoning_effort_config"])
-	levels := stringSlice(reasoning["options"])
-	features := parseJSONMap(raw["features"])
-	rate := (*float64)(nil)
-	if cr, ok := features["consumption_rate"].(map[string]any); ok {
-		if data, ok := cr["data"].(map[string]any); ok {
-			rate = floatPtr(data["rate"])
-		}
-	}
-	display := firstString(raw, "display_name")
-	if display == "" {
-		display = configName
-	}
-	source := ""
-	if len(levels) > 0 {
-		source = "web"
-	}
-	maxMode := boolField(raw, "max_mode") || (maxContext != nil && *maxContext >= 950_000)
-	cs := intField(raw, "config_source")
-	if cs == 0 {
-		cs = 1
-	}
-	return &ModelEntry{
-		ConfigName: configName, DisplayName: display, Endpoint: endpoint,
-		Functions: []string{function}, ContextWindow: context, MaxContext: maxContext,
-		PromptMaxTokens: intPtrPositive(raw["prompt_max_tokens"]),
-		Multimodal:      boolField(raw, "multimodal"),
-		Reasoning:       ReasoningInfo{Supported: boolField(reasoning, "support_thinking"), Levels: levels, Default: stringField(reasoning, "default_level"), Source: source},
-		MaxMode:         maxMode, ConfigSource: cs, UsageCost: rate, Source: "web", Raw: raw,
-	}
-}
-
 func consumptionRate(raw map[string]any) *float64 {
 	contact := parseJSONMap(raw["display_contact_config"])
 	block, ok := contact["consumption_rate"].(map[string]any)
@@ -213,6 +161,12 @@ func consumptionRate(raw map[string]any) *float64 {
 
 func ideModelEntry(raw map[string]any, function, endpoint string) *ModelEntry {
 	if stringField(raw, "usage") != "chat_completion" {
+		return nil
+	}
+	if boolField(raw, "is_invisible_to_user") {
+		return nil
+	}
+	if v, ok := raw["config_switch"].(bool); ok && !v {
 		return nil
 	}
 	configName := strings.TrimSpace(firstString(raw, "config_name", "name"))
@@ -298,52 +252,6 @@ func ideModelEntry(raw map[string]any, function, endpoint string) *ModelEntry {
 		Reasoning:  ReasoningInfo{Supported: supported, Levels: levels, Default: stringField(reasoning, "default_level"), Source: source},
 		MaxMode:    maxMode, ConfigSource: cs, UsageCost: consumptionRate(raw), Source: "ide", Variants: variants,
 	}
-}
-
-func fetchWebModelsRaw(ctx context.Context, client *http.Client, cfg *config.Config, ep Endpoints, token, userID, function string) ([]map[string]any, error) {
-	url := ep.WebAPIBase + "/models?functions=" + function + "&show_custom_model=true"
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return nil, err
-	}
-	for k, v := range WebHeaders(cfg, ep, token, userID, "") {
-		req.Header.Set(k, v)
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
-	if resp.StatusCode >= http.StatusBadRequest {
-		return nil, errors.New("web models HTTP " + itoa(resp.StatusCode) + ": " + truncateBytes(body, 300))
-	}
-	var payload map[string]any
-	if err := json.Unmarshal(body, &payload); err != nil {
-		return nil, err
-	}
-	data, _ := payload["data"].(map[string]any)
-	var groups []map[string]any
-	switch list := data["list"].(type) {
-	case []any:
-		for _, item := range list {
-			if m, ok := item.(map[string]any); ok {
-				groups = append(groups, m)
-			}
-		}
-	case map[string]any:
-		groups = append(groups, list)
-	}
-	for _, group := range groups {
-		if stringField(group, "function") == function {
-			return mapSlice(group["models"]), nil
-		}
-	}
-	var models []map[string]any
-	for _, group := range groups {
-		models = append(models, mapSlice(group["models"])...)
-	}
-	return models, nil
 }
 
 func mapSlice(v any) []map[string]any {
@@ -454,7 +362,6 @@ func fetchIDEAllChecked(ctx context.Context, client *http.Client, ep Endpoints, 
 
 // FetchCatalog 拉取一个账号的模型目录，参考 model_catalog.py fetch_catalog。
 type CatalogFetchOptions struct {
-	IncludeWeb bool
 	IncludeIDE bool
 	Client     *http.Client
 	Config     *config.Config
@@ -468,7 +375,7 @@ func FetchCatalog(ctx context.Context, ep Endpoints, token, userID string, devic
 	errorsMap := map[string]string{}
 	groupMeta := map[string]map[string]any{}
 	groupEntries := map[string]map[string]*ModelEntry{}
-	webReasoning := map[string]*ModelEntry{}
+	groupOrder := map[string][]string{}
 	prepare := func(endpoint, label, function string) map[string]*ModelEntry {
 		meta := groupMeta[endpoint]
 		if meta == nil {
@@ -486,38 +393,21 @@ func FetchCatalog(ctx context.Context, ep Endpoints, token, userID string, devic
 		}
 		return entries
 	}
-	if opts.IncludeWeb {
-		for function, meta := range WebGroups {
-			endpoint, label := meta[0], meta[1]
-			entries := prepare(endpoint, label, function)
-			rows, err := fetchWebModelsRaw(ctx, client, opts.Config, ep, token, userID, function)
-			if err != nil {
-				errorsMap[endpoint] = truncateStr(err.Error(), 300)
-				continue
-			}
-			for _, raw := range rows {
-				entry := webModelEntry(raw, function, endpoint)
-				if entry == nil {
-					continue
-				}
-				if ex, ok := entries[entry.ConfigName]; ok {
-					ex.Merge(entry)
-				} else {
-					entries[entry.ConfigName] = entry
-				}
-				if len(entry.Reasoning.Levels) > 0 {
-					if _, ok := webReasoning[entry.ConfigName]; !ok {
-						webReasoning[entry.ConfigName] = entry
-					}
-				}
-			}
-		}
-	}
 	if opts.IncludeIDE {
 		functions := make([]string, 0, len(IDEGroups))
-		for fn := range IDEGroups {
-			functions = append(functions, fn)
+		for _, fn := range []string{"chat_v3", "solo_agent", "builder_v3"} {
+			if _, ok := IDEGroups[fn]; ok {
+				functions = append(functions, fn)
+			}
 		}
+		rest := make([]string, 0)
+		for fn := range IDEGroups {
+			if !slices.Contains(functions, fn) {
+				rest = append(rest, fn)
+			}
+		}
+		sort.Strings(rest)
+		functions = append(functions, rest...)
 		rowsByFunction, ideErr := fetchIDEAllChecked(ctx, client, ep, token, userID, device, functions)
 		if ideErr != nil {
 			for _, meta := range IDEGroups {
@@ -525,7 +415,8 @@ func FetchCatalog(ctx context.Context, ep Endpoints, token, userID string, devic
 			}
 			rowsByFunction = map[string][]map[string]any{}
 		}
-		for function, meta := range IDEGroups {
+		for _, function := range functions {
+			meta := IDEGroups[function]
 			endpoint, label := meta[0], meta[1]
 			entries := prepare(endpoint, label, function)
 			for _, raw := range rowsByFunction[function] {
@@ -533,17 +424,11 @@ func FetchCatalog(ctx context.Context, ep Endpoints, token, userID string, devic
 				if entry == nil {
 					continue
 				}
-				if entry.Reasoning.Supported {
-					if hint := webReasoning[entry.ConfigName]; hint != nil {
-						entry.Reasoning.Levels = append([]string{}, hint.Reasoning.Levels...)
-						entry.Reasoning.Default = hint.Reasoning.Default
-						entry.Reasoning.Source = "web_catalog"
-					}
-				}
 				if ex, ok := entries[entry.ConfigName]; ok {
 					ex.Merge(entry)
 				} else {
 					entries[entry.ConfigName] = entry
+					groupOrder[endpoint] = append(groupOrder[endpoint], entry.ConfigName)
 				}
 			}
 		}
@@ -553,12 +438,11 @@ func FetchCatalog(ctx context.Context, ep Endpoints, token, userID string, devic
 	for endpoint, meta := range groupMeta {
 		entries := groupEntries[endpoint]
 		models := make([]*ModelEntry, 0, len(entries))
-		for _, e := range entries {
-			models = append(models, e)
+		for _, key := range groupOrder[endpoint] {
+			if e, ok := entries[key]; ok {
+				models = append(models, e)
+			}
 		}
-		sort.SliceStable(models, func(i, j int) bool {
-			return strings.ToLower(models[i].DisplayName) < strings.ToLower(models[j].DisplayName)
-		})
 		groups[endpoint] = map[string]any{
 			"label": meta["label"], "functions": meta["functions"],
 			"models": models, "model_count": len(models),
@@ -575,7 +459,6 @@ func FetchCatalog(ctx context.Context, ep Endpoints, token, userID string, devic
 type CatalogCache struct {
 	store        catalogStore
 	ttl          int64
-	webTTL       int64
 	mu           sync.Mutex
 	data         map[string]catalogSnapshot
 	refreshing   bool
@@ -600,10 +483,7 @@ func NewCatalogCache(store catalogStore, ttl int64) *CatalogCache {
 	if ttl < 60 {
 		ttl = config.SecondsPerDay
 	}
-	if ttl < WebTTL {
-		// web ttl 默认 7 天
-	}
-	cc := &CatalogCache{ttl: ttl, webTTL: WebTTL, data: map[string]catalogSnapshot{}, syncInterval: time.Second, lastSync: time.Now()}
+	cc := &CatalogCache{ttl: ttl, data: map[string]catalogSnapshot{}, syncInterval: time.Second, lastSync: time.Now()}
 	if store != nil {
 		cc.store = store
 		if loaded, err := store.LoadCatalog(context.Background()); err == nil {
@@ -697,9 +577,6 @@ func (c *CatalogCache) Fresh(scope string) bool {
 		return false
 	}
 	limit := c.ttl
-	if scope == WebScope {
-		limit = c.webTTL
-	}
 	return time.Now().Unix()-snap.FetchedAt < limit
 }
 

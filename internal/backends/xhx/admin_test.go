@@ -58,7 +58,7 @@ func TestAdminHandlerConfigAndModels(t *testing.T) {
 		t.Fatalf("unexpected config response: %+v", got)
 	}
 	cfgPayload := got["config"].(map[string]any)
-	if cfgPayload["origin"] != "https://xiaohuanxiong.com" {
+	if cfgPayload["origin"] != defaultOrigin {
 		t.Fatalf("unexpected origin: %+v", cfgPayload)
 	}
 	// 响应统一 {settings, raw, config} 形状。

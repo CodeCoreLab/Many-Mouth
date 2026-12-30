@@ -36,9 +36,24 @@ func (p *Provider) OpenChat(ctx context.Context, req *model.ChatRequest, acct *m
 	if acc.Disabled || acc.ModelDisabled {
 		return nil, model.NewAPIError(http.StatusServiceUnavailable, "no_account", "account disabled")
 	}
-	modelName := strings.TrimSpace(req.Model)
-	if modelName == "" {
+	requestedModel := strings.TrimSpace(req.Model)
+	if requestedModel == "" {
 		return nil, model.NewAPIError(http.StatusBadRequest, "invalid_request", "model is required")
+	}
+	modelName := requestedModel
+	var matchedCatalog *catalogModel
+	if accountModels := p.accountCatalogForChat(ctx, acc); len(accountModels) > 0 {
+		item, ok := modelForAccountCatalog(requestedModel, accountModels)
+		if !ok {
+			// 当前账号目录两种拼写都没有该模型：本地直接返回，不发上游避免被默认模型顶替扣费；
+			// 不记账号故障，由网关换号尝试。
+			fault := false
+			apiErr := model.NewAPIError(http.StatusNotFound, "xhx_model_unserved", fmt.Sprintf("this account does not serve model %s (model_not_found)", requestedModel))
+			apiErr.AccountFault = &fault
+			return nil, apiErr
+		}
+		modelName = item.Name
+		matchedCatalog = &item
 	}
 	// 单账号滚动 1 小时请求上限（默认保守 45，避免触发 200109≈51 次/小时风控）。
 	if !p.allowAccountRequest(acc.AccountID) {
@@ -49,26 +64,57 @@ func (p *Provider) OpenChat(ctx context.Context, req *model.ChatRequest, acct *m
 		return nil, model.NewAPIError(http.StatusBadRequest, "invalid_request", "messages 不能为空")
 	}
 	body := p.buildChatBody(req, modelName, messages)
-	sessionID, metaTurnID, title := sessionMeta(messages)
-	// 文本会话 ID 固定按账号与会话键派生：同一会话稳定复用（对齐官方客户端并保缓存），
-	// 不同账号互不相同；无会话键时保留每请求随机值。
+	if matchedCatalog != nil {
+		body["model"] = modelName
+		if matchedCatalog.MaxTokens > 0 {
+			if mt := intFromAny(body["max_tokens"]); mt > int64(matchedCatalog.MaxTokens) {
+				body["max_tokens"] = matchedCatalog.MaxTokens
+			}
+		}
+		if level := xhxNativeThinking(req.ReasoningEffort); level != "" {
+			if effective := effectiveThinkingInCatalog([]catalogModel{*matchedCatalog}, modelName, level); effective != "" {
+				body["raccoon_thinking_level"] = effective
+			} else {
+				delete(body, "raccoon_thinking_level")
+			}
+		}
+	}
+	userCount := 0
+	firstUserText := ""
+	for _, m := range req.Messages {
+		if m.Role != model.RoleUser {
+			continue
+		}
+		userCount++
+		if firstUserText == "" {
+			parts := make([]string, 0, len(m.Content))
+			for _, part := range m.Content {
+				if part.Text != "" {
+					parts = append(parts, part.Text)
+				}
+			}
+			firstUserText = strings.TrimSpace(strings.Join(parts, " "))
+		}
+	}
 	convKey := strings.TrimSpace(req.ConversationID)
 	if convKey == "" {
 		convKey = strings.TrimSpace(req.ConversationFamily)
 	}
+	var sessionID string
 	if convKey != "" {
 		sessionID = xhxSessionIDFor(acc.AccountID, convKey)
+	} else if derived := xhxFallbackSessionIDFor(acc.AccountID, firstUserText); derived != "" {
+		sessionID = derived
+	} else {
+		sessionID = newUUIDv7()
 	}
-	// 上游消费账单 biz_id 为「session_id:turn_id」；用 request_id 生成确定性 UUID turn_id，账单可精确对账。
-	turnID := xhxTurnIDFor(acc.AccountID, req.RequestID)
-	if turnID == "" {
-		turnID = strings.TrimSpace(req.UpstreamSessionID)
-	}
-	if turnID == "" {
-		turnID = metaTurnID
-	}
-	// 200114 短时降级标记：账号 v2 不可用期间直接走 v1 非流式，避免每次先撞 v2 403。
-	v1Only := p.v2Unavailable(acc.AccountID)
+	// 与桌面端内置 agent 一致：<session>-turn-<用户消息数>，同一轮工具调用多步复用同一 Turn-ID。
+	turnID := xhxTurnIDForUserCount(sessionID, userCount)
+	title := ""
+	cfg := p.configSnapshot()
+	// 200114 默认原样返回，不自动打 v1 旁路；仅当显式开启 v1_fallback_on_200114 时启用。
+	v1FallbackEnabled := cfg.V1FallbackOn200114
+	v1Only := v1FallbackEnabled && p.v2Unavailable(acc.AccountID)
 	callV1 := func(fctx context.Context) (map[string]any, error) {
 		org := orgCodeForAccount(acc)
 		osVersion := firstNonEmptyString(systemOSVersion(), virtualDeviceOSVersion(acc.AccountID))
@@ -128,7 +174,7 @@ func (p *Provider) OpenChat(ctx context.Context, req *model.ChatRequest, acct *m
 		return payload, nil
 	}
 
-	requestRetries := p.configSnapshot().RequestRetries
+	requestRetries := cfg.RequestRetries
 	if requestRetries < 0 {
 		requestRetries = 0
 	}
@@ -163,32 +209,23 @@ func (p *Provider) OpenChat(ctx context.Context, req *model.ChatRequest, acct *m
 			}
 			return nil, p.toModelError(verr)
 		}
-		return p.completionStreamResult(ctx, req, acc, modelName, payload, true), nil
+		return p.completionStreamResult(ctx, req, acc, modelName, payload, true, turnID), nil
 	}
 	result, err := callWithRetry(acc.AccessToken)
 	if err != nil && isAuthError(err) {
+		// 401/认证失败只尝试续期/复检并重试一次；仍失败则把错误交回网关做短时冷却与换号，
+		// 不再因单次 401 或一次续期被拒就永久停用账号。
 		if acc.CanRefresh() {
-			if p.configSnapshot().AutoRenew {
+			if cfg.AutoRenew {
 				if fresh, rerr := p.renewAccount(ctx, acc.AccountID, false); rerr == nil && fresh != nil {
 					acc = fresh
 					result, err = callWithRetry(acc.AccessToken)
-					if err != nil && isAuthError(err) {
-						p.disableUnrenewableAccount(ctx, acc.AccountID, "登录态失效且续期后仍被拒绝，已自动停用")
-					}
-				} else if rerr != nil && isAuthError(rerr) {
-					p.disableUnrenewableAccount(ctx, acc.AccountID, "登录态失效且续期被拒，已自动停用")
 				}
 			}
 		} else if acc.IsIAM() {
-			// 对齐 1.3.7 客户端 recheckAfterAgentAuthExpiry：IAM 无 refresh 通道，先 user_info 探针确认是否真的失效。
 			if p.recheckIAMAccount(ctx, acc) {
 				result, err = callWithRetry(acc.AccessToken)
-				if err != nil && isAuthError(err) {
-					p.disableUnrenewableAccount(ctx, acc.AccountID, "登录态失效且复检后仍被拒绝，已自动停用")
-				}
 			}
-		} else {
-			p.disableUnrenewableAccount(ctx, acc.AccountID, "登录态失效且无法续期，已自动停用")
 		}
 	}
 	// 200811 device_bind_required：会话缺少可信设备绑定，用现有虚拟设备自动重绑并重试一次。
@@ -215,13 +252,12 @@ func (p *Provider) OpenChat(ctx context.Context, req *model.ChatRequest, acct *m
 			p.store.addEvent(ctx, "device", acc.AccountID, "failed", "令牌与设备不匹配，自动重绑未能恢复，请重新登录或重新绑定设备")
 		}
 	}
-	// 200114：v2 模型服务无权限，不冷却账号、不刷 token、不重试 v2，用同一账号改走 v1 非流式旁路。
-	if err != nil && isModelServiceDenied(err) {
+	if err != nil && v1FallbackEnabled && isModelServiceDenied(err) {
 		payload, ferr := deniedFallback(ctx, err)
 		if ferr != nil {
 			return nil, ferr
 		}
-		return p.completionStreamResult(ctx, req, acc, modelName, payload, true), nil
+		return p.completionStreamResult(ctx, req, acc, modelName, payload, true, turnID), nil
 	}
 	if err != nil {
 		// 绑定的网络出口不可用必须原样返回，不得包装成普通上游错误后继续换号/重试。
@@ -236,15 +272,19 @@ func (p *Provider) OpenChat(ctx context.Context, req *model.ChatRequest, acct *m
 		p.markSuccess(acc.AccountID, nil)
 		accountID := acc.AccountID
 		wrapped := newXhxStream(p, accountID, modelName, req.RequestID, stream)
-		var out model.ChatStream = &v1FallbackStream{
-			inner: wrapped,
-			fallback: func(fctx context.Context, v2Err error) (model.ChatStream, error) {
-				payload, ferr := deniedFallback(fctx, v2Err)
-				if ferr != nil {
-					return nil, ferr
-				}
-				return p.completionStreamResult(fctx, req, acc, modelName, payload, false), nil
-			},
+		wrapped.turnID = turnID
+		var out model.ChatStream = wrapped
+		if v1FallbackEnabled {
+			out = &v1FallbackStream{
+				inner: wrapped,
+				fallback: func(fctx context.Context, v2Err error) (model.ChatStream, error) {
+					payload, ferr := deniedFallback(fctx, v2Err)
+					if ferr != nil {
+						return nil, ferr
+					}
+					return p.completionStreamResult(fctx, req, acc, modelName, payload, false, turnID), nil
+				},
+			}
 		}
 		if strings.TrimSpace(req.ConversationID) == "" {
 			return out, nil
@@ -256,7 +296,7 @@ func (p *Provider) OpenChat(ctx context.Context, req *model.ChatRequest, acct *m
 	payload := result.(map[string]any)
 	usage := parseUsageMap(payload["usage"])
 	p.markSuccess(acc.AccountID, usage)
-	p.scheduleRequestSettlement(req.RequestID, acc.AccountID, modelName)
+	p.scheduleRequestSettlement(req.RequestID, acc.AccountID, modelName, turnID)
 	p.bindConversationAccount(ctx, req.ConversationID, acc.AccountID)
 	return &eventSliceStream{events: completionToEvents(payload)}, nil
 }
@@ -757,6 +797,7 @@ type xhxStream struct {
 	accountID    string
 	model        string
 	requestID    string
+	turnID       string
 	stream       *chatSSEStream
 	pending      []model.ChatEvent
 	done         bool
@@ -935,7 +976,7 @@ func (s *xhxStream) Close() error {
 	}
 	s.closed = true
 	if s.provider != nil && s.accountID != "" {
-		s.provider.scheduleRequestSettlement(s.requestID, s.accountID, s.model)
+		s.provider.scheduleRequestSettlement(s.requestID, s.accountID, s.model, s.turnID)
 	}
 	if s.stream != nil {
 		return s.stream.Close()
@@ -1019,14 +1060,14 @@ func v1FallbackModelError(v2Err, v1Err error) *model.APIError {
 
 // completionStreamResult 把 v1 非流式 completion 载荷转为统一事件流；
 // 下游 stream=true 时由网关按 OpenAI/Anthropic/Responses 现有输出转换路径合成 SSE。
-func (p *Provider) completionStreamResult(ctx context.Context, req *model.ChatRequest, acc *Account, modelName string, payload map[string]any, markSuccess bool) model.ChatStream {
+func (p *Provider) completionStreamResult(ctx context.Context, req *model.ChatRequest, acc *Account, modelName string, payload map[string]any, markSuccess bool, turnID string) model.ChatStream {
 	usage := parseUsageMap(payload["usage"])
 	if markSuccess {
 		p.markSuccess(acc.AccountID, usage)
 	} else {
 		p.recordUsage(acc.AccountID, usage)
 	}
-	p.scheduleRequestSettlement(req.RequestID, acc.AccountID, modelName)
+	p.scheduleRequestSettlement(req.RequestID, acc.AccountID, modelName, turnID)
 	p.bindConversationAccount(ctx, req.ConversationID, acc.AccountID)
 	return &eventSliceStream{events: completionToEvents(payload)}
 }

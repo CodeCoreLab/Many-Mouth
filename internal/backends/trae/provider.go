@@ -56,9 +56,7 @@ type Provider struct {
 	autoCheckin    *maintenance.AutoCheckin
 	media          *media.MediaService
 
-	mu                     sync.Mutex
-	nativeUnsupportedMu    sync.Mutex
-	nativeUnsupportedUntil map[string]time.Time
+	mu sync.Mutex
 
 	// 账单回灌重试：usage_events 尚未落库或 SQLite 瞬时错误时按 requestID 去重重试，
 	// 避免 floor 已推进却永久丢失真实账单。
@@ -85,6 +83,25 @@ func New(cfg *config.Config, db *store.DB) provider.Provider {
 	return NewProvider(cfg, db)
 }
 
+// routerAffinityTTL 返回路由器应使用的会话粘性 TTL（秒）。
+//
+// 「服务端续聊」开启时，粘性必须覆盖服务端历史保留期（NativeHistoryTTL），否则历史仍在
+// 但会话已被重新分配到别的账号，续聊只能回退全量重放；关闭时沿用会话粘性时长。
+// 非正值回退为 1 天，与 Router 的默认值保持一致。
+func routerAffinityTTL(cfg *config.Config) int64 {
+	if cfg == nil {
+		return config.SecondsPerDay
+	}
+	ttl := cfg.ConversationAffinityTTL
+	if cfg.NativeContinuation {
+		ttl = cfg.NativeHistoryTTL
+	}
+	if ttl <= 0 {
+		return config.SecondsPerDay
+	}
+	return int64(ttl)
+}
+
 // NewProvider 构造 *Provider，供管理端/网关直接调用扩展方法。
 func NewProvider(cfg *config.Config, db *store.DB) *Provider {
 	if cfg == nil {
@@ -95,10 +112,7 @@ func NewProvider(cfg *config.Config, db *store.DB) *Provider {
 		codec = box
 	}
 	st := account.NewStore(db, codec, cfg.DefaultConcurrency)
-	affinity := int64(cfg.ConversationAffinityTTL)
-	if affinity <= 0 {
-		affinity = config.SecondsPerDay
-	}
+	affinity := routerAffinityTTL(cfg)
 	if cfg.Workers > 1 {
 		log.Printf("[trae] single-process gateway with %d workers: router inflight leases stay in memory (DB lease disabled)", cfg.Workers)
 	}
@@ -110,8 +124,10 @@ func NewProvider(cfg *config.Config, db *store.DB) *Provider {
 		MinCredits:             cfg.MinAccountCredits,
 		PreferExpiring:         cfg.PreferExpiringCredits,
 		ExpiringWindow:         7 * config.SecondsPerDay,
-		RotationIdleSeconds:    int64(cfg.AccountRotationIdleSeconds),
-		RotationCreditShare:    cfg.AccountRotationCreditShare,
+		// ContinuationMode 由「服务端续聊」开关选择粘性规则集；关闭时才按空闲 / 消耗占比换号。
+		ContinuationMode:    cfg.NativeContinuation,
+		RotationIdleSeconds: int64(cfg.AccountRotationIdleSeconds),
+		RotationCreditShare: cfg.AccountRotationCreditShare,
 		// 单进程多核共享内存 Router 即可，不再每次 Acquire/Release 写 SQLite 租约；
 		// Shared=true 仅用于多进程部署共享数据库租约。
 		Shared: false,
@@ -128,7 +144,7 @@ func NewProvider(cfg *config.Config, db *store.DB) *Provider {
 		AppVersion:    profile.LoginAppVersion,
 		IDVersion:     profile.IDEVersion,
 		IDVersionCode: profile.IDEVersionCode,
-		UseDeviceInfo: cfg.RefreshDeviceInfo,
+		UseDeviceInfo: true,
 		Enabled:       cfg.TokenRefreshEnabled,
 		Shared:        cfg.Workers > 1,
 		HTTPClient:    client,
@@ -231,10 +247,7 @@ func (p *Provider) ApplyConfig(cfg *config.Config) {
 		p.accounts.SetDefaultConcurrency(next.DefaultConcurrency)
 	}
 	if p.router != nil {
-		affinity := int64(next.ConversationAffinityTTL)
-		if affinity <= 0 {
-			affinity = config.SecondsPerDay
-		}
+		affinity := routerAffinityTTL(&next)
 		// 单进程不再使用 SQLite 在途租约，多核并发由内存计数与 Router 锁保证。
 		p.router.Configure(account.RouterOptions{
 			AffinityTTL:            affinity,
@@ -244,6 +257,7 @@ func (p *Provider) ApplyConfig(cfg *config.Config) {
 			MinCredits:             next.MinAccountCredits,
 			PreferExpiring:         next.PreferExpiringCredits,
 			ExpiringWindow:         7 * config.SecondsPerDay,
+			ContinuationMode:       next.NativeContinuation,
 			RotationIdleSeconds:    int64(next.AccountRotationIdleSeconds),
 			RotationCreditShare:    next.AccountRotationCreditShare,
 			Shared:                 false,
@@ -258,7 +272,7 @@ func (p *Provider) ApplyConfig(cfg *config.Config) {
 			AppVersion:    nextProfile.LoginAppVersion,
 			IDVersion:     nextProfile.IDEVersion,
 			IDVersionCode: nextProfile.IDEVersionCode,
-			UseDeviceInfo: next.RefreshDeviceInfo,
+			UseDeviceInfo: true,
 			Enabled:       next.TokenRefreshEnabled,
 			Shared:        next.Workers > 1,
 		})
@@ -316,7 +330,7 @@ func (p *Provider) Capabilities() model.ProviderCapabilities {
 	return model.ProviderCapabilities{
 		Tools:       true,
 		Multimodal:  true,
-		NativeTools: p.cfg != nil && p.cfg.NativeTools,
+		NativeTools: true,
 		Media:       true,
 		AccountPool: true,
 		Catalog:     true,
@@ -458,154 +472,53 @@ func (p *Provider) OpenChat(ctx context.Context, req *model.ChatRequest, acct *m
 	if resolved == nil {
 		return nil, model.NewAPIError(http.StatusNotFound, "model_not_found", fmt.Sprintf("model %q not found in trae catalog", req.Model))
 	}
-	if p.cfg != nil && p.cfg.GlobalIDE && resolved.Web {
-		return nil, model.NewAPIError(http.StatusBadRequest, "invalid_request",
-			fmt.Sprintf("model %s uses a web channel; turn off global IDE or use an ide-/solo- model id", req.Model))
-	}
-	if resolved.Web {
-		if len(req.Tools) > 0 && (req.ToolChoice == nil || req.ToolChoice.Mode != "none") {
-			return nil, model.NewAPIError(http.StatusBadRequest, "invalid_request", "work/remote channels do not support downstream tool calls; use the default IDE model id for tools")
-		}
-		webStream, err := upstream.StreamWebChat(ctx, p.client, p.cfg, p.endpoints, tokens.Token, acct.UserID, resolved, req.Messages)
-		if err != nil {
-			return nil, err
-		}
-		return p.bindAfterSuccess(webStream, req.ConversationID, acct.ID), nil
-	}
-	textFallback := func() (model.ChatStream, error) {
-		// 文本通道会话 ID 固定按账号与会话键派生：同一会话稳定复用（对齐官方客户端并保缓存），
-		// 不同账号互不相同。
-		convKey := strings.TrimSpace(req.ConversationID)
-		if convKey == "" {
-			convKey = strings.TrimSpace(req.ConversationFamily)
-		}
-		sessionID := textSessionUUID(acct.ID, convKey)
-		// 同步写回 UpstreamSessionID，保证文本通道账单回查使用上游实际会话 ID。
-		req.UpstreamSessionID = sessionID
-		hasToolResult := false
-		for _, msg := range req.Messages {
-			if msg.Role == model.RoleTool {
-				hasToolResult = true
-				break
-			}
-		}
-		toolChoice := ""
-		toolChoiceName := ""
-		if req.ToolChoice != nil && !hasToolResult {
-			toolChoice = req.ToolChoice.Mode
-			if toolChoice == "function" {
-				toolChoiceName = req.ToolChoice.Name
-			}
-		}
-		opts := upstream.ConvertOptions{
-			Tools: req.Tools, ToolChoice: toolChoice, ToolChoiceName: toolChoiceName, ParallelToolCalls: req.ParallelToolCalls,
-			MaxToolResultChars: 30000, IncludeCompletedCalls: true,
-		}
-		if p.cfg != nil {
-			opts.MaxToolResultChars = p.cfg.ToolResultMaxChars
-			opts.MaxHistoryChars = p.cfg.HistoryMaxChars
-			opts.MaxHistoryMessages = p.cfg.HistoryMaxMessages
-			if p.cfg.TextHistoryRatio > 0 && resolved.Entry != nil {
-				key := textHistoryRatioKey(req)
-				contextWindow := intValue(resolved.Entry["max_context"])
-				if contextWindow <= 0 {
-					contextWindow = intValue(resolved.Entry["context_window"])
-				}
-				ratioValue, source := upstream.TextHistoryRatioFor(key)
-				if source == "measured" {
-					inputLimit := promptTokenLimit(resolved.Entry)
-					computed := int(float64(inputLimit) * p.cfg.TextHistoryRatio * ratioValue)
-					opts.MaxHistoryChars = mergeTextHistoryBudget(opts.MaxHistoryChars, computed)
-					opts.MaxPromptTokens = 0
-				} else if contextWindow > 0 {
-					maxPrompt := int(float64(contextWindow)*0.8) - 2048
-					if maxPrompt < 4096 {
-						maxPrompt = 4096
-					}
-					opts.MaxPromptTokens = maxPrompt
-				}
-			}
-		}
-		body := upstream.BuildBodyWithOptions(resolved, req.Messages, sessionID, req.ReasoningEffort, opts)
-		parallel := req.ParallelToolCalls
-		trOpts := upstream.TranslatorOptions{ReasoningAsContent: true, StrictToolArgs: true, StreamToolArgs: true}
-		if p.cfg != nil {
-			trOpts.ReasoningAsContent = p.cfg.ReasoningAsContent
-			trOpts.StrictToolArgs = p.cfg.StrictToolArgs
-		}
-		trOpts.RatioKey = textHistoryRatioKey(req)
-		if len(req.Tools) > 0 && req.ToolChoice != nil && req.ToolChoice.Mode == "required" && !hasToolResult {
-			trOpts.ToolsRequired = true
-		}
-		return upstream.StreamRawWithTranslatorOptions(ctx, p.client, p.endpoints, tokens.Token, acct.UserID, *device, resolved, body, req.Tools, toolChoice, parallel, trOpts)
-	}
-	nativeAllowed := nativeChannelAllowed(p.cfg, req, resolved) && !p.nativeUnsupported(acct.ID, req.Model)
-	if nativeAllowed {
-		gateEntered := false
+	openGated := func(open func() (model.ChatStream, bool)) (model.ChatStream, bool) {
+		entered := false
 		if p.cfg != nil && p.cfg.NativeInterval > 0 {
 			if !p.NativeGateWait(ctx, acct.ID) {
-				return nil, model.NewAPIError(model.StatusClientClosedRequest, "request_cancelled", "native gate wait cancelled")
+				return nil, false
 			}
-			gateEntered = true
+			entered = true
 		}
-		releaseGate := func() {
-			if gateEntered {
-				gateEntered = false
+		release := func() {
+			if entered {
+				entered = false
 				if p.gate != nil {
 					p.gate.Release(acct.ID)
 				}
 			}
 		}
-		wrapGate := func(stream model.ChatStream) model.ChatStream {
-			if gateEntered {
-				gateEntered = false
-				return &gateReleasingStream{inner: stream, release: func() {
-					if p.gate != nil {
-						p.gate.Release(acct.ID)
-					}
-				}}
-			}
-			return stream
+		stream, ok := open()
+		if !ok || stream == nil {
+			release()
+			return nil, false
 		}
-		bind := func(stream model.ChatStream) model.ChatStream {
-			return p.bindAfterSuccess(stream, req.ConversationID, acct.ID)
-		}
-		v3ThenText := func() (model.ChatStream, error) {
-			if stream, ok := p.openNativeV3Chat(ctx, req, acct, tokens.Token, *device, resolved, textFallback); ok {
-				return bind(wrapGate(stream)), nil
-			}
-			stream, ferr := textFallback()
-			if ferr != nil {
-				return nil, ferr
-			}
-			return bind(stream), nil
-		}
-		if p.cfg.NativeV5 {
-			if stream, ok := p.openNativeV5Chat(ctx, req, acct, tokens.Token, *device, resolved, v3ThenText); ok {
-				return bind(wrapGate(stream)), nil
-			}
-		}
-		if stream, ok := p.openNativeV3Chat(ctx, req, acct, tokens.Token, *device, resolved, textFallback); ok {
-			return bind(wrapGate(stream)), nil
-		}
-		releaseGate()
+		return &gateReleasingStream{inner: stream, release: release}, true
 	}
-	stream, err := textFallback()
+	openV3 := func() (model.ChatStream, error) {
+		stream, ok := openGated(func() (model.ChatStream, bool) {
+			return p.openNativeV3Chat(ctx, req, acct, tokens.Token, *device, resolved, nil)
+		})
+		if ok && stream != nil {
+			return stream, nil
+		}
+		if ctx.Err() != nil {
+			return nil, model.NewAPIError(model.StatusClientClosedRequest, "request_cancelled", "native request cancelled")
+		}
+		return nil, model.NewAPIError(http.StatusBadGateway, "native_unavailable", "native v3 upstream channel unavailable")
+	}
+	if p.cfg != nil && p.cfg.NativeV5 && resolved.Channel != "agent" {
+		if stream, ok := openGated(func() (model.ChatStream, bool) {
+			return p.openNativeV5Chat(ctx, req, acct, tokens.Token, *device, resolved, openV3)
+		}); ok {
+			return p.bindAfterSuccess(stream, req.ConversationID, acct.ID), nil
+		}
+	}
+	stream, err := openV3()
 	if err != nil {
 		return nil, err
 	}
 	return p.bindAfterSuccess(stream, req.ConversationID, acct.ID), nil
-}
-
-// textHistoryRatioKey 返回文本/原生通道共用的实测字符/token 比例会话键。
-func textHistoryRatioKey(req *model.ChatRequest) string {
-	if req == nil {
-		return ""
-	}
-	if key := strings.TrimSpace(req.ConversationID); key != "" {
-		return key
-	}
-	return strings.TrimSpace(req.RequestID)
 }
 
 func uuid4() string {
@@ -631,27 +544,6 @@ func nativeBillingIdleTTL(cfg *config.Config) time.Duration {
 		return time.Duration(cfg.NativeHistoryTTL) * time.Second
 	}
 	return defaultNativeBillingIdleTTL
-}
-
-// nativeChannelAllowed 判断本次请求能否走原生通道；ForceNative 不受 native_tools 开关影响。
-// 文本通道冻结：纯文本请求也走原生 V3，只有 ForceText / native_tools 关闭 / 远端模型 / tool_choice=none 才回退文本桥。
-func nativeChannelAllowed(cfg *config.Config, req *model.ChatRequest, resolved *upstream.ResolvedModel) bool {
-	if cfg == nil || req == nil || resolved == nil {
-		return false
-	}
-	if req.ForceText {
-		return false
-	}
-	if !cfg.NativeTools && !req.ForceNative {
-		return false
-	}
-	if resolved.Channel == "remote" || resolved.Channel == "work" {
-		return false
-	}
-	if req.ToolChoice != nil && req.ToolChoice.Mode == "none" {
-		return false
-	}
-	return true
 }
 
 func promptTokenLimit(entry map[string]any) int {
@@ -733,21 +625,6 @@ func (s *bindOnFirstStream) ChannelHint() string {
 		return p.ChannelHint()
 	}
 	return ""
-}
-
-// mergeTextHistoryBudget 对齐 Python _merge_char_budget：手动字符硬顶与实测预算取较小值，
-// 不做额外上限/下限截断。
-func mergeTextHistoryBudget(configured, computed int) int {
-	if configured > 0 && computed > 0 {
-		if computed < configured {
-			return computed
-		}
-		return configured
-	}
-	if configured > 0 {
-		return configured
-	}
-	return computed
 }
 
 func (p *Provider) bindAfterSuccess(stream model.ChatStream, conversationKey, accountID string) model.ChatStream {
@@ -1015,8 +892,8 @@ func (p *Provider) invalidateCatalogMerge() {
 func (p *Provider) catalogSnapshotSignature(ctx context.Context) (string, error) {
 	rows, err := p.db.Read().QueryContext(ctx,
 		"SELECT scope, fetched_at, account_id FROM model_catalog_snapshot "+
-			"WHERE scope IN ('ide', 'web') "+
-			"ORDER BY CASE scope WHEN 'web' THEN 0 ELSE 1 END")
+			"WHERE scope = 'ide' "+
+			"ORDER BY scope")
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) || strings.Contains(strings.ToLower(err.Error()), "no such table") {
 			return "", nil
@@ -1043,8 +920,8 @@ func (p *Provider) readMergedCatalog(ctx context.Context) (map[string]any, error
 	result := emptyCatalogSnapshot()
 	rows, err := p.db.Read().QueryContext(ctx,
 		"SELECT scope, payload, fetched_at FROM model_catalog_snapshot "+
-			"WHERE scope IN ('ide', 'web') "+
-			"ORDER BY CASE scope WHEN 'web' THEN 0 ELSE 1 END")
+			"WHERE scope = 'ide' "+
+			"ORDER BY scope")
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) || strings.Contains(strings.ToLower(err.Error()), "no such table") {
 			return result, nil

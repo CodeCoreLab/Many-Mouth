@@ -155,7 +155,7 @@ func TestTestAccountReturnsIDEDetailConfigList(t *testing.T) {
 	}))
 	defer server.Close()
 	db := newTestDB(t)
-	p := newTestProvider(t, &config.Config{ModelGateway: server.URL, WebAPIBase: server.URL}, db)
+	p := newTestProvider(t, &config.Config{ModelGateway: server.URL}, db)
 	ctx := context.Background()
 	rec := addTestAccount(t, p, "user-test-acct", time.Now().Unix()+3600)
 	result, err := p.TestAccount(ctx, rec.ID)
@@ -173,47 +173,6 @@ func TestTestAccountReturnsIDEDetailConfigList(t *testing.T) {
 	names, _ := configs[0]["model_names"].([]string)
 	if len(names) != 1 || names[0] != "p1" {
 		t.Fatalf("model_names = %#v", configs[0]["model_names"])
-	}
-}
-
-func TestTextFallbackRecordsRatioUnderConversationKey(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.Copy(io.Discard, r.Body)
-		w.Header().Set("Content-Type", "text/event-stream")
-		_, _ = fmt.Fprint(w, "event: token_usage\ndata: {\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2,\"total_tokens\":12}}\n\nevent: done\ndata: {}\n\n")
-	}))
-	defer server.Close()
-	db := newTestDB(t)
-	p := newTestProvider(t, &config.Config{ModelGateway: server.URL}, db)
-	ctx := context.Background()
-	rec := addTestAccount(t, p, "user-text-ratio-r4", time.Now().Unix()+3600)
-	payload := `{"groups":{"ide":{"models":[{"config_name":"m1","display_name":"M1","provider_models":["m1"],"functions":["chat_v3"],"max_context":128000}]}}}`
-	if _, err := db.Write().ExecContext(ctx,
-		"INSERT INTO model_catalog_snapshot(scope, payload, fetched_at, account_id) VALUES('ide',?,?,?)",
-		payload, time.Now().Unix(), rec.ID); err != nil {
-		t.Fatalf("insert catalog: %v", err)
-	}
-	req := &model.ChatRequest{
-		RequestID: "req-text-ratio-r4", ConversationID: "conv-text-ratio-r4", UpstreamSessionID: "sess-text-ratio-r4",
-		Model: "ide-m1", Stream: true, Provider: "trae",
-		Messages: []model.Message{{Role: model.RoleUser, Content: []model.ContentPart{{Type: "text", Text: "hello"}}}},
-	}
-	acct := &model.AccountRef{ID: rec.ID, Provider: "trae", UserID: rec.UserID}
-	stream, err := p.OpenChat(ctx, req, acct)
-	if err != nil {
-		t.Fatalf("OpenChat: %v", err)
-	}
-	for {
-		if _, err := stream.Next(ctx); err != nil {
-			break
-		}
-	}
-	_ = stream.Close()
-	if _, source := upstream.TextHistoryRatioFor("conv-text-ratio-r4"); source != "measured" {
-		t.Fatalf("ratio source = %s, want measured under conversation key", source)
-	}
-	if _, source := upstream.TextHistoryRatioFor("sess-text-ratio-r4"); source == "measured" {
-		t.Fatal("ratio must not be recorded under per-request upstream session id")
 	}
 }
 
@@ -236,9 +195,8 @@ func TestPlaygroundEmptyCatalogRefreshesBeforeResolve(t *testing.T) {
 	defer server.Close()
 	db := newTestDB(t)
 	cfg := &config.Config{
-		ModelGateway: server.URL, WebAPIBase: server.URL, UsageAPIHost: server.URL,
-		IDEVersionCode: "20261216", SoloVersionCode: "20261216", RemoteVersionCode: "0", WorkVersionCode: "0",
-	}
+		ModelGateway: server.URL, UsageAPIHost: server.URL,
+		IDEVersionCode: "20261216"}
 	p := newTestProvider(t, cfg, db)
 	ctx := context.Background()
 	rec := addTestAccount(t, p, "user-pg-catalog", time.Now().Unix()+3600)
@@ -462,157 +420,105 @@ func TestV5FallbackStopsContextAndClearsSession(t *testing.T) {
 	if stopHits.Load() != 0 {
 		t.Fatalf("rejected v5 turn stop hits = %d, want 0", stopHits.Load())
 	}
-	if p.nativeUnsupported("acct-1", "ide-m") {
-		t.Fatal("request-scoped v5 rejection must not disable native channel for the account+model")
-	}
 	list, err := p.nativeSessions.List(ctx, convKey)
 	if err != nil || len(list) != 0 {
 		t.Fatalf("session list = %+v err=%v, want cleared", list, err)
 	}
 }
 
-func TestNativeUnsupportedCacheSkipsNativeChannel(t *testing.T) {
+func TestNativeFailureDoesNotFallbackToText(t *testing.T) {
 	var nativeHits, textHits atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body)
-		switch {
-		case strings.Contains(r.URL.Path, "/api/agent/"):
-			nativeHits.Add(1)
-			w.WriteHeader(http.StatusNotFound)
-			_, _ = io.WriteString(w, "not found")
-		case strings.Contains(r.URL.Path, "llm_raw_chat"):
+		if strings.Contains(r.URL.Path, "llm_raw_chat") {
 			textHits.Add(1)
 			w.Header().Set("Content-Type", "text/event-stream")
 			_, _ = fmt.Fprint(w, "event: text_delta\ndata: {\"delta\":\"ok\"}\n\nevent: done\ndata: {}\n\n")
-		default:
-			w.WriteHeader(http.StatusNotFound)
+			return
 		}
+		if strings.Contains(r.URL.Path, "/api/agent/") {
+			nativeHits.Add(1)
+		}
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = io.WriteString(w, "not found")
 	}))
 	defer server.Close()
 	db := newTestDB(t)
-	p := newTestProvider(t, &config.Config{
-		ModelGateway: server.URL, NativeTools: true, NativeV5: true,
-		NativeRetries: 0,
-	}, db)
+	p := newTestProvider(t, &config.Config{ModelGateway: server.URL, NativeV5: false, NativeRetries: 0}, db)
 	p.billing = nil
 	ctx := context.Background()
 	rec := addTestAccount(t, p, "user-native-cache", time.Now().Unix()+3600)
-	payload := `{"groups":{"ide":{"models":[{"config_name":"m1","display_name":"M1","provider_models":["m1"],"functions":["chat_v3"],"max_context":128000}]}}}`
-	if _, err := db.Write().ExecContext(ctx,
-		"INSERT INTO model_catalog_snapshot(scope, payload, fetched_at, account_id) VALUES('ide',?,?,?)",
-		payload, time.Now().Unix(), rec.ID); err != nil {
-		t.Fatalf("insert catalog: %v", err)
-	}
+	insertTestCatalog(t, p, "m1")
 	tool := model.Tool{Type: "function", Function: model.ToolFunctionDefinition{
 		Name: "echo", Parameters: []byte(`{"type":"object","properties":{"text":{"type":"string"}}}`),
 	}}
 	acct := &model.AccountRef{ID: rec.ID, Provider: "trae", UserID: rec.UserID}
-	makeReq := func(id string) *model.ChatRequest {
-		return &model.ChatRequest{
-			RequestID: id, ConversationID: "conv-" + id, Model: "ide-m1", Stream: true,
+	for i := 0; i < 2; i++ {
+		req := &model.ChatRequest{
+			RequestID: fmt.Sprintf("native-cache-%d", i), ConversationID: fmt.Sprintf("conv-nc-%d", i), Model: "ide-m1", Stream: true,
 			Tools:    []model.Tool{tool},
 			Messages: []model.Message{{Role: model.RoleUser, Content: []model.ContentPart{{Type: "text", Text: "hi"}}}},
 		}
-	}
-	drain := func(stream model.ChatStream) {
-		for {
-			if _, err := stream.Next(ctx); err != nil {
-				break
+		stream, err := p.OpenChat(ctx, req, acct)
+		if err == nil && stream != nil {
+			for {
+				if _, nerr := stream.Next(ctx); nerr != nil {
+					break
+				}
 			}
+			_ = stream.Close()
 		}
-		_ = stream.Close()
 	}
-	stream, err := p.OpenChat(ctx, makeReq("native-cache-1"), acct)
-	if err != nil {
-		t.Fatalf("first OpenChat: %v", err)
-	}
-	drain(stream)
-	if nativeHits.Load() == 0 || textHits.Load() != 1 {
-		t.Fatalf("first request hits native=%d text=%d, want native attempted then text", nativeHits.Load(), textHits.Load())
-	}
-	if !p.nativeUnsupported(rec.ID, "ide-m1") {
-		t.Fatal("deterministic native failure was not cached")
-	}
-	nativeHits.Store(0)
-	textHits.Store(0)
-	stream, err = p.OpenChat(ctx, makeReq("native-cache-2"), acct)
-	if err != nil {
-		t.Fatalf("second OpenChat: %v", err)
-	}
-	drain(stream)
-	if nativeHits.Load() != 0 {
-		t.Fatalf("cached unsupported model still hit native %d time(s)", nativeHits.Load())
-	}
-	if textHits.Load() != 1 {
-		t.Fatalf("second request text hits = %d, want 1", textHits.Load())
+	if nativeHits.Load() < 2 || textHits.Load() != 0 {
+		t.Fatalf("want native retried and zero text hits, native=%d text=%d", nativeHits.Load(), textHits.Load())
 	}
 }
 
-func TestRequestRejectedDoesNotPoisonNativeCache(t *testing.T) {
+func TestRequestRejectedDoesNotFallbackToText(t *testing.T) {
 	var nativeHits, textHits atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body)
-		switch {
-		case strings.Contains(r.URL.Path, "/api/agent/"):
+		if strings.Contains(r.URL.Path, "llm_raw_chat") {
+			textHits.Add(1)
+			return
+		}
+		if strings.Contains(r.URL.Path, "/api/agent/") {
 			nativeHits.Add(1)
 			w.WriteHeader(http.StatusBadRequest)
 			_, _ = io.WriteString(w, "{\"code\":4001,\"message\":\"param is invalid\"}")
-		case strings.Contains(r.URL.Path, "llm_raw_chat"):
-			textHits.Add(1)
-			w.Header().Set("Content-Type", "text/event-stream")
-			_, _ = fmt.Fprint(w, "event: text_delta\ndata: {\"delta\":\"ok\"}\n\nevent: done\ndata: {}\n\n")
-		default:
-			w.WriteHeader(http.StatusNotFound)
+			return
 		}
+		w.WriteHeader(http.StatusNotFound)
 	}))
 	defer server.Close()
 	db := newTestDB(t)
-	p := newTestProvider(t, &config.Config{
-		ModelGateway: server.URL, NativeTools: true, NativeV5: false, NativeRetries: 0,
-	}, db)
+	p := newTestProvider(t, &config.Config{ModelGateway: server.URL, NativeV5: false, NativeRetries: 0}, db)
 	p.billing = nil
 	ctx := context.Background()
-	rec := addTestAccount(t, p, "user-native-request-error", time.Now().Unix()+3600)
-	payload := `{"groups":{"ide":{"models":[{"config_name":"m1","display_name":"M1","provider_models":["m1"],"functions":["chat_v3"],"max_context":128000}]}}}`
-	if _, err := db.Write().ExecContext(ctx,
-		"INSERT INTO model_catalog_snapshot(scope, payload, fetched_at, account_id) VALUES('ide',?,?,?)",
-		payload, time.Now().Unix(), rec.ID); err != nil {
-		t.Fatalf("insert catalog: %v", err)
-	}
+	rec := addTestAccount(t, p, "user-native-req-err", time.Now().Unix()+3600)
+	insertTestCatalog(t, p, "m1")
 	tool := model.Tool{Type: "function", Function: model.ToolFunctionDefinition{
-		Name: "echo", Parameters: []byte(`{"type":"object","properties":{"text":{"type":"string"}}}`),
+		Name: "echo", Parameters: []byte(`{"type":"object","properties":{}}`),
 	}}
 	acct := &model.AccountRef{ID: rec.ID, Provider: "trae", UserID: rec.UserID}
-	makeReq := func(id string) *model.ChatRequest {
-		return &model.ChatRequest{
-			RequestID: id, ConversationID: "conv-" + id, Model: "ide-m1", Stream: true,
+	for i := 0; i < 2; i++ {
+		req := &model.ChatRequest{
+			RequestID: fmt.Sprintf("req-err-%d", i), ConversationID: fmt.Sprintf("conv-re-%d", i), Model: "ide-m1", Stream: true,
 			Tools:    []model.Tool{tool},
 			Messages: []model.Message{{Role: model.RoleUser, Content: []model.ContentPart{{Type: "text", Text: "hi"}}}},
 		}
-	}
-	drain := func(stream model.ChatStream) {
-		for {
-			if _, err := stream.Next(ctx); err != nil {
-				break
+		stream, err := p.OpenChat(ctx, req, acct)
+		if err == nil && stream != nil {
+			for {
+				if _, nerr := stream.Next(ctx); nerr != nil {
+					break
+				}
 			}
+			_ = stream.Close()
 		}
-		_ = stream.Close()
 	}
-	for i := 0; i < 2; i++ {
-		stream, err := p.OpenChat(ctx, makeReq(fmt.Sprintf("req-err-%d", i)), acct)
-		if err != nil {
-			t.Fatalf("OpenChat %d: %v", i, err)
-		}
-		drain(stream)
-	}
-	if p.nativeUnsupported(rec.ID, "ide-m1") {
-		t.Fatal("request-scoped 4001 error must not poison account+model native cache")
-	}
-	if nativeHits.Load() < 2 {
-		t.Fatalf("native attempts = %d, want both requests to try native", nativeHits.Load())
-	}
-	if textHits.Load() != 2 {
-		t.Fatalf("text fallback hits = %d, want 2", textHits.Load())
+	if nativeHits.Load() < 2 || textHits.Load() != 0 {
+		t.Fatalf("want native retried and zero text hits, native=%d text=%d", nativeHits.Load(), textHits.Load())
 	}
 }
 
@@ -801,40 +707,34 @@ func drainTestStream(t *testing.T, ctx context.Context, stream model.ChatStream)
 	}
 }
 
-func TestV3DelayedFallbackUsesTextBridge(t *testing.T) {
+func TestV3DelayedFailureDoesNotFallbackToText(t *testing.T) {
 	var nativeHits, textHits atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body)
-		switch {
-		case strings.Contains(r.URL.Path, "/api/agent/v3/"):
+		if strings.Contains(r.URL.Path, "/api/agent/v3/") {
 			nativeHits.Add(1)
 			time.Sleep(500 * time.Millisecond)
 			w.Header().Set("Content-Type", "text/event-stream")
 			_, _ = fmt.Fprint(w, "event: error\ndata: {\"code\":\"4001\",\"message\":\"invalid parameter\"}\n\n")
-		case strings.Contains(r.URL.Path, "llm_raw_chat"):
-			textHits.Add(1)
-			w.Header().Set("Content-Type", "text/event-stream")
-			_, _ = fmt.Fprint(w, "event: text_delta\ndata: {\"delta\":\"v3-fallback-ok\"}\n\nevent: done\ndata: {}\n\n")
-		default:
-			w.WriteHeader(http.StatusNotFound)
+			return
 		}
+		if strings.Contains(r.URL.Path, "llm_raw_chat") {
+			textHits.Add(1)
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprint(w, "event: done\ndata: {}\n\n")
 	}))
 	defer server.Close()
 	db := newTestDB(t)
-	p := newTestProvider(t, &config.Config{
-		ModelGateway: server.URL, UsageAPIHost: server.URL, NativeTools: true, NativeRetries: 0,
-	}, db)
+	p := newTestProvider(t, &config.Config{ModelGateway: server.URL, UsageAPIHost: server.URL, NativeV5: false, NativeRetries: 0}, db)
 	p.billing = nil
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	rec := addTestAccount(t, p, "user-v3-delayed", time.Now().Unix()+3600)
 	insertTestCatalog(t, p, "m1")
-	tool := model.Tool{Type: "function", Function: model.ToolFunctionDefinition{
-		Name: "echo", Parameters: []byte(`{"type":"object","properties":{}}`),
-	}}
+	tool := model.Tool{Type: "function", Function: model.ToolFunctionDefinition{Name: "echo", Parameters: []byte(`{"type":"object","properties":{}}`)}}
 	req := &model.ChatRequest{
-		RequestID: "req-v3-delayed", ConversationID: "conv-v3-delayed", Model: "ide-m1", Stream: true,
-		Tools:    []model.Tool{tool},
+		RequestID: "req-v3-delayed", ConversationID: "conv-v3-delayed", Model: "ide-m1", Stream: true, Tools: []model.Tool{tool},
 		Messages: []model.Message{{Role: model.RoleUser, Content: []model.ContentPart{{Type: "text", Text: "hi"}}}},
 	}
 	acct := &model.AccountRef{ID: rec.ID, Provider: "trae", UserID: rec.UserID}
@@ -842,12 +742,19 @@ func TestV3DelayedFallbackUsesTextBridge(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenChat: %v", err)
 	}
-	text := drainTestStream(t, ctx, stream)
-	if !strings.Contains(text, "v3-fallback-ok") || textHits.Load() != 1 {
-		t.Fatalf("text=%q textHits=%d, want v3 text bridge", text, textHits.Load())
+	defer stream.Close()
+	text := ""
+	for {
+		ev, nerr := stream.Next(ctx)
+		if nerr != nil {
+			break
+		}
+		if ev.Type == model.EventTextDelta {
+			text += ev.Text
+		}
 	}
-	if nativeHits.Load() != 1 {
-		t.Fatalf("nativeHits=%d, want 1", nativeHits.Load())
+	if textHits.Load() != 0 || strings.Contains(text, "v3-fallback-ok") || nativeHits.Load() < 1 {
+		t.Fatalf("native=%d text=%d text=%q, want native only", nativeHits.Load(), textHits.Load(), text)
 	}
 }
 
@@ -990,8 +897,8 @@ func TestV3ContinuationFallbackClearsNativeSession(t *testing.T) {
 	}
 }
 
-func TestV5DelayedFallbackUsesTextBridge(t *testing.T) {
-	var v5Hits, textHits atomic.Int32
+func TestV5DelayedFallbackUsesV3NotText(t *testing.T) {
+	var v5Hits, v3Hits, textHits atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body)
 		switch {
@@ -1004,8 +911,9 @@ func TestV5DelayedFallbackUsesTextBridge(t *testing.T) {
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(w, `{"code":0}`)
 		case strings.Contains(r.URL.Path, "/api/agent/v3/"):
-			w.WriteHeader(http.StatusBadRequest)
-			_, _ = io.WriteString(w, "rejected")
+			v3Hits.Add(1)
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = fmt.Fprint(w, "event: thought\ndata: {\"thought\":\"v3-ok\"}\n\nevent: turn_completion\ndata: {\"finish_reason\":\"stop\"}\n\n")
 		case strings.Contains(r.URL.Path, "llm_raw_chat"):
 			textHits.Add(1)
 			w.Header().Set("Content-Type", "text/event-stream")
@@ -1016,21 +924,15 @@ func TestV5DelayedFallbackUsesTextBridge(t *testing.T) {
 	}))
 	defer server.Close()
 	db := newTestDB(t)
-	p := newTestProvider(t, &config.Config{
-		ModelGateway: server.URL, UsageAPIHost: server.URL, NativeTools: true, NativeV5: true,
-		NativeRetries: 0,
-	}, db)
+	p := newTestProvider(t, &config.Config{ModelGateway: server.URL, UsageAPIHost: server.URL, NativeV5: true, NativeRetries: 0}, db)
 	p.billing = nil
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	rec := addTestAccount(t, p, "user-v5-delayed", time.Now().Unix()+3600)
 	insertTestCatalog(t, p, "m1")
-	tool := model.Tool{Type: "function", Function: model.ToolFunctionDefinition{
-		Name: "echo", Parameters: []byte(`{"type":"object","properties":{}}`),
-	}}
+	tool := model.Tool{Type: "function", Function: model.ToolFunctionDefinition{Name: "echo", Parameters: []byte(`{"type":"object","properties":{}}`)}}
 	req := &model.ChatRequest{
-		RequestID: "req-v5-delayed", ConversationID: "conv-v5-delayed", Model: "ide-m1", Stream: true,
-		Tools:    []model.Tool{tool},
+		RequestID: "req-v5-delayed", ConversationID: "conv-v5-delayed", Model: "ide-m1", Stream: true, Tools: []model.Tool{tool},
 		Messages: []model.Message{{Role: model.RoleUser, Content: []model.ContentPart{{Type: "text", Text: "hi"}}}},
 	}
 	acct := &model.AccountRef{ID: rec.ID, Provider: "trae", UserID: rec.UserID}
@@ -1038,12 +940,22 @@ func TestV5DelayedFallbackUsesTextBridge(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenChat: %v", err)
 	}
-	text := drainTestStream(t, ctx, stream)
-	if !strings.Contains(text, "v5-fallback-ok") || textHits.Load() != 1 {
-		t.Fatalf("text=%q textHits=%d, want v5 text bridge", text, textHits.Load())
+	defer stream.Close()
+	text := ""
+	for {
+		ev, nerr := stream.Next(ctx)
+		if nerr != nil {
+			break
+		}
+		if ev.Type == model.EventTextDelta {
+			text += ev.Text
+		}
 	}
-	if v5Hits.Load() != 1 {
-		t.Fatalf("v5Hits=%d, want 1", v5Hits.Load())
+	if textHits.Load() != 0 {
+		t.Fatalf("V5 fallback must never call text bridge: textHits=%d", textHits.Load())
+	}
+	if v5Hits.Load() < 1 || v3Hits.Load() < 1 {
+		t.Fatalf("want V5 attempted and fallback to V3, v5=%d v3=%d text=%q", v5Hits.Load(), v3Hits.Load(), text)
 	}
 }
 

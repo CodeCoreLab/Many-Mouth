@@ -56,7 +56,6 @@ func newPostProcessStream(req *model.ChatRequest, inner model.ChatStream, cfg *c
 	strict := true
 	if cfg != nil {
 		reasoningAs = cfg.ReasoningAsContent
-		strict = cfg.StrictToolArgs
 	}
 	s := &postProcessStream{
 		inner: inner, reasoningAs: reasoningAs, strictToolArgs: strict,

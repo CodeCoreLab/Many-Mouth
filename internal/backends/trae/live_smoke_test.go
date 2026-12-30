@@ -95,20 +95,15 @@ func TestTraeLiveSmoke(t *testing.T) {
 	}
 	t.Logf("GetUserInfo=ok")
 
-	names, err := upstream.WebModelNames(ctx, client, cfg, ep, secrets.Token, rec.UserID)
-	if err != nil {
-		t.Fatalf("models: %v", err)
-	}
-	if len(names) == 0 {
-		t.Fatalf("models: empty list")
-	}
-	t.Logf("models=%d", len(names))
-
 	device, _ := st.Device(ctx, rec.ID)
 	if device == nil {
 		dev := account.NormalizeDevice(nil, profile.LoginAppVersion, profile.IDEVersion, profile.IDEVersionCode)
 		device = &dev
 	}
+	if _, err := upstream.IDEDetailParam(ctx, client, ep, secrets.Token, rec.UserID, *device, "chat_v3"); err != nil {
+		t.Fatalf("ide detail param: %v", err)
+	}
+	t.Logf("IDEDetailParam=ok")
 	identity := rec.UserID
 	if identity == "" {
 		identity = rec.ID

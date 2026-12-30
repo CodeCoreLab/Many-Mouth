@@ -3,6 +3,7 @@ package trae
 import (
 	"context"
 	"io"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -17,7 +18,7 @@ func isNativeRewriteError(err *model.APIError) bool {
 		return false
 	}
 	switch err.Code {
-	case "reasoning_only", "tool_call_failed", "unrecognized_tool_call":
+	case "reasoning_only", "tool_call_failed", "unrecognized_tool_call", "history_missing":
 		return true
 	}
 	return false
@@ -372,6 +373,16 @@ type nativeChatStream struct {
 	metaMu      sync.Mutex
 	usageID     string
 	afterComp   bool
+	// text 累积已下发的正文增量，结束后用来生成服务端续聊的匹配签名（只在发送 goroutine 内读写）。
+	text strings.Builder
+}
+
+// textSnapshot 返回已下发的正文全文。
+func (s *nativeChatStream) textSnapshot() string {
+	if s == nil {
+		return ""
+	}
+	return s.text.String()
 }
 
 // setMeta 在流元数据就绪后原子可见地更新，避免与下游读取并发。
@@ -391,6 +402,9 @@ func (s *nativeChatStream) nextToolIndex() int {
 }
 
 func (s *nativeChatStream) emit(ev model.ChatEvent) {
+	if ev.Type == model.EventTextDelta && ev.Text != "" {
+		s.text.WriteString(ev.Text)
+	}
 	if ev.Type == model.EventToolCallDelta && ev.ToolCall != nil {
 		tc := ev.ToolCall
 		// 只有真正的新调用开始（带 ID/Name）才分配 index；同一调用的后续参数分片

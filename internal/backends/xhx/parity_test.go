@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -120,8 +121,8 @@ func TestSessionMetaUUIDv7(t *testing.T) {
 
 func TestRendererHeadersAndConfigDefaults(t *testing.T) {
 	cfg := defaultConfig()
-	if !cfg.RuntimeHeartbeat || cfg.ForwardSamplingParams {
-		t.Fatalf("unexpected heartbeat/sampling defaults: %+v", cfg)
+	if cfg.DeviceHeartbeat || cfg.RuntimeHeartbeat || cfg.ForwardSamplingParams || cfg.V1FallbackOn200114 || cfg.Origin != "https://www.xiaohuanxiong.com" {
+		t.Fatalf("unexpected heartbeat/fallback/origin defaults: %+v", cfg)
 	}
 	if cfg.RendererPlatform != "desktop-windows" || cfg.RendererClientVersion != "1.3.7" || cfg.RendererLanguage != "" || cfg.AccountRequestsPerHour != defaultAccountRequestsPerHour {
 		t.Fatalf("unexpected renderer/rate defaults: %+v", cfg)
@@ -252,7 +253,7 @@ func TestLoginAndRefreshWithoutDeviceHeaders(t *testing.T) {
 	if _, err := c.refreshAccount(context.Background(), "old", "ref"); err != nil {
 		t.Fatal(err)
 	}
-	if path != "/api/web/auth/v1/refresh" || headers.Get("Authorization") != "Bearer old" || headers.Get("Content-Type") != "application/json" {
+	if path != "/api/web/auth/v1/refresh" || headers.Get("Authorization") != "" || headers.Get("Origin") != "" || headers.Get("X-Client-Name") != "" || headers.Get("Content-Type") != "application/json" || headers.Get("Accept") != "application/json" || strings.Contains(headers.Get("User-Agent"), "Electron") {
 		t.Fatalf("refresh request mismatch: path=%q headers=%v", path, headers)
 	}
 	checkNoDeviceHeaders("refresh")
@@ -503,5 +504,232 @@ func TestCheckinNextRunIncludesRetry(t *testing.T) {
 	wantNextDay := time.Date(2026, 12, 28, 9, 0, 0, 0, checkinZone).Unix()
 	if got := p.checkinNextRun(late, slots, eligible, map[string]bool{}, checkinAutoState{Day: day, LastAttemptAt: late.Add(-5 * time.Minute).Unix()}); got != wantNextDay {
 		t.Fatalf("next_run after cutoff = %v, want %d", got, wantNextDay)
+	}
+}
+
+func TestPluginAlignedChatHeadersAndTurnLifecycle(t *testing.T) {
+	db, cfg := adminTestStore(t)
+	p := New(cfg, db).(*Provider)
+	defer p.Close()
+	ctx := context.Background()
+	paidCat := `{"code":0,"data":{"categories":[{"type":"chat","models":[{"name":"sn-kimi-k3-1-pro-p","description":"Kimi-K3.1-Pro","params":{"max_tokens":50000,"raccoon_thinking":{"supported":true,"managed":true,"can_disable":true,"display_levels":[{"value":"level_4"}]}}},{"name":"sn-glm-5-3-p","description":"GLM-5-3","params":{"max_tokens":80000}}]}]}}`
+	freeCat := `{"code":0,"data":{"categories":[{"type":"chat","models":[{"name":"sn-kimi-k3-1-pro"},{"name":"sn-paid-only"}]}]}}`
+	completion := `{"id":"c1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`
+	p.api = newAPIClient("https://www.xiaohuanxiong.com", 5*time.Second)
+	type chatCall struct {
+		headers http.Header
+		body    map[string]any
+	}
+	var mu sync.Mutex
+	var calls []chatCall
+	p.api.http.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/api/web/llm/v2/model_catalog" {
+			if r.Header.Get("Authorization") == "Bearer tok-2" {
+				return jsonHTTPResponse(200, freeCat), nil
+			}
+			return jsonHTTPResponse(200, paidCat), nil
+		}
+		if r.URL.Path == "/api/web/llm/v2/chat/completions" {
+			raw, _ := io.ReadAll(r.Body)
+			var body map[string]any
+			_ = json.Unmarshal(raw, &body)
+			mu.Lock()
+			calls = append(calls, chatCall{headers: r.Header.Clone(), body: body})
+			mu.Unlock()
+			return jsonHTTPResponse(200, completion), nil
+		}
+		return jsonHTTPResponse(200, `{"code":0,"data":{}}`), nil
+	})
+	if err := p.store.saveAccount(ctx, &Account{AccountID: "u1", AccessToken: "tok-1", OfficeIdentity: "org-secret"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.store.saveAccount(ctx, &Account{AccountID: "u2", AccessToken: "tok-2"}); err != nil {
+		t.Fatal(err)
+	}
+	send := func(accountID, modelName, conv string, msgs []model.Message) chatCall {
+		t.Helper()
+		stream, err := p.OpenChat(ctx, &model.ChatRequest{
+			Model: modelName, MaxTokens: 999999, ReasoningEffort: "high", ConversationID: conv, Messages: msgs,
+		}, &model.AccountRef{ID: accountID})
+		if err != nil {
+			t.Fatalf("OpenChat(%s) failed: %v", modelName, err)
+		}
+		_ = stream.Close()
+		mu.Lock()
+		defer mu.Unlock()
+		return calls[len(calls)-1]
+	}
+	userMsg := func(s string) model.Message {
+		return model.Message{Role: model.RoleUser, Content: []model.ContentPart{{Type: "text", Text: s}}}
+	}
+	c1 := send("u1", "sn-kimi-k3-1-pro", "conv-1", []model.Message{userMsg("hello")})
+	if c1.body["model"] != "sn-kimi-k3-1-pro-p" || intFromAny(c1.body["max_tokens"]) != 50000 || c1.body["raccoon_thinking_level"] != "level_4" {
+		t.Fatalf("model/cap/thinking mismatch: %+v", c1.body)
+	}
+	h := c1.headers
+	sid := h.Get("X-RACCOON-Session-ID")
+	if sid != xhxSessionIDFor("u1", "conv-1") || h.Get("X-RACCOON-Turn-ID") != sid+"-turn-1" || h.Get("X-RACCOON-Call-Kind") != "session_turn" {
+		t.Fatalf("session/turn headers mismatch: %v", h)
+	}
+	if h.Get("User-Agent") != "AsyncOpenAI/Python 2.8.0" || h.Get("X-Stainless-Runtime-Version") != "3.12.13" || h.Get("x-stainless-read-timeout") != "1200.0" {
+		t.Fatalf("SDK headers mismatch: %v", h)
+	}
+	if h.Get("x-client-name") != "@raccoon/office-desktop" || h.Get("x-client-version") != "v1.3.0" || h.Get("x-client-platform") != "desktop-windows-x64" || h.Get("x-client-channel") != "official" || h.Get("x-client-os-version") == "" {
+		t.Fatalf("client identity headers mismatch: %v", h)
+	}
+	if h.Get("X-RACCOON-Title") != "" || h.Get("X-Org-Code") != "" || h.Get("X-Client-Page") != "" || h.Get("X-Client-Device-ID") != "" {
+		t.Fatalf("chat must not carry title/org/renderer page/device headers: %v", h)
+	}
+	c2 := send("u1", "sn-kimi-k3-1-pro", "conv-1", []model.Message{
+		userMsg("hello"),
+		{Role: model.RoleAssistant, Content: []model.ContentPart{{Type: "text", Text: "tool"}}},
+		{Role: model.RoleTool, ToolCallID: "call_1", Content: []model.ContentPart{{Type: "text", Text: "ok"}}},
+	})
+	if c2.headers.Get("X-RACCOON-Turn-ID") != sid+"-turn-1" || c2.headers.Get("X-RACCOON-Session-ID") != sid {
+		t.Fatalf("tool steps in same user turn must reuse session/turn: %v", c2.headers)
+	}
+	c3 := send("u1", "sn-kimi-k3-1-pro", "conv-1", []model.Message{userMsg("hello"), {Role: model.RoleAssistant}, userMsg("second")})
+	if c3.headers.Get("X-RACCOON-Turn-ID") != sid+"-turn-2" || c3.headers.Get("X-RACCOON-Session-ID") != sid {
+		t.Fatalf("next user message should advance turn suffix: %v", c3.headers)
+	}
+	fa := send("u1", "sn-glm-5-3", "", []model.Message{userMsg("first prompt")})
+	fb := send("u1", "sn-glm-5-3", "", []model.Message{userMsg("first prompt"), userMsg("next")})
+	fsid := fa.headers.Get("X-RACCOON-Session-ID")
+	parts := strings.Split(fsid, "-")
+	if len(fsid) != 36 || len(parts) != 5 || parts[2][0] != '4' || fb.headers.Get("X-RACCOON-Session-ID") != fsid {
+		t.Fatalf("fallback session must be stable UUIDv4: %q / %q", fsid, fb.headers.Get("X-RACCOON-Session-ID"))
+	}
+	mu.Lock()
+	before := len(calls)
+	mu.Unlock()
+	_, err := p.OpenChat(ctx, &model.ChatRequest{Model: "sn-paid-only", Messages: []model.Message{userMsg("hi")}}, &model.AccountRef{ID: "u1"})
+	apiErr, ok := err.(*model.APIError)
+	if !ok || apiErr.Status != http.StatusNotFound || apiErr.Code != "xhx_model_unserved" || apiErr.AccountFault == nil || *apiErr.AccountFault {
+		t.Fatalf("unserved model must fail locally without account fault: %T %v", err, err)
+	}
+	mu.Lock()
+	after := len(calls)
+	mu.Unlock()
+	if after != before {
+		t.Fatalf("unserved model must not reach upstream chat: before=%d after=%d", before, after)
+	}
+	free1 := send("u2", "sn-paid-only", "", []model.Message{userMsg("hi")})
+	free2 := send("u2", "sn-kimi-k3-1-pro-p", "", []model.Message{userMsg("hi")})
+	if free1.body["model"] != "sn-paid-only" || free2.body["model"] != "sn-kimi-k3-1-pro" {
+		t.Fatalf("free account catalog mapping wrong: %v / %v", free1.body["model"], free2.body["model"])
+	}
+}
+
+func TestQuietDefaultsMigrationAndRefresh401(t *testing.T) {
+	db, cfg := adminTestStore(t)
+	ctx := context.Background()
+	legacy := `{"origin":"https://xiaohuanxiong.com","device_heartbeat":true,"runtime_heartbeat":true}`
+	if err := db.SetSetting(ctx, configSettingKey, legacy); err != nil {
+		t.Fatal(err)
+	}
+	got := loadConfig(ctx, db)
+	if got.Origin != "https://www.xiaohuanxiong.com" || got.DeviceHeartbeat || got.RuntimeHeartbeat || got.V1FallbackOn200114 || !got.QuietDefaultsV2 {
+		t.Fatalf("legacy config migration mismatch: %+v", got)
+	}
+	p := New(cfg, db).(*Provider)
+	defer p.Close()
+	if _, _, err := p.updateConfig(ctx, map[string]any{"device_heartbeat": true}); err != nil {
+		t.Fatal(err)
+	}
+	after := loadConfig(ctx, db)
+	if !after.DeviceHeartbeat || after.RuntimeHeartbeat || after.Origin != "https://www.xiaohuanxiong.com" {
+		t.Fatalf("explicit post-migration heartbeat choice must persist: %+v", after)
+	}
+	p.api = newAPIClient("https://www.xiaohuanxiong.com", 5*time.Second)
+	var mu sync.Mutex
+	var refreshHeaders []http.Header
+	p.api.http.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Path {
+		case "/api/web/auth/v1/refresh":
+			mu.Lock()
+			refreshHeaders = append(refreshHeaders, r.Header.Clone())
+			mu.Unlock()
+			return jsonHTTPResponse(401, `{"code":200001,"message":"invalid refresh token"}`), nil
+		case "/api/web/llm/v2/chat/completions":
+			return jsonHTTPResponse(401, `{"code":200003,"message":"token expired"}`), nil
+		default:
+			return jsonHTTPResponse(200, `{"code":0,"data":{"categories":[]}}`), nil
+		}
+	})
+	if err := p.store.saveAccount(ctx, &Account{AccountID: "u-auth", AccessToken: "exp-tok", RefreshToken: "bad-ref", ExpiresAt: time.Now().Add(time.Hour).UnixMilli()}); err != nil {
+		t.Fatal(err)
+	}
+	_, err := p.OpenChat(ctx, &model.ChatRequest{Model: "m1", Messages: []model.Message{{Role: model.RoleUser, Content: []model.ContentPart{{Type: "text", Text: "hi"}}}}}, &model.AccountRef{ID: "u-auth"})
+	if err == nil {
+		t.Fatal("401 chat with failing refresh should return error")
+	}
+	acc, _ := p.store.getAccount(ctx, "u-auth")
+	if acc == nil || acc.Disabled {
+		t.Fatalf("401 + refresh 401 must not permanently disable account: %+v", acc)
+	}
+	if _, rerr := p.renewAccount(ctx, "u-auth", false); rerr == nil {
+		t.Fatal("expected renewAccount error")
+	}
+	acc2, _ := p.store.getAccount(ctx, "u-auth")
+	if acc2 == nil || acc2.Disabled {
+		t.Fatal("renewAccount 401 must not disable account")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(refreshHeaders) == 0 {
+		t.Fatal("expected refresh attempts")
+	}
+	for _, rh := range refreshHeaders {
+		if rh.Get("Authorization") != "" || rh.Get("Origin") != "" || rh.Get("X-Client-Name") != "" || rh.Get("Content-Type") != "application/json" {
+			t.Fatalf("refresh must only send JSON headers: %v", rh)
+		}
+	}
+}
+
+func TestCheckinOneAccountDoesNotFakeActivityTurns(t *testing.T) {
+	db, cfg := adminTestStore(t)
+	p := New(cfg, db).(*Provider)
+	defer p.Close()
+	ctx := context.Background()
+	p.api = newAPIClient("https://www.xiaohuanxiong.com", 5*time.Second)
+	var mu sync.Mutex
+	var paths []string
+	p.api.http.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		mu.Lock()
+		paths = append(paths, r.URL.Path)
+		mu.Unlock()
+		switch r.URL.Path {
+		case "/api/web/office/v3/setting_info":
+			return jsonHTTPResponse(200, `{"code":0,"data":{"daily_point_claim":{"enabled":true,"status":"claimable","points":300}}}`), nil
+		case "/api/web/desktop/v1/login/points/grant":
+			return jsonHTTPResponse(200, `{"code":0,"data":{"granted":false}}`), nil
+		default:
+			return jsonHTTPResponse(200, `{"code":0,"data":{}}`), nil
+		}
+	})
+	acc := &Account{AccountID: "u-ck", AccessToken: "tok-ck"}
+	if err := p.store.saveAccount(ctx, acc); err != nil {
+		t.Fatal(err)
+	}
+	_, outcome, _ := p.checkinOneAccount(ctx, acc)
+	if outcome != "pending" {
+		t.Fatalf("claimable credits without captcha should stay pending, got %q", outcome)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	var sawSetting, sawGrant bool
+	for _, pth := range paths {
+		if pth == "/api/web/office/v3/setting_info" {
+			sawSetting = true
+		}
+		if pth == "/api/web/desktop/v1/login/points/grant" {
+			sawGrant = true
+		}
+		if strings.Contains(pth, "activity_cases") || strings.Contains(pth, "community") || strings.Contains(pth, "daily-claim") {
+			t.Fatalf("checkin must not call activity/consent/daily-claim endpoints: %s", pth)
+		}
+	}
+	if !sawSetting || !sawGrant {
+		t.Fatalf("expected setting_info and desktop login grant calls: %v", paths)
 	}
 }

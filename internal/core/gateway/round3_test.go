@@ -115,7 +115,7 @@ func TestMidStreamAndNonStreamErrorsReportAccountFailure(t *testing.T) {
 	}
 }
 
-func TestRepeatedFailureStopsFailover(t *testing.T) {
+func TestRepeatedFailureFailsOverWithinLimit(t *testing.T) {
 	cfg := testConfig()
 	cfg.AccountFailoverLimit = 2
 	db := newTestDB(t)
@@ -137,75 +137,8 @@ func TestRepeatedFailureStopsFailover(t *testing.T) {
 	if rec.Code != http.StatusBadGateway {
 		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
 	}
-	if calls != 2 {
-		t.Fatalf("repeated identical failure should stop after 2 attempts, got %d", calls)
-	}
-}
-
-func TestTextBillingUsesPerRequestUUIDAndSchedulesWithoutUsage(t *testing.T) {
-	cfg := testConfig()
-	cfg.BillingScanSeconds = 1
-	cfg.BillingWindowSeconds = 2
-	db := newTestDB(t)
-	now := time.Now().Unix()
-	box, err := security.NewSecretBox(cfg.MasterKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	tokenEnc, err := box.Encrypt("token-1")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.Write().Exec("INSERT INTO accounts(id,user_id,created_at,updated_at) VALUES(?,?,?,?)", "a1", "u1", now, now); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.Write().Exec("INSERT INTO account_secrets(account_id,token_enc,updated_at) VALUES(?,?,?)", "a1", tokenEnc, now); err != nil {
-		t.Fatal(err)
-	}
-	var capturedSession string
-	var mu sync.Mutex
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var body map[string]any
-		_ = json.NewDecoder(r.Body).Decode(&body)
-		mu.Lock()
-		capturedSession, _ = body["session_id"].(string)
-		mu.Unlock()
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"code":0,"user_usage_group_by_session":{"session_id":"x","credits_float":0.5,"extra_info":{"input_token":100,"output_token":10}}}`)
-	}))
-	defer srv.Close()
-	cfg.UsageAPIHost = srv.URL
-	reg := provider.NewRegistry()
-	if err := reg.Register(trae.NewProvider(cfg, db)); err != nil {
-		t.Fatal(err)
-	}
-	g := &Gateway{cfg: cfg, db: db, reg: reg, metrics: &Metrics{}, client: srv.Client()}
-	req := &model.ChatRequest{RequestID: "req_billing", Provider: "trae", Model: "ide-test", ConversationID: "conv-key-123"}
-	g.scheduleTextBilling(req, "a1", nil)
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		mu.Lock()
-		got := capturedSession
-		mu.Unlock()
-		if got != "" {
-			break
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	mu.Lock()
-	got := capturedSession
-	mu.Unlock()
-	if got == "" {
-		t.Fatal("billing lookup not scheduled when usage is nil")
-	}
-	if got == req.ConversationID {
-		t.Fatalf("billing session id must not use conversation id: %s", got)
-	}
-	if _, ok := parseUUID(got); !ok {
-		t.Fatalf("billing session id should be a uuid, got %q", got)
-	}
-	if len(got) < 15 || got[14] != '4' {
-		t.Fatalf("billing session id should be uuid v4, got %q", got)
+	if calls != 3 {
+		t.Fatalf("expected failover across accounts within limit (3 calls), got %d", calls)
 	}
 }
 
@@ -456,6 +389,7 @@ func TestConversationFamilyPassedToProvider(t *testing.T) {
 	var mu sync.Mutex
 	families := []string{}
 	convs := []string{}
+	headers := []*http.Header{}
 	mp.open = func(req *model.ChatRequest, acct *model.AccountRef) (model.ChatStream, error) {
 		mu.Lock()
 		families = append(families, req.ConversationFamily)
@@ -479,14 +413,21 @@ func TestConversationFamilyPassedToProvider(t *testing.T) {
 		if rec.Code != http.StatusOK {
 			t.Fatalf("model=%s status=%d body=%s", modelName, rec.Code, rec.Body.String())
 		}
+		h := rec.Header()
+		headers = append(headers, &h)
 	}
 	mu.Lock()
 	defer mu.Unlock()
 	if len(families) != 2 || families[0] == "" || families[0] != families[1] {
 		t.Fatalf("conversation family mismatch: %+v", families)
 	}
-	if convs[0] == convs[1] {
-		t.Fatalf("conversation ids should differ across models: %+v", convs)
+	// 隐式会话键不再包含模型名：切换模型后同一对话仍落在同一会话键上，才能接上同一服务端会话。
+	if len(convs) != 2 || convs[0] == "" || convs[0] != convs[1] {
+		t.Fatalf("implicit conversation key should be model-independent: %+v", convs)
+	}
+	// 响应头 X-Trae-Conversation-Id 必须回传网关实际使用的会话键（隐式会话下即 conversationKey）。
+	if got := headers[0].Get("X-Trae-Conversation-Id"); got != convs[0] {
+		t.Fatalf("X-Trae-Conversation-Id=%q, want conversation key %q", got, convs[0])
 	}
 }
 
@@ -742,112 +683,6 @@ func TestAutoUpdateTracksRequestActivity(t *testing.T) {
 	rawLater, _, _ := db.GetSetting(context.Background(), update.LastRequestKey)
 	if rawLater != rawAfterStop {
 		t.Fatalf("activity goroutine kept writing after stop: %q -> %q", rawAfterStop, rawLater)
-	}
-}
-
-// delayedFallbackHintStream 模拟原生流首事件触发延迟回退：初始通道提示 v5，
-// 首个事件后切到文本桥并返回 text。
-type delayedFallbackHintStream struct {
-	events []model.ChatEvent
-	idx    int
-	hint   string
-}
-
-func (s *delayedFallbackHintStream) Next(ctx context.Context) (model.ChatEvent, error) {
-	if s.idx >= len(s.events) {
-		return model.ChatEvent{}, io.EOF
-	}
-	ev := s.events[s.idx]
-	s.idx++
-	if s.idx == 1 {
-		s.hint = "text"
-	}
-	return ev, nil
-}
-
-func (s *delayedFallbackHintStream) Close() error        { return nil }
-func (s *delayedFallbackHintStream) ChannelHint() string { return s.hint }
-
-type billingMockProvider struct {
-	*mockProvider
-	token string
-}
-
-func (p *billingMockProvider) AccountToken(ctx context.Context, accountID string) (string, error) {
-	return p.token, nil
-}
-
-func (p *billingMockProvider) SessionUsage(ctx context.Context, token, sessionID string) (model.SessionUsage, bool) {
-	return model.SessionUsage{}, false
-}
-
-func TestDelayedFallbackUpdatesChannelTransportAndBilling(t *testing.T) {
-	oldSleep := billingSleep
-	entered := make(chan struct{}, 1)
-	billingSleep = func(ctx context.Context, _ time.Duration) bool {
-		select {
-		case entered <- struct{}{}:
-		default:
-		}
-		<-ctx.Done()
-		return false
-	}
-	t.Cleanup(func() { billingSleep = oldSleep })
-
-	cfg := testConfig()
-	db := newTestDB(t)
-	now := time.Now().Unix()
-	box, err := security.NewSecretBox(cfg.MasterKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	tokenEnc, err := box.Encrypt("token-1")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.Write().Exec("INSERT INTO accounts(id,user_id,created_at,updated_at) VALUES(?,?,?,?)", "a1", "u1", now, now); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.Write().Exec("INSERT INTO account_secrets(account_id,token_enc,updated_at) VALUES(?,?,?)", "a1", tokenEnc, now); err != nil {
-		t.Fatal(err)
-	}
-
-	reg := provider.NewRegistry()
-	mp := &billingMockProvider{mockProvider: &mockProvider{id: "trae", order: []string{"a1"}}, token: "token-1"}
-	mp.open = func(req *model.ChatRequest, acct *model.AccountRef) (model.ChatStream, error) {
-		return &delayedFallbackHintStream{
-			hint: "v5",
-			events: []model.ChatEvent{
-				{Type: model.EventTextDelta, Text: "hello"},
-				{Type: model.EventFinish, FinishReason: "stop"},
-			},
-		}, nil
-	}
-	if err := reg.Register(mp); err != nil {
-		t.Fatal(err)
-	}
-	g := New(cfg, db, reg, nil)
-	defer g.Close()
-	mux := http.NewServeMux()
-	g.Routes(mux)
-	req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"trae/test","messages":[{"role":"user","content":"hi"}]}`))
-	req.Header.Set("Authorization", "Bearer sk-static")
-	rec := httptest.NewRecorder()
-	mux.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
-	}
-	if got := rec.Header().Get("X-Trae-Channel"); got != "text" {
-		t.Fatalf("X-Trae-Channel=%q want text", got)
-	}
-	select {
-	case <-entered:
-	case <-time.After(2 * time.Second):
-		t.Fatal("scheduleTextBilling was not scheduled after delayed fallback")
-	}
-	row := waitUsageRow(t, db, rec.Header().Get("X-Request-Id"))
-	if got := asString(row["transport"]); got != "raw" {
-		t.Fatalf("usage transport=%q want raw", got)
 	}
 }
 

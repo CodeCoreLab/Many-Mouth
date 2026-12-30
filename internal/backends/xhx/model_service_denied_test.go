@@ -100,6 +100,7 @@ func newFallbackTestProvider(t *testing.T, handler http.HandlerFunc) (*Provider,
 	// 打开重试以证明 200114 不会原地重试 v2。
 	p.mu.Lock()
 	p.conf.RequestRetries = 3
+	p.conf.V1FallbackOn200114 = true
 	p.mu.Unlock()
 	ctx := context.Background()
 	if err := p.store.saveAccount(ctx, &Account{AccountID: "u1", AccessToken: "tok-1"}); err != nil {
@@ -462,6 +463,76 @@ func TestModelServiceDeniedV1FailureReturnsRawUpstreamError(t *testing.T) {
 			}
 			if n := countAccountEvents(t, p, "u1", "status_cooldown"); n != 0 {
 				t.Fatalf("200114 must not record cooldown event, got %d", n)
+			}
+		})
+	}
+}
+
+func TestModelServiceDeniedDefaultDoesNotCallV1(t *testing.T) {
+	cases := []struct {
+		name     string
+		stream   bool
+		frameErr bool
+	}{
+		{name: "non-stream 403", stream: false},
+		{name: "stream http 403", stream: true},
+		{name: "stream in-frame 200114", stream: true, frameErr: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			u := &fallbackUpstream{}
+			handler := func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/api/web/llm/v2/chat/completions" {
+					u.recordV2(nil)
+					if tc.frameErr {
+						w.Header().Set("Content-Type", "text/event-stream")
+						_, _ = w.Write([]byte("data: " + deniedBody + "\n\n"))
+						return
+					}
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusForbidden)
+					_, _ = w.Write([]byte(deniedBody))
+					return
+				}
+				if r.URL.Path == "/api/web/llm/v1/chat/completions" {
+					u.recordV1(nil, "", "")
+					_, _ = w.Write([]byte(v1CompletionBody))
+					return
+				}
+				_, _ = w.Write([]byte(`{"code":0,"data":{"categories":[{"type":"chat","models":[{"name":"m1"}]}]}}`))
+			}
+			p, ref := newFallbackTestProvider(t, handler)
+			p.mu.Lock()
+			p.conf.V1FallbackOn200114 = false
+			p.mu.Unlock()
+			ctx := context.Background()
+			stream, err := p.OpenChat(ctx, &model.ChatRequest{
+				RequestID: "req-default", Model: "m1", MaxTokens: 32, Stream: tc.stream,
+				Messages: []model.Message{{Role: model.RoleUser, Content: []model.ContentPart{{Type: "text", Text: "hi"}}}},
+			}, ref)
+			if err == nil && stream != nil {
+				_, _, _, _, err = drainChatEvents(ctx, stream)
+				_ = stream.Close()
+			}
+			var apiErr *model.APIError
+			if !errors.As(err, &apiErr) || apiErr == nil {
+				t.Fatalf("expected *model.APIError, got %T: %v", err, err)
+			}
+			if apiErr.Status != http.StatusForbidden || apiErr.Code != "200114" {
+				t.Fatalf("want 403 code 200114, got status=%d code=%q err=%v", apiErr.Status, apiErr.Code, apiErr)
+			}
+			if apiErr.AccountFault != nil && *apiErr.AccountFault {
+				t.Fatalf("200114 must have AccountFault=false: %+v", apiErr)
+			}
+			if v2, v1 := u.counts(); v2 != 1 || v1 != 0 {
+				t.Fatalf("default 200114 must only hit v2 once and never call v1: v2=%d v1=%d", v2, v1)
+			}
+			if p.v2Unavailable("u1") {
+				t.Fatal("default 200114 must not mark v2Unavailable")
+			}
+			assertNotCooled(t, p, "u1")
+			if n := countAccountEvents(t, p, "u1", "upstream_model_service_denied"); n != 0 {
+				t.Fatalf("default 200114 fallback event count=%d, want 0", n)
 			}
 		})
 	}

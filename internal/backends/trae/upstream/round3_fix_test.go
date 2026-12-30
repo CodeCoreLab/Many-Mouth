@@ -105,25 +105,6 @@ func TestRenderArgumentsXMLPreservesKeyOrder(t *testing.T) {
 	}
 }
 
-func TestCompletedToolCallReminderOmittedLine(t *testing.T) {
-	msgs := []model.Message{{Role: model.RoleAssistant}}
-	for i := 0; i < 25; i++ {
-		id := fmt.Sprintf("c%d", i)
-		msgs[0].ToolCalls = append(msgs[0].ToolCalls, model.ToolCall{
-			ID: id, Type: "function",
-			Function: model.ToolFunction{Name: "Read", Arguments: fmt.Sprintf(`{"i":%d}`, i)},
-		})
-		msgs = append(msgs, model.Message{Role: model.RoleTool, ToolCallID: id, Content: []model.ContentPart{{Type: "text", Text: "ok"}}})
-	}
-	text := completedToolCallReminder(msgs)
-	if !strings.Contains(text, "(5 more completed call(s) omitted)") {
-		t.Fatalf("reminder missing omitted line: %q", text)
-	}
-	if strings.Count(text, "<tool_call>") != 20 {
-		t.Fatalf("selected calls = %d, want 20", strings.Count(text, "<tool_call>"))
-	}
-}
-
 func TestNativeAdaptPendingFiltersEmptyName(t *testing.T) {
 	input := make(chan NativeSSEEvent, 8)
 	input <- NativeSSEEvent{Event: "tool_call", Data: map[string]any{"toolcall_id": "empty", "arguments": "{}"}}

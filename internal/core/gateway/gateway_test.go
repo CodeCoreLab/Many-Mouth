@@ -26,7 +26,7 @@ func testConfig() *config.Config {
 	return &config.Config{
 		APIKey: "sk-static", MasterKey: make([]byte, 32), FirstTokenTimeout: 5,
 		StreamHeartbeat: 1, StreamHeartbeatFailover: true, AccountFailoverLimit: 2, MaxRequestBytes: 1 << 20,
-		ModelsListIDE: true, ModelsListSolo: true, GlobalIDE: true,
+		ModelsListIDE: true, ModelsListSolo: true,
 	}
 }
 

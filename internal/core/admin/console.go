@@ -294,7 +294,6 @@ func (a *Admin) handleModels(w http.ResponseWriter, r *http.Request) {
 		if catalog != nil && hasSnapshot {
 			catalogs = append(catalogs, catalog)
 		}
-		globalIDE := a.cfg != nil && a.cfg.GlobalIDE
 		merged := map[string]map[string]any{}
 		for _, cat := range catalogs {
 			groups, _ := cat["groups"].(map[string]any)
@@ -303,11 +302,8 @@ func (a *Admin) handleModels(w http.ResponseWriter, r *http.Request) {
 				if !ok {
 					continue
 				}
-				if globalIDE {
-					if channel != "ide" && channel != "solo" {
-						continue
-					}
-				} else if channel != "remote" && channel != "work" && channel != "ide" && channel != "solo" {
+
+				if channel != "ide" && channel != "solo" {
 					continue
 				}
 				models, _ := group["models"].([]any)

@@ -494,7 +494,7 @@ func jsonHTTPResponse(status int, body string) *http.Response {
 }
 
 func TestVersionConstants(t *testing.T) {
-	if clientVersion != "1.3.7" || clientVersionV != "v1.3.7" {
+	if clientVersion != "1.3.7" || clientVersionV != "v1.3.7" || chatClientVersionV != "v1.3.0" || agentPythonVersion != "3.12.13" || sdkReadTimeoutValue != "1200.0" {
 		t.Fatalf("version = %q / %q, want 1.3.7", clientVersion, clientVersionV)
 	}
 }
@@ -511,8 +511,8 @@ func TestModelCatalogNormalizeAndOrgHeader(t *testing.T) {
 		gotQuery = r.URL.Query().Get("include_upgrade_model_previews")
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{"code":0,"data":{"categories":[
-			{"type":"chat","default_model":"display-a","models":[
-				{"name":"display-a","model_name":"real-a","visible":true,"description":"A","params":{"context_window":1000,"max_tokens":100,"raccoon_thinking":{"managed":true,"supported":true,"display_levels":[{"value":"level_1","label":"Low"}]}},"tags":["Image","image-understanding"," Code "]},
+			{"type":"chat","default_model":"real-a","models":[
+				{"name":"real-a","model_name":"legacy-should-not-win","visible":true,"description":"display-a","params":{"context_window":1000,"max_tokens":100,"raccoon_thinking":{"managed":true,"supported":true,"display_levels":[{"value":"level_1","label":"Low"}]}},"tags":["Image","image-understanding"," Code "]},
 				{"name":"fallback-b","visible":false,"context_window":2000,"max_tokens":200,"tags":["vision"]}
 			]},
 			{"type":"embedding","default_model":"embed-1","models":[{"name":"embed-1"}]}
@@ -590,10 +590,10 @@ func TestChatOrgHeaderAndMaxCompletionTokens(t *testing.T) {
 		t.Fatalf("fallback retry should use max_completion_tokens: %+v", bodies[1])
 	}
 	gotHeaders := headers[0]
-	if gotHeaders.Get("X-Org-Code") != "org-abc" || gotHeaders.Get("x-client-version") != "v1.3.7" {
+	if gotHeaders.Get("X-Org-Code") != "" || gotHeaders.Get("x-client-version") != "v1.3.0" || gotHeaders.Get("X-RACCOON-Call-Kind") != "session_turn" || gotHeaders.Get("X-RACCOON-Title") != "" {
 		t.Fatalf("unexpected chat headers: %v", gotHeaders)
 	}
-	if gotHeaders.Get("User-Agent") != "AsyncOpenAI/Python 2.8.0" || gotHeaders.Get("x-stainless-read-timeout") != "600.0" {
+	if gotHeaders.Get("User-Agent") != "AsyncOpenAI/Python 2.8.0" || gotHeaders.Get("x-stainless-read-timeout") != "1200.0" || gotHeaders.Get("X-Stainless-Runtime-Version") != "3.12.13" {
 		t.Fatalf("unexpected SDK headers: UA=%q timeout=%q", gotHeaders.Get("User-Agent"), gotHeaders.Get("x-stainless-read-timeout"))
 	}
 	if gotHeaders.Get("x-client-device-id") != "" {

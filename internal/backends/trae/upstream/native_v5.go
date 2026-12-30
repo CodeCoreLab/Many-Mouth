@@ -24,13 +24,12 @@ import (
 
 // Agent v5 端点对齐官方客户端。
 const (
-	V5GeneratePath    = "/api/agent/v5/generate"
-	V5InvokePath      = "/api/agent/v5/invoke"
-	V5CompactPath     = "/api/agent/v5/compact"
-	V5StopPath        = "/api/agent/v5/stop"
-	V5DeferTool       = "DeferExecuteTool"
-	V5SearchTool      = "ToolSearch"
-	V5MaxPromptTokens = 925_000
+	V5GeneratePath = "/api/agent/v5/generate"
+	V5InvokePath   = "/api/agent/v5/invoke"
+	V5CompactPath  = "/api/agent/v5/compact"
+	V5StopPath     = "/api/agent/v5/stop"
+	V5DeferTool    = "DeferExecuteTool"
+	V5SearchTool   = "ToolSearch"
 )
 const (
 	v5RuleHeading = "\n\n[Tool use in this session]\n"
@@ -45,6 +44,7 @@ const (
 		"description of what you intend to do. If the task needs a tool, finish this " +
 		"turn with the DeferExecuteTool call."
 	V5ToolProtocolRule = v5RuleHeading + "The text above is the conversation so far. Continue it as the assistant. " + v5RuleBody
+	// V5ResumeToolRule 是服务端续聊（已有 context_id 的新用户轮）追加的工具协议规则。
 	V5ResumeToolRule   = v5RuleHeading + "This is an ongoing conversation; continue it as the assistant. " + v5RuleBody
 	V5RejectedCallMark = "[Tool calls rejected]"
 )
@@ -74,6 +74,22 @@ func V5PromptWithRules(prompt string, entries []map[string]any, rule string) str
 	return prompt + rule
 }
 
+// v5RunContextToolList 返回 V5 run_context.capabilities.available_tool_list。
+// 上游风控会校验该清单（少于 10 项直接 403 access_rejected [U002]，2026-12-30 实测），
+// 因此必须携带官方内置工具清单，同时附上增量工具 ToolSearch / DeferExecuteTool。
+func v5RunContextToolList() []string {
+	out := make([]string, 0, len(NativeAvailableToolList)+2)
+	seen := map[string]bool{}
+	for _, name := range append(append([]string{}, NativeAvailableToolList...), V5SearchTool, V5DeferTool) {
+		if name == "" || seen[name] {
+			continue
+		}
+		seen[name] = true
+		out = append(out, name)
+	}
+	return out
+}
+
 // V5BuildRunContext 构造 V5 新上下文所需 run_context。
 func V5BuildRunContext(resolved *ResolvedModel, entries []map[string]any) map[string]any {
 	configName := resolved.ConfigName
@@ -81,7 +97,7 @@ func V5BuildRunContext(resolved *ResolvedModel, entries []map[string]any) map[st
 		configName = resolved.ModelName
 	}
 	capabilities := map[string]any{
-		"available_tool_list":        []string{V5DeferTool, V5SearchTool},
+		"available_tool_list":        v5RunContextToolList(),
 		"mcp_tool_names":             map[string]any{},
 		"mcp_tools":                  []any{},
 		"sub_session_agents":         []any{},
@@ -207,7 +223,8 @@ func V5BuildNewBody(resolved *ResolvedModel, entries []map[string]any, prompt st
 	return body
 }
 
-// V5BuildResumeBody 构造已有 V5 上下文的新用户轮请求体。
+// V5BuildResumeBody 构造已有 V5 上下文的新用户轮请求体（服务端续聊）：
+// 只带本轮新用户消息，历史由 context_id + history_id_list 在服务端引用。
 func V5BuildResumeBody(turn *NativeTurn, prompt string, entries []map[string]any, opts V5BodyOptions) map[string]any {
 	prompt = V5PromptWithRules(prompt, entries, V5ResumeToolRule)
 	messages := v5TextMessages(prompt)
@@ -224,11 +241,7 @@ func V5BuildResumeBody(turn *NativeTurn, prompt string, entries []map[string]any
 		"biz_context":                      map[string]any{"window_type": "IDE"},
 		"output_length_recovery_supported": true,
 	}
-	flagged := turn.AfterCompaction
-	if opts.AfterCompaction {
-		flagged = true
-	}
-	if flagged {
+	if turn.AfterCompaction || opts.AfterCompaction {
 		body["after_compaction"] = true
 	}
 	if len(opts.Histories) > 0 {
@@ -349,7 +362,7 @@ func v5PostJSON(ctx context.Context, client *http.Client, cfg *config.Config, ep
 	headers := nativeHeadersForPath(ctx, cfg, ep, token, userID, device, pin, at, atMS, path)
 	headers["Content-Type"] = "application/json"
 	headers["Accept"] = accept
-	headers["x-trae-request-id"] = "req_" + randomHex(16)
+	headers["x-trae-request-id"] = "req_" + randomHex(12)
 	if compressed {
 		headers[v5BodyEncodingHeader] = "zstd"
 	}

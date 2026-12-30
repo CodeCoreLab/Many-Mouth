@@ -821,44 +821,6 @@ func (g *Gateway) recordKeyUsage(apiKeyID string) {
 	}
 }
 
-// settleBilling 把会话累计账单换算成本轮增量。
-func (g *Gateway) settleBilling(ctx context.Context, sessionID string, inputTokens, outputTokens, cachedTokens int, credits float64) (int, int, float64) {
-	if sessionID == "" || g.db == nil || g.db.Write() == nil {
-		return cachedTokens, 0, credits
-	}
-	db := g.db.Write()
-	prevInput, prevCached, prevCredits := 0, 0, 0.0
-	row := db.QueryRowContext(ctx, "SELECT input_tokens, cached_tokens, credits FROM billing_state WHERE session_id = ?", sessionID)
-	var in, ca int
-	var cr float64
-	if err := row.Scan(&in, &ca, &cr); err == nil {
-		prevInput, prevCached, prevCredits = in, ca, cr
-	} else if err != sql.ErrNoRows {
-		return 0, 0, 0
-	}
-	now := time.Now().Unix()
-	_, _ = db.ExecContext(ctx, `
-INSERT INTO billing_state(session_id, input_tokens, output_tokens, cached_tokens, credits, updated_at)
-VALUES(?,?,?,?,?,?)
-ON CONFLICT(session_id) DO UPDATE SET input_tokens=excluded.input_tokens,
- output_tokens=excluded.output_tokens, cached_tokens=excluded.cached_tokens,
- credits=excluded.credits, updated_at=excluded.updated_at`,
-		sessionID, inputTokens, outputTokens, cachedTokens, credits, now)
-	deltaInput := inputTokens - prevInput
-	if deltaInput < 0 {
-		deltaInput = 0
-	}
-	deltaCached := cachedTokens - prevCached
-	if deltaCached < 0 {
-		deltaCached = 0
-	}
-	deltaCredits := math.Round((credits-prevCredits)*10000) / 10000
-	if deltaCredits < 0 {
-		deltaCredits = 0
-	}
-	return deltaCached, deltaInput, deltaCredits
-}
-
 var (
 	attachBillingRetryTimeout  = 3 * time.Second
 	attachBillingRetryInterval = 100 * time.Millisecond
@@ -1095,149 +1057,6 @@ func (g *Gateway) runAttachBillingRetry(ctx context.Context, requestID string, e
 	if ctx.Err() == nil {
 		log.Printf("attachBilling: giving up on request_id=%s after %s: %v", requestID, timeout, lastErr)
 	}
-}
-
-// scheduleTextBilling 文本通道成功后后台回查会话账单。
-// 账单按上游会话结算，必须用每请求独立的 upstream session UUID，不能用 ConversationID。
-// 无 usage 时同样调度（prompt_tokens 按 0 处理），窗口内没到账仍走估算。
-func (g *Gateway) scheduleTextBilling(req *model.ChatRequest, accountID string, usage *model.Usage) {
-	if req == nil || accountID == "" || g.cfg == nil || g.reg == nil {
-		return
-	}
-	prov, ok := g.reg.Get(req.Provider)
-	if !ok || prov == nil {
-		return
-	}
-	tb, ok := prov.(provider.TextBillingProvider)
-	if !ok || tb == nil {
-		return
-	}
-	lifeCtx, open := g.lifecycleContext()
-	if !open {
-		return
-	}
-	sessionID := strings.TrimSpace(req.UpstreamSessionID)
-	if sessionID == "" {
-		sessionID = uuid4()
-	}
-	if sessionID == "" || req.RequestID == "" {
-		return
-	}
-	promptTokens, completionTokens := 0, 0
-	if usage != nil {
-		promptTokens = usage.PromptTokens
-		completionTokens = usage.CompletionTokens
-	}
-	ctx, cancel := context.WithTimeout(lifeCtx, 5*time.Second)
-	token, err := tb.AccountToken(ctx, accountID)
-	cancel()
-	if err != nil || token == "" {
-		return
-	}
-	g.scheduleBilling(tb, token, sessionID, req.RequestID, promptTokens, completionTokens, accountID, req.Model)
-}
-
-// billingSleep 可被测试替换以控制/观察 scheduleBilling 的等待；返回 false 表示已取消。
-var billingSleep = func(ctx context.Context, d time.Duration) bool {
-	timer := time.NewTimer(d)
-	defer timer.Stop()
-	select {
-	case <-timer.C:
-		return true
-	case <-ctx.Done():
-		return false
-	}
-}
-
-// scheduleBilling 后台回查会话账单；窗口内没到账则按模型倍率估算落账。
-func (g *Gateway) scheduleBilling(tb provider.TextBillingProvider, token, sessionID, requestID string, promptTokens, completionTokens int, accountID, modelName string) {
-	if token == "" || sessionID == "" || g.cfg == nil {
-		return
-	}
-	g.runBackground(func(ctx context.Context) {
-		window := time.Duration(g.cfg.BillingWindowSeconds) * time.Second
-		if window <= 0 {
-			window = 60 * time.Second
-		}
-		interval := time.Duration(g.cfg.BillingScanSeconds) * time.Second
-		if interval <= 0 {
-			interval = 5 * time.Second
-		}
-		deadline := time.Now().Add(window)
-		for {
-			remaining := time.Until(deadline)
-			if remaining <= 0 {
-				break
-			}
-			sleep := interval
-			if sleep > remaining {
-				sleep = remaining
-			}
-			if !billingSleep(ctx, sleep) {
-				return
-			}
-			if ctx.Err() != nil {
-				return
-			}
-			if tb == nil {
-				continue
-			}
-			reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			usage, ok := tb.SessionUsage(reqCtx, token, sessionID)
-			cancel()
-			if ctx.Err() != nil {
-				return
-			}
-			if !ok {
-				continue
-			}
-			settleCtx, settleCancel := context.WithTimeout(ctx, 5*time.Second)
-			deltaCached, deltaInput, deltaCredits := g.settleBilling(settleCtx, sessionID,
-				usage.InputTokens, usage.OutputTokens, usage.CachedTokens, usage.Credits)
-			settleCancel()
-			if ctx.Err() != nil {
-				return
-			}
-			if promptTokens > 0 && deltaInput <= 0 {
-				continue
-			}
-			if promptTokens > 0 {
-				tolerance := promptTokens / 5
-				if tolerance < 256 {
-					tolerance = 256
-				}
-				diff := deltaInput - promptTokens
-				if diff < 0 {
-					diff = -diff
-				}
-				if diff > tolerance {
-					return
-				}
-			}
-			if promptTokens > 0 && deltaCached > promptTokens {
-				deltaCached = promptTokens
-			}
-			ctx2, cancel2 := context.WithTimeout(ctx, 5*time.Second)
-			g.attachBilling(ctx2, requestID, deltaCached, deltaCredits, false)
-			cancel2()
-			return
-		}
-		if ctx.Err() != nil {
-			return
-		}
-		// 窗口内一直没拿到真实账单：按账号最近单价/模型倍率估算，避免文本通道留空。
-		if promptTokens > 0 && accountID != "" {
-			cached, credits := estimateCreditsFor(ctx, g.db.Read(), accountID, promptTokens, modelName, completionTokens, nil)
-			if credits > 0 {
-				if cached > promptTokens {
-					cached = promptTokens
-				}
-				attachCtx, attachCancel := context.WithTimeout(ctx, 5*time.Second)
-				g.attachBilling(attachCtx, requestID, cached, credits, true)
-				attachCancel()
-			}
-		}
-	})
 }
 
 // --- 积分估算与校准 ---
@@ -1479,7 +1298,7 @@ func lookupModelCost(costs map[string]float64, modelName string) float64 {
 		return 0
 	}
 	candidates := []string{key}
-	for _, prefix := range []string{"ide-", "solo-", "remote-", "work-"} {
+	for _, prefix := range []string{"ide-", "solo-", "agent-"} {
 		if strings.HasPrefix(key, prefix) {
 			candidates = append(candidates, strings.TrimPrefix(key, prefix))
 		}

@@ -14,27 +14,6 @@ import (
 	"github.com/many-mouth/many-mouth/internal/core/model"
 )
 
-func TestBuildSessionBodyCustomModelOnlyFromRaw(t *testing.T) {
-	messages := []model.Message{{Role: model.RoleUser, Content: []model.ContentPart{{Type: "text", Text: "hi"}}}}
-	resolved := &ResolvedModel{
-		ConfigName: "cfg", Channel: "remote",
-		Entry: map[string]any{"config_name": "cfg", "display_name": "Cfg"},
-	}
-	body := BuildSessionBody(resolved, messages, "u1")
-	initial := body["initial_message"].(map[string]any)
-	if _, ok := initial["custom_model"]; ok {
-		t.Fatal("entry without raw must not be sent as custom_model")
-	}
-	raw := map[string]any{"provider": "custom", "model": "m"}
-	resolved.Entry = map[string]any{"config_name": "cfg", "raw": raw}
-	body = BuildSessionBody(resolved, messages, "u1")
-	initial = body["initial_message"].(map[string]any)
-	got, ok := initial["custom_model"].(map[string]any)
-	if !ok || got["provider"] != "custom" {
-		t.Fatalf("custom_model = %#v, want raw entry", initial["custom_model"])
-	}
-}
-
 func TestTranslatorEOFWithoutDoneReturnsError(t *testing.T) {
 	tr := &Translator{ToolsExpected: true}
 	tr.FeedEvent("text_delta", map[string]any{"delta": "partial"})
@@ -77,27 +56,6 @@ func TestTranslatorFinalizeWithoutDoneReturnsStreamIncomplete(t *testing.T) {
 	last := events[len(events)-1]
 	if last.Type != model.EventError || last.Err == nil || last.Err.Code != "stream_incomplete" || last.Err.Status != 502 {
 		t.Fatalf("last event = %+v, want stream_incomplete 502", last)
-	}
-}
-
-func TestContentBlocksPassThroughUnknownAndAttachment(t *testing.T) {
-	parts := []model.ContentPart{
-		{Type: "custom_block", Raw: json.RawMessage(`{"type":"custom_block","foo":"bar"}`)},
-		{Type: "input_file", FileName: "note.txt", MimeType: "text/plain", Data: "aGVsbG8="},
-		{Type: "input_video", FileName: "clip.mp4", MimeType: "video/mp4", Data: "MTIzNA=="},
-	}
-	blocks := contentBlocks(parts)
-	if len(blocks) != 3 {
-		t.Fatalf("blocks = %+v", blocks)
-	}
-	if blocks[0]["type"] != "custom_block" || blocks[0]["foo"] != "bar" {
-		t.Fatalf("unknown block not passed through: %+v", blocks[0])
-	}
-	if text, _ := blocks[1]["text"].(string); !strings.Contains(text, "[附件 note.txt 的内容]") {
-		t.Fatalf("input_file block = %+v", blocks[1])
-	}
-	if text, _ := blocks[2]["text"].(string); !strings.Contains(text, "当前通道不支持音视频输入") {
-		t.Fatalf("input_video block = %+v", blocks[2])
 	}
 }
 
@@ -160,46 +118,6 @@ func TestStreamCallParamsClosesOpenFieldQuote(t *testing.T) {
 	}
 	if !strings.HasPrefix(joined, `","b":"y`) {
 		t.Fatalf("new field fragment = %q, want closing quote before comma", joined)
-	}
-}
-
-func TestEstimateTokensCJK(t *testing.T) {
-	if got := estimateTokens(strings.Repeat("测", 180)); got < 99 || got > 103 {
-		t.Fatalf("180 CJK chars => %d tokens, want about 100", got)
-	}
-	if got := estimateTokens(strings.Repeat("a", 430)); got < 99 || got > 103 {
-		t.Fatalf("430 ascii chars => %d tokens, want about 100", got)
-	}
-}
-
-func TestCompactHistoryKeepsHead(t *testing.T) {
-	var msgs []model.Message
-	for i := 0; i < 30; i++ {
-		msgs = append(msgs, model.Message{Role: model.RoleUser, Content: []model.ContentPart{{Type: "text", Text: strings.Repeat("x", 2000)}}})
-	}
-	out := compactHistory(msgs, 40000, 0, 0, 0)
-	if len(out) == 0 || len(out) >= len(msgs) {
-		t.Fatalf("expected trimmed history, got %d/%d", len(out), len(msgs))
-	}
-	if out[0].Text() != msgs[0].Text() {
-		t.Fatal("first message should be kept as stable head")
-	}
-	if out[len(out)-1].Text() != msgs[len(msgs)-1].Text() {
-		t.Fatal("latest message should be kept")
-	}
-}
-
-func TestToolResultFailedVariants(t *testing.T) {
-	if !toolResultFailed(model.Message{Raw: json.RawMessage(`{"status":"error"}`)}, "ok") {
-		t.Fatal("message-level status error should be failed")
-	}
-	for _, text := range []string{`{"ok":false}`, `{"error":"boom"}`, `{"status":"failure"}`, "Error: bad", "failed to run"} {
-		if !toolResultFailed(model.Message{}, text) {
-			t.Fatalf("expected failed for %q", text)
-		}
-	}
-	if toolResultFailed(model.Message{Raw: json.RawMessage(`{"is_error":false}`)}, `{"ok":true}`) {
-		t.Fatal("successful result marked failed")
 	}
 }
 

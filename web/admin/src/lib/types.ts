@@ -185,7 +185,6 @@ export type AdminSettings = {
   relay: string;
   auth_host: string;
   model_gateway: string;
-  web_api_base: string;
   refresh_window: number;
   refresh_interval: number;
   default_concurrency: number;

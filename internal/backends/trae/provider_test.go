@@ -259,7 +259,7 @@ func TestApplyConfigHotUpdates(t *testing.T) {
 		DefaultConcurrency: 7, AccountCooldown: 300, MinAccountCredits: 12,
 		TokenRefreshEnabled: false, RefreshWindow: 120, RefreshInterval: 60,
 		ModelCatalogTTL: 500, IDEVersion: "3.5.0", IDEVersionCode: "20270101",
-		GlobalIDE: false, BillingScanSeconds: 2, BillingWindowSeconds: 10,
+		BillingScanSeconds: 2, BillingWindowSeconds: 10,
 	}
 	p.ApplyConfig(next)
 	if p.cfg.DefaultConcurrency != 7 || p.cfg.IDEVersionCode != "20270101" {
@@ -343,7 +343,7 @@ func TestMaintenanceEmptyOnlyMeansZeroAccounts(t *testing.T) {
 
 func TestCatalogVersionMatchesChangesWithConfig(t *testing.T) {
 	db := newTestDB(t)
-	cfg := &config.Config{IDEVersionCode: "20261216", SoloVersionCode: "20261216", RemoteVersionCode: "0", WorkVersionCode: "0"}
+	cfg := &config.Config{IDEVersionCode: "20261216"}
 	p := newTestProvider(t, cfg, db)
 	ctx := context.Background()
 	p.catalogCache.Put(ctx, upstream.IDEScope, map[string]any{
@@ -409,9 +409,6 @@ func TestPlainHistoryViewDecryptsWithoutMutation(t *testing.T) {
 	if !ok || sig.text != "hello" {
 		t.Fatalf("signature = %+v ok=%v, want hello", sig, ok)
 	}
-	if got := v5FirstUserText(history); got != "hi there" {
-		t.Fatalf("first user text = %q, want hi there", got)
-	}
 	if len(historyMessages(history)) != 2 {
 		t.Fatalf("historyMessages = %#v", historyMessages(history))
 	}
@@ -420,28 +417,6 @@ func TestPlainHistoryViewDecryptsWithoutMutation(t *testing.T) {
 	}
 	if history["encrypted_content"] == "" || history["encryption_version"] != float64(1) {
 		t.Fatalf("encrypted fields changed: %#v", history)
-	}
-}
-
-func TestV5CarryPlanRejectsOtherAccount(t *testing.T) {
-	rawMsgs := `{"raw_messages":[{"role":"user","content":"hello world"},{"role":"assistant","content":"answer"}]}`
-	source := &upstream.NativeSession{
-		ConversationKey: "conv-carry", ConversationID: "conv-old", AccountID: "acct-A",
-		Protocol: "v5", ContextID: "ctx-old", HistoryIDs: []string{"h1"},
-		Histories: []map[string]any{{"history_id": "h1", "source": "user_input", "messages": rawMsgs}},
-	}
-	messages := []model.Message{
-		{Role: model.RoleUser, Content: []model.ContentPart{{Type: "text", Text: "hello world"}}},
-		{Role: model.RoleAssistant, Content: []model.ContentPart{{Type: "text", Text: "answer"}}},
-		{Role: model.RoleUser, Content: []model.ContentPart{{Type: "text", Text: "next"}}},
-	}
-	src, tail := v5CarryPlan("acct-B", []*upstream.NativeSession{source}, messages, nil)
-	if src != nil || len(tail) != 0 {
-		t.Fatalf("cross-account carry = %+v tail=%d, want nil", src, len(tail))
-	}
-	src, tail = v5CarryPlan("acct-A", []*upstream.NativeSession{source}, messages, nil)
-	if src == nil || src.AccountID != "acct-A" || len(tail) != 1 {
-		t.Fatalf("same-account carry = %+v tail=%d, want acct-A with 1 tail", src, len(tail))
 	}
 }
 

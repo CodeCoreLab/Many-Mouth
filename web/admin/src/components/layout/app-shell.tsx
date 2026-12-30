@@ -22,7 +22,7 @@ import {
   Wand2,
 } from "lucide-react";
 import { toast } from "sonner";
-import { apiGet, apiPost, errorMessage, queryString } from "../../lib/api";
+import { apiGet, apiPost, errorMessage } from "../../lib/api";
 import { cn } from "../../lib/cn";
 import {
   releaseLoginMono,
@@ -168,13 +168,13 @@ function TopBar({
     return () => window.removeEventListener("keydown", onKey);
   }, [onSearch]);
 
-  // 全局更新检查：任何页面加载或浏览器刷新都会走这里。后端对页面触发的
-  // 检查有 60 秒最短间隔，同一分钟内多次刷新只会真的问 GitHub 一次。
+  // 全局更新检查：共享后端 1 小时缓存（不强制 fresh），页面每 1 小时检查一次，不重复打 GitHub。
   const update = useQuery({
     queryKey: ["admin", "update"],
-    queryFn: () => apiGet<UpdateInfo>(`/update${queryString({ fresh: 1 })}`),
-    staleTime: 0,
+    queryFn: () => apiGet<UpdateInfo>("/update"),
+    staleTime: 3_600_000,
     refetchInterval: 3_600_000,
+    refetchOnWindowFocus: false,
   });
 
   const [restartOpen, setRestartOpen] = useState(false);

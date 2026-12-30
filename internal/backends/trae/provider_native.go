@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"log"
 	"slices"
 	"strings"
 	"time"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/many-mouth/many-mouth/internal/backends/trae/account"
 	"github.com/many-mouth/many-mouth/internal/backends/trae/upstream"
+	"github.com/many-mouth/many-mouth/internal/core/convkey"
 	"github.com/many-mouth/many-mouth/internal/core/model"
 )
 
@@ -160,11 +162,106 @@ func computeNativeHistoryLimitForSize(chars, bytesLen int, resolved *upstream.Re
 	return budget
 }
 
+// NativeReplayMaxBytes 是全量重放 prompt 的字节预算。上游对请求体有 ~256KB 的硬墙
+// （超出返回 HTTP 403 code 4011 access_rejected [U002]）。按业主要求离墙留 10% 间隔，
+// 预算取墙的 ~90%（230KB）：这既覆盖了固定请求体开销（available_tool_list ~1.9KB、
+// extra_config ~0.3KB、JSON 转义、加密信封），也给上游侧统计口径的偏差留了缓冲。
+// 超过预算时走 truncateNativeBlocks 的头/尾中间裁剪（不做模型摘要，裁剪时没有上游可调）。
+const NativeReplayMaxBytes = 230 * 1024
+
+// nativeReplayMaxBytesFloor 是上游请求体硬墙的实测值，仅用于推导预算与日志说明。
+const nativeReplayMaxBytesFloor = 256 * 1024
+
+// nativeReplayMinLimit 是重放裁剪的最小字符额度：额度再小下去头尾两段都放不下有意义的内容，
+// 此时宁可超预算也不再缩（继续缩只会丢更多上下文，仍可能因固定开销超墙）。
+const nativeReplayMinLimit = 2048
+
+// nativeReplayByteLimit 把字节预算换算成字符额度。truncateNativeBlocks 按字符裁剪，而墙按字节计。
+// 传入 beforeBytes/chars 时按这段历史「实际」的字节/字符比换算（英文 ~1、中文 ~3），
+// 避免一律按 CJK 最坏情况把英文历史裁得过于保守；比值为 0 或异常时回落到 CJK 最坏情况 预算/3。
+func nativeReplayByteLimit(beforeBytes, chars int) int {
+	if beforeBytes > 0 && chars > 0 {
+		if ratio := float64(beforeBytes) / float64(chars); ratio >= 1 && ratio <= 3 {
+			limit := int(float64(NativeReplayMaxBytes) / ratio)
+			if limit > 0 {
+				return limit
+			}
+		}
+	}
+	return NativeReplayMaxBytes / 3
+}
+
+// joinReplayPrompt 用字节预算包住 JoinNativeBlocks：
+//   - 预算内（或额度已足够小）直接按原 limit 拼接，输出与无字节预算时完全一致；
+//   - 拼接结果超过 NativeReplayMaxBytes 字节时，把额度按 ×9/10 逐步收缩重试，
+//     直到字节数落入预算或额度低于 nativeReplayMinLimit。
+//
+// 返回最终 prompt 与实际使用的额度（0 表示未截断）。conversationKey 只用于日志。
+func joinReplayPrompt(blocks []string, limit int, beforeBytes int, conversationKey string) (string, int) {
+	return joinReplayPromptSized(blocks, limit, beforeBytes, 0, conversationKey)
+}
+
+// joinReplayPromptSized 是 joinReplayPrompt 的带字符数版本：chars 用于按实际字节/字符比
+// 换算初始额度；chars=0 时退化为 CJK 最坏情况。
+func joinReplayPromptSized(blocks []string, limit int, beforeBytes, chars int, conversationKey string) (string, int) {
+	if limit <= 0 {
+		limit = 0
+	}
+	prompt := upstream.JoinNativeBlocks(blocks, limit)
+	if len(prompt) <= NativeReplayMaxBytes {
+		return prompt, limit
+	}
+	// 没有可用额度（limit=0 表示不裁剪）时，从字节预算按实际字节/字符比反推一个字符额度。
+	if limit <= 0 {
+		limit = nativeReplayByteLimit(beforeBytes, chars)
+	}
+	cutFrom := limit
+	for limit >= nativeReplayMinLimit {
+		prompt = upstream.JoinNativeBlocks(blocks, limit)
+		if len(prompt) <= NativeReplayMaxBytes {
+			break
+		}
+		limit = limit * 9 / 10
+	}
+	// 最后一次 JoinNativeBlocks 可能是用低于下限的额度拼的；额度跌破下限时用下限再拼一次，保证输出不为空。
+	if limit < nativeReplayMinLimit {
+		limit = nativeReplayMinLimit
+		prompt = upstream.JoinNativeBlocks(blocks, limit)
+	}
+	log.Printf("[trae] native replay prompt exceeds byte budget, cut middle: conv=%q before=%d bytes after=%d bytes limit=%d chars (started from %d, budget=%d bytes, wall~%d)",
+		conversationKey, beforeBytes, len(prompt), limit, cutFrom, NativeReplayMaxBytes, nativeReplayMaxBytesFloor)
+	return prompt, limit
+}
+
+func uploadUserImageWithCtx(ctx context.Context, p *Provider, accountID, token, userID string, device account.DeviceProfile, dataURL string) string {
+	attempts := 1
+	if p.cfg != nil && p.cfg.NativeRetries > 0 {
+		attempts += p.cfg.NativeRetries
+	}
+	for attempt := 0; attempt < attempts; attempt++ {
+		id := upstream.UploadUserImage(ctx, p.endpoints, token, userID, device, dataURL, upstream.UploadOptions{AccountID: accountID, Client: p.client})
+		if id != "" {
+			return id
+		}
+		if attempt+1 < attempts {
+			delay := min(time.Duration(500*(attempt+1))*time.Millisecond, 2*time.Second)
+			select {
+			case <-ctx.Done():
+				return ""
+			case <-time.After(delay):
+			}
+		}
+	}
+	return ""
+}
+
+// uploadNativeImages 上传进入 messages[].image_id 的图片（走官方 report/multimodal，返回 ToB-... ID）。
+// 工具结果回传 commit.images 的图片不经过这里，仍由 uploadWithCtx 走 TOS store_uri。
 func uploadNativeImages(ctx context.Context, p *Provider, accountID, token, userID string, device account.DeviceProfile, urls []string) []string {
 	// 保持与 urls 一一对应的位置：上传失败的位置保留空串占位。
 	ids := make([]string, 0, len(urls))
 	for _, url := range urls {
-		id := uploadWithCtx(ctx, p, accountID, token, userID, device, url)
+		id := uploadUserImageWithCtx(ctx, p, accountID, token, userID, device, url)
 		ids = append(ids, id)
 	}
 	return ids
@@ -261,12 +358,67 @@ func estimateTokensForSize(bytesLen, chars int) int {
 	return int(float64(cjk)/1.8+float64(other)/4.3) + 1
 }
 
-func (p *Provider) persistNativeSession(ctx context.Context, convKey, convID, taskID, agentRunID, accountID string, requestSeq int, pending []map[string]any, protocol, contextID, userMessageID string, historyIDs []string, histories []map[string]any, autoResults []map[string]any, afterCompaction bool, family, modelKeyStr string) bool {
+// assistantTextSig 返回助手回复正文的哈希签名，服务端续聊时用来确认客户端历史与本地会话一致。
+func assistantTextSig(text string) string {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(text))
+	return hex.EncodeToString(sum[:])
+}
+
+// continuationTail 判断客户端请求是否接续自 contSig 对应的那一轮回复：
+// 最后一条 assistant 消息正文签名一致且后面跟着新的用户消息时，返回该消息之后的尾部消息。
+func continuationTail(messages []model.Message, contSig string) ([]model.Message, bool) {
+	if contSig == "" {
+		return nil, false
+	}
+	for i := len(messages) - 1; i >= 0; i-- {
+		if messages[i].Role != model.RoleAssistant {
+			continue
+		}
+		if assistantTextSig(upstreamTextOfMessage(messages[i])) != contSig {
+			return nil, false
+		}
+		tail := messages[i+1:]
+		if len(tail) == 0 {
+			return nil, false
+		}
+		hasUser := false
+		for _, msg := range tail {
+			switch msg.Role {
+			case model.RoleTool:
+				return nil, false
+			case model.RoleUser:
+				if strings.TrimSpace(upstreamTextOfMessage(msg)) != "" || messagesHaveImages([]model.Message{msg}) {
+					hasUser = true
+				}
+			}
+		}
+		if !hasUser {
+			return nil, false
+		}
+		return tail, true
+	}
+	return nil, false
+}
+
+// nativeContinuationEnabled 返回是否启用服务端续聊（设置项 native_continuation，默认开）。
+func (p *Provider) nativeContinuationEnabled() bool {
+	return p != nil && p.cfg != nil && p.cfg.NativeContinuation
+}
+
+func (p *Provider) persistNativeSession(ctx context.Context, convKey, convID, taskID, agentRunID, accountID string, requestSeq int, pending []map[string]any, protocol, contextID, userMessageID string, historyIDs []string, histories []map[string]any, autoResults []map[string]any, afterCompaction bool, family, modelKeyStr, contSig string) bool {
 	if p == nil || p.nativeSessions == nil {
 		return false
 	}
-	keep := (protocol == "v5" && contextID != "" && len(historyIDs) > 0) ||
-		(len(pending) > 0 && (taskID != "" || protocol == "v5" || contextID != ""))
+	// 服务端续聊：只有带匹配签名（contSig）的完成轮才保留；关闭续聊时 contSig 为空，行为回到只保留 pending。
+	keep := contSig != "" && ((protocol == "v5" && contextID != "" && len(historyIDs) > 0) ||
+		(protocol == "v3" && len(historyIDs) > 0))
+	if !keep {
+		keep = len(pending) > 0 && (taskID != "" || protocol == "v5" || contextID != "")
+	}
 	if !keep {
 		_ = p.nativeSessions.Clear(ctx, convKey, convID)
 		return false
@@ -276,9 +428,22 @@ func (p *Provider) persistNativeSession(ctx context.Context, convKey, convID, ta
 		AccountID: accountID, RequestSeq: requestSeq, Pending: pending, Protocol: protocol,
 		ContextID: contextID, UserMessageID: userMessageID, HistoryIDs: historyIDs,
 		Histories: histories, AutoResults: autoResults, AfterCompaction: afterCompaction,
-		Family: family, Model: modelKeyStr,
+		Family: family, Model: modelKeyStr, ContSig: contSig,
 	})
 	return true
+}
+
+// postReplyConversationKey 计算隐式会话在拿到本轮助手回复后的「完整键」：
+// 用网关透传的 namespace / user，加上请求消息与本轮回复拼出的首条 user / 首条 assistant 文本，
+// 按与网关完全相同的规则（internal/core/convkey）派生。只有网关提供了材料（隐式会话）且本轮有正文时才返回 ok。
+func (p *Provider) postReplyConversationKey(req *model.ChatRequest, assistantText string) (string, bool) {
+	if req == nil || strings.TrimSpace(req.ConversationNamespace) == "" || strings.TrimSpace(assistantText) == "" {
+		return "", false
+	}
+	msgs := append(append([]model.Message(nil), req.Messages...), model.Message{
+		Role: model.RoleAssistant, Content: []model.ContentPart{{Type: "text", Text: assistantText}},
+	})
+	return convkey.MaterialFromMessages(req.ConversationNamespace, req.ConversationUser, msgs).Key(), true
 }
 
 func (p *Provider) clearNativeSessions(ctx context.Context, convKey, accountID, protocol string) {

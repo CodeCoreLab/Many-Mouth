@@ -253,15 +253,29 @@ function isQuotaExhaustedAccount(account: Account): boolean {
   );
 }
 
+// formatCooldownRemaining 把 cooldown_until（unix 秒）格式化为冷却倒计时后缀：
+// 超过 1 小时显示「·1h20m」，否则显示「·120s」；已过期或没有到期时间时返回空串。
+function formatCooldownRemaining(cooldownUntil: number | null | undefined, nowSeconds = Math.floor(Date.now() / 1000)): string {
+  const remaining = (cooldownUntil ?? 0) - nowSeconds;
+  if (remaining <= 0) return "";
+  if (remaining > 3600) {
+    const h = Math.floor(remaining / 3600);
+    const m = Math.floor((remaining % 3600) / 60);
+    return `·${h}h${m}m`;
+  }
+  return `·${Math.max(1, remaining)}s`;
+}
+
 function accountHealth(account: Account) {
   if (account.status === "disabled" || account.status === "cooldown") {
-    // 额度用尽与停用绑定：显示「用尽停用」并带上剩余天数，面板可直接启用。
+    // 额度用尽按停用保存并带冷却到期时间：这类账号仍会正常签到（只是不接模型请求），
+    // 所以标签写「用尽·仅签到」并带上剩余天数，面板可直接启用。
     if (isQuotaExhaustedAccount(account)) {
       const days = daysUntil(account.cooldown_until);
       return {
         key: "disabled",
-        label: days && days > 0 ? `用尽停用（${days}天）` : "用尽停用",
-        detail: describeAccountReason(account.status_reason) || "积分/额度耗尽，已停用",
+        label: days && days > 0 ? `用尽·仅签到（${days}天）` : "用尽·仅签到",
+        detail: describeAccountReason(account.status_reason) || "积分/额度耗尽，仅签到",
         tone: "warning" as const,
       };
     }
@@ -272,7 +286,7 @@ function accountHealth(account: Account) {
       key: "disabled",
       label: status.label,
       detail: describeAccountReason(account.status_reason) || "已停用",
-      // 停用与「用尽停用」同色（warning 橙黄），两者都是不参与模型请求的停用态。
+      // 停用与「用尽·仅签到」同色（warning 橙黄），两者都是不参与模型请求的停用态。
       tone: "warning" as const,
     };
   }
@@ -282,9 +296,13 @@ function accountHealth(account: Account) {
     const reason = account.status_reason || "";
     const code = extractErrorCode(reason);
     const status = resolveStatus("cooldown", "account");
+    // 冷却剩余时间随 30s 轮询刷新：超过 1 小时显示「1h20m」，否则显示剩余秒数。
+    const remaining = formatCooldownRemaining(account.cooldown_until);
     return {
       key: "abnormal",
-      label: code ? `${status.label}（${code}）` : status.label,
+      label: code
+        ? `${status.label}${remaining}（${code}）`
+        : `${status.label}${remaining}`,
       detail: describeAccountReason(reason) || "风控/配额冷却",
       tone: status.tone,
     };

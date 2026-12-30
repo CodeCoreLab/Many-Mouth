@@ -67,7 +67,7 @@ func (rt rewriteTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 }
 
 // TestOpenChatTextSessionStable 覆盖对话头里的会话标识：同账号同会话 session 稳定派生、
-// 不同账号不碰撞、每次请求 turn 唯一。
+// 不同账号不碰撞、同一轮 Turn-ID 复用且跨账号隔离。
 func TestOpenChatTextSessionStable(t *testing.T) {
 	var mu sync.Mutex
 	var captured []xhxChatCapture
@@ -144,11 +144,12 @@ func TestOpenChatTextSessionStable(t *testing.T) {
 	if seen[2].SessionID != xhxSessionIDFor("u2", "conv-1") || seen[2].SessionID == seen[0].SessionID {
 		t.Fatalf("u2 session must differ from u1: %q / %q", seen[2].SessionID, seen[0].SessionID)
 	}
-	if seen[0].TurnID != xhxTurnIDFor("u1", "req-a1") || seen[1].TurnID != xhxTurnIDFor("u1", "req-a2") || seen[2].TurnID != xhxTurnIDFor("u2", "req-b1") {
-		t.Fatalf("unexpected turn ids: %+v", seen)
+	wantTurn1 := xhxSessionIDFor("u1", "conv-1") + "-turn-1"
+	if seen[0].TurnID != wantTurn1 || seen[1].TurnID != wantTurn1 {
+		t.Fatalf("same conversation/user-count turn ids must match: %+v", seen)
 	}
-	if seen[0].TurnID == seen[1].TurnID || seen[0].TurnID == seen[2].TurnID || seen[1].TurnID == seen[2].TurnID {
-		t.Fatalf("turn ids must be unique per request/account: %+v", seen)
+	if seen[2].TurnID != xhxSessionIDFor("u2", "conv-1")+"-turn-1" || seen[2].TurnID == seen[0].TurnID {
+		t.Fatalf("turn ids must be isolated per account session: %+v", seen)
 	}
 
 	// 关闭开关（默认配置）：会话标识同样按账号/会话稳定派生，不再退回每请求随机。
@@ -174,7 +175,7 @@ func TestOpenChatTextSessionStable(t *testing.T) {
 	if offSeen[0].SessionID != wantOff || offSeen[1].SessionID != wantOff {
 		t.Fatalf("switch off must keep stable derived session id: %+v want %q", offSeen, wantOff)
 	}
-	if offSeen[0].TurnID != xhxTurnIDFor("u1", "req-off-1") || offSeen[1].TurnID != xhxTurnIDFor("u1", "req-off-2") {
-		t.Fatalf("switch off turn ids must mix account: %+v", offSeen)
+	if offSeen[0].TurnID != wantOff+"-turn-1" || offSeen[1].TurnID != wantOff+"-turn-1" {
+		t.Fatalf("same turn id should be stable per session and user count: %+v", offSeen)
 	}
 }

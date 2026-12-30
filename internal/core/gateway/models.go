@@ -288,24 +288,17 @@ func (g *Gateway) handleModels(w http.ResponseWriter, r *http.Request) {
 					catalog = catalogOf(r.Context(), p)
 				}
 			}
-			groupOrder := make([]string, 0, 4)
+			groupOrder := make([]string, 0, 3)
 			if g.cfg == nil || g.cfg.ModelsListIDE {
 				groupOrder = append(groupOrder, "ide")
 			}
 			if g.cfg == nil || g.cfg.ModelsListSolo {
 				groupOrder = append(groupOrder, "solo")
 			}
-			if g.cfg != nil && !g.cfg.GlobalIDE {
-				if g.cfg.ModelsListRemote {
-					groupOrder = append(groupOrder, "remote")
-				}
-				if g.cfg.ModelsListWork {
-					groupOrder = append(groupOrder, "work")
-				}
+			if g.cfg == nil || g.cfg.ModelsListAgent {
+				groupOrder = append(groupOrder, "agent")
 			}
-			if g.cfg == nil {
-				groupOrder = append(groupOrder, "remote", "work")
-			}
+			mergeModels := g.cfg != nil && g.cfg.ModelsMergeChannels
 			type modelItem struct {
 				model     map[string]any
 				tools     bool
@@ -321,12 +314,78 @@ func (g *Gateway) handleModels(w http.ResponseWriter, r *http.Request) {
 					fetchedAt = int64(anyInt(catalog["fetched_at"]))
 				}
 				groups, _ := catalog["groups"].(map[string]any)
+				if mergeModels && len(groupOrder) > 0 {
+					groupModels := func(key string) []any {
+						group, _ := groups[key].(map[string]any)
+						if group == nil {
+							return nil
+						}
+						models, _ := group["models"].([]any)
+						return models
+					}
+					nameSet := func(list []any) map[string]bool {
+						out := map[string]bool{}
+						for _, raw := range list {
+							if entry, ok := raw.(map[string]any); ok {
+								if cn := anyString(entry["config_name"]); cn != "" {
+									out[cn] = true
+								}
+							}
+						}
+						return out
+					}
+					ideModels, soloModels := groupModels("ide"), groupModels("solo")
+					inIDE, inSolo := nameSet(ideModels), nameSet(soloModels)
+					mergeList := func(list []any, selfKey string, selfEnabled bool, other map[string]bool) {
+						for _, raw := range list {
+							entry, ok := raw.(map[string]any)
+							if !ok {
+								continue
+							}
+							configName := anyString(entry["config_name"])
+							if configName == "" {
+								continue
+							}
+							modelID, eps := "", []string{selfKey}
+							if other[configName] {
+								modelID, eps = "trae-"+configName, []string{"ide", "solo"}
+							} else {
+								if !selfEnabled {
+									continue
+								}
+								modelID = selfKey + "-" + configName
+							}
+							item := items[modelID]
+							if item == nil {
+								item = &modelItem{model: entry, tools: true}
+								items[modelID] = item
+							}
+							for _, ep := range eps {
+								found := false
+								for _, have := range item.endpoints {
+									if have == ep {
+										found = true
+										break
+									}
+								}
+								if !found {
+									item.endpoints = append(item.endpoints, ep)
+								}
+							}
+						}
+					}
+					mergeList(ideModels, "ide", g.cfg == nil || g.cfg.ModelsListIDE, inSolo)
+					mergeList(soloModels, "solo", g.cfg == nil || g.cfg.ModelsListSolo, inIDE)
+					return
+				}
 				for _, groupKey := range groupOrder {
 					group, ok := groups[groupKey].(map[string]any)
+					if !ok && groupKey == "agent" {
+						group, ok = groups["solo"].(map[string]any)
+					}
 					if !ok {
 						continue
 					}
-					web := groupKey == "remote" || groupKey == "work"
 					models, _ := group["models"].([]any)
 					for _, raw := range models {
 						entry, ok := raw.(map[string]any)
@@ -340,7 +399,7 @@ func (g *Gateway) handleModels(w http.ResponseWriter, r *http.Request) {
 						modelID := groupKey + "-" + configName
 						item := items[modelID]
 						if item == nil {
-							item = &modelItem{model: entry, tools: !web}
+							item = &modelItem{model: entry, tools: true}
 							items[modelID] = item
 						}
 						found := false
@@ -683,26 +742,16 @@ func (g *Gateway) handleStatus(w http.ResponseWriter, r *http.Request) {
 			caps[p.ID()] = c
 		}
 	}
-	mode := "自适应"
-	native := false
-	globalIDE := true
-	if g.cfg != nil {
-		globalIDE = g.cfg.GlobalIDE
-		if g.cfg.GlobalIDE {
-			mode = "IDE / SOLO"
-		}
-		native = g.cfg.NativeTools
-	}
-	_ = globalIDE
-	upstreamInfo := map[string]any{"channels": []string{"ide", "solo", "work", "remote"}}
+	mode := "IDE / SOLO"
+	native := true
+	upstreamInfo := map[string]any{"channels": []string{"ide", "solo", "agent"}}
 	nativeV5 := false
 	if g.cfg != nil {
 		upstreamInfo = map[string]any{
 			"auth_host": g.cfg.TraeAuthHost,
 			"gateway":   g.cfg.ModelGateway,
-			"web_api":   g.cfg.WebAPIBase,
 			"usage_api": g.cfg.UsageAPIHost,
-			"channels":  []string{"ide", "solo", "work", "remote"},
+			"channels":  []string{"ide", "solo", "agent"},
 		}
 		nativeV5 = g.cfg.NativeV5
 	}
@@ -718,7 +767,7 @@ func (g *Gateway) handleStatus(w http.ResponseWriter, r *http.Request) {
 			"execution":      "client",
 			"native":         native,
 			"native_v5":      nativeV5,
-			"prompt_bridge":  true,
+			"prompt_bridge":  false,
 			"parallel_calls": true,
 			"protocols":      []string{"openai_chat", "openai_responses", "anthropic_messages"},
 		},

@@ -635,6 +635,11 @@ func (m *AccountMaintenance) act(ctx context.Context, action string, rec account
 		if err != nil {
 			return "failed", err.Error()
 		}
+		// 积分刷新后按余额同步账号状态：0 积分立刻进入「积分用尽」停用（与 4008 同一冷却），
+		// 余额恢复后自动启用，不再等到请求失败才被 MarkFailure 停用。
+		if balance != nil {
+			_ = m.Accounts.MarkCreditsExhaustedIfZero(ctx, rec.ID, *balance, m.creditCooldownSeconds())
+		}
 		plan := account.ExtractPlan(res.Data, rec.Plan)
 		if plan != "" && plan != rec.Plan {
 			_ = m.Accounts.UpdateProfile(ctx, rec.ID, "", "", plan)
@@ -660,6 +665,14 @@ func (m *AccountMaintenance) activityOptions() upstream.ActivityOptions {
 		opts.IDEVersion = m.Config.IDEVersion
 	}
 	return opts
+}
+
+// creditCooldownSeconds 返回积分耗尽停用的冷却秒数，与 Router.MarkFailure 的 4008 分支同一配置。
+func (m *AccountMaintenance) creditCooldownSeconds() int64 {
+	if m == nil || m.Config == nil {
+		return int64(config.DefaultCreditExhaustedCooldownSeconds)
+	}
+	return int64(m.Config.CreditExhaustedCooldownFor("trae"))
 }
 
 // Tick 定时调用：到点的任务跑一轮，返回启动的任务名。

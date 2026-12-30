@@ -10,10 +10,10 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/many-mouth/many-mouth/internal/backends/trae/account"
 	"github.com/many-mouth/many-mouth/internal/core/config"
-	"github.com/many-mouth/many-mouth/internal/core/model"
 )
 
 var (
@@ -24,7 +24,7 @@ var (
 
 func TestV3NativeHeadersMatchRound3Capture(t *testing.T) {
 	clearHeaderEnv(t)
-	cfg := &config.Config{IDEVersion: "3.4.44"}
+	cfg := &config.Config{IDEVersion: "3.4.46"}
 	ep := DefaultEndpoints()
 	device := account.DeviceProfile{DeviceID: "dev", MachineID: "machine", DeviceModel: "82RC", OSName: "windows"}
 	headers := nativeHeadersForPath(context.Background(), cfg, ep, "tok", "uid", device, "pin", 100, 100000, NativeCreatePath)
@@ -34,9 +34,9 @@ func TestV3NativeHeadersMatchRound3Capture(t *testing.T) {
 		"x-trae-exec-review-capability": "exec_review_v1",
 		"referer":                       "https://trae-api-cn.mchost.guru/api/agent/v3/create_agent_task",
 		"x-ahanet-timeout":              "86400",
-		"x-app-version":                 "3.4.44",
-		"x-ide-version-code":            "20261222",
-		"x-app-version-code":            "20261222",
+		"x-app-version":                 "3.4.46",
+		"x-ide-version-code":            "20261224",
+		"x-app-version-code":            "20261224",
 		"package-type":                  "stable_cn",
 		"x-lgw-req-sdk-type":            "3",
 		"x-lscbd-aid":                   "787976",
@@ -52,13 +52,19 @@ func TestV3NativeHeadersMatchRound3Capture(t *testing.T) {
 			t.Fatalf("V3 header %s = %q, want %q", key, headers[key], want)
 		}
 	}
-	for _, removed := range []string{"x-ide-function", "x-plugin-channel", "request-traffic-type"} {
+	for _, removed := range []string{"x-ide-function", "x-plugin-channel", "request-traffic-type", "connection"} {
 		if v, ok := headers[removed]; ok {
 			t.Fatalf("V3 header %s should be absent, got %q", removed, v)
 		}
 	}
+	if headers["sec-fetch-dest"] != "empty" || headers["sec-fetch-mode"] != "no-cors" || headers["sec-fetch-site"] != "none" || len(headers["x-tt-trace-id"]) != 55 {
+		t.Fatalf("V3 trace/sec-fetch headers mismatch: sec=%v/%v/%v tt=%q", headers["sec-fetch-dest"], headers["sec-fetch-mode"], headers["sec-fetch-site"], headers["x-tt-trace-id"])
+	}
 	if !traceparentRe.MatchString(headers["traceparent"]) {
 		t.Fatalf("traceparent = %q", headers["traceparent"])
+	}
+	if wantFlow := "04-" + strings.TrimPrefix(headers["traceparent"], "00-"); headers["x-flow-traceparent"] != wantFlow {
+		t.Fatalf("x-flow-traceparent = %q, want %q (shared trace/span)", headers["x-flow-traceparent"], wantFlow)
 	}
 	reqID := headers["x-request-id"]
 	if len(reqID) != 40 || !requestIDUUIDRe.MatchString(reqID) {
@@ -94,30 +100,119 @@ func TestV3NativeHeadersMatchRound3Capture(t *testing.T) {
 	}
 }
 
-func TestV5NativeHeadersKeepExistingBehavior(t *testing.T) {
+func TestV5NativeHeadersUseV3Shape(t *testing.T) {
 	clearHeaderEnv(t)
-	cfg := &config.Config{IDEVersion: "3.4.44"}
+	cfg := &config.Config{IDEVersion: "3.4.46"}
 	ep := DefaultEndpoints()
 	device := account.DeviceProfile{DeviceID: "dev", MachineID: "machine"}
-	headers := nativeHeadersForPath(context.Background(), cfg, ep, "tok", "uid", device, "pin", 100, 100000, "/api/agent/v5/new_task")
+	headers := nativeHeadersForPath(context.Background(), cfg, ep, "tok", "uid", device, "pin", 100, 100000, "/api/agent/v5/generate")
 	checks := map[string]string{
-		"accept":               "text/event-stream",
-		"x-bridge-transport":   "http",
-		"x-ide-function":       "chat_v3",
-		"x-plugin-channel":     "desktop",
-		"request-traffic-type": "prod",
-		"x-ahanet-timeout":     "86400",
+		"accept":                        "*/*",
+		"x-bridge-transport":            "aha",
+		"x-trae-exec-review-capability": "exec_review_v1",
+		"referer":                       "https://trae-api-cn.mchost.guru/api/agent/v5/generate",
+		"x-ahanet-timeout":              "86400",
+		"user-agent":                    "TraeClient/TTNet",
+		"authorization":                 "Cloud-IDE-JWT tok",
+		"x-ide-token":                   "tok",
 	}
 	for key, want := range checks {
 		if headers[key] != want {
 			t.Fatalf("V5 header %s = %q, want %q", key, headers[key], want)
 		}
 	}
-	if got := headers["x-request-id"]; len(got) != 36 || !strings.HasPrefix(got, "req_") {
-		t.Fatalf("V5 x-request-id = %q (len %d), want req_+32hex len 36", got, len(got))
+	for _, removed := range []string{"x-ide-function", "x-plugin-channel", "request-traffic-type", "x-cloudide-token"} {
+		if v, ok := headers[removed]; ok {
+			t.Fatalf("V5 header %s should be absent, got %q", removed, v)
+		}
 	}
-	if v, ok := headers["traceparent"]; ok {
-		t.Fatalf("V5 should keep traceparent absent, got %q", v)
+	if got := headers["x-request-id"]; !requestIDUUIDRe.MatchString(got) {
+		t.Fatalf("V5 x-request-id = %q, want req_+UUID", got)
+	}
+	if !traceparentRe.MatchString(headers["traceparent"]) || len(headers["x-tt-trace-id"]) != 55 {
+		t.Fatalf("V5 trace headers mismatch: traceparent=%q x-tt-trace-id=%q", headers["traceparent"], headers["x-tt-trace-id"])
+	}
+}
+
+func TestV5StreamWireHeadersMatchV3(t *testing.T) {
+	clearHeaderEnv(t)
+	var got http.Header
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Header.Clone()
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "event: turn_completion\ndata: {\"task_id\":\"t1\"}\n\n")
+	}))
+	defer srv.Close()
+
+	cfg := &config.Config{IDEVersion: "3.4.46", ModelGateway: srv.URL, UsageAPIHost: srv.URL}
+	device := account.DeviceProfile{DeviceID: "dev", MachineID: "machine"}
+	ctx, scopeKey := withNativeRequestScope(context.Background())
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	defer nativeRequestIDs.Delete(scopeKey)
+
+	events, closeFn, err := NativeStream(ctx, srv.Client(), cfg, DefaultEndpoints(), "tok", "uid", device, map[string]any{"a": 1}, V5GeneratePath, 0)
+	if err != nil {
+		t.Fatalf("NativeStream: %v", err)
+	}
+	defer closeFn()
+	for range events {
+	}
+	if got == nil {
+		t.Fatal("server did not receive V5 stream request")
+	}
+	if got.Get("Accept") != "*/*" || got.Get("x-bridge-transport") != "aha" || got.Get("User-Agent") != "TraeClient/TTNet" {
+		t.Fatalf("V5 wire base headers mismatch: accept=%q bridge=%q ua=%q", got.Get("Accept"), got.Get("x-bridge-transport"), got.Get("User-Agent"))
+	}
+	for _, k := range []string{"x-ide-function", "x-plugin-channel", "request-traffic-type", "x-cloudide-token"} {
+		if v := got.Get(k); v != "" {
+			t.Fatalf("V5 wire should not send %s, got %q", k, v)
+		}
+	}
+	if got.Get("Authorization") != "Cloud-IDE-JWT tok" || got.Get("x-ide-token") != "tok" {
+		t.Fatalf("V5 wire auth headers mismatch")
+	}
+	if reqID := got.Get("x-trae-request-id"); !traeRequestID24Re.MatchString(reqID) {
+		t.Fatalf("V5 wire x-trae-request-id = %q, want req_+24hex", reqID)
+	}
+	if stored, ok := nativeRequestIDs.Load(scopeKey); !ok || stored.(string) != got.Get("x-trae-request-id") {
+		t.Fatalf("nativeRequestIDs should record wire x-trae-request-id, got %v", stored)
+	}
+}
+
+func TestV5RunContextToolListPassesRiskMinimum(t *testing.T) {
+	rc := V5BuildRunContext(&ResolvedModel{ConfigName: "cfg"}, nil)
+	caps := rc["capabilities"].(map[string]any)
+	list, ok := caps["available_tool_list"].([]string)
+	if !ok || len(list) < 100 {
+		t.Fatalf("V5 available_tool_list must include full builtin list, got len=%d", len(list))
+	}
+	seen := map[string]bool{}
+	for _, n := range list {
+		seen[n] = true
+	}
+	if !seen[V5SearchTool] || !seen[V5DeferTool] || !seen["Read"] {
+		t.Fatalf("V5 available_tool_list missing required entries: ToolSearch=%v Defer=%v Read=%v", seen[V5SearchTool], seen[V5DeferTool], seen["Read"])
+	}
+}
+
+func TestHTTP403With4011MappedToRateLimitNotAccountFault(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = io.WriteString(w, `{"code":4011,"message":"access_rejected [U002]"}`)
+	}))
+	defer srv.Close()
+	cfg := &config.Config{IDEVersion: "3.4.46", ModelGateway: srv.URL, UsageAPIHost: srv.URL}
+	_, _, err := NativeStream(context.Background(), srv.Client(), cfg, DefaultEndpoints(), "tok", "uid", account.DeviceProfile{DeviceID: "dev"}, map[string]any{"x": 1}, V5GeneratePath, 0)
+	if err == nil {
+		t.Fatal("expected error from 403 response")
+	}
+	var ue *UpstreamError
+	if !errors.As(err, &ue) {
+		t.Fatalf("expected UpstreamError, got %T: %v", err, err)
+	}
+	if ue.Status != http.StatusTooManyRequests || ue.AccountFault || ue.Code != "4011" {
+		t.Fatalf("4011 over HTTP 403 should be 429 non-account-fault, got status=%d fault=%v code=%q", ue.Status, ue.AccountFault, ue.Code)
 	}
 }
 
@@ -139,7 +234,7 @@ func TestModelCatalogEndpointHeaders(t *testing.T) {
 	if detail["User-Agent"] != DesktopUA {
 		t.Fatalf("detail UA = %q, want Electron %q", detail["User-Agent"], DesktopUA)
 	}
-	for _, removed := range []string{"X-Ide-Function", "request-traffic-type"} {
+	for _, removed := range []string{"X-Ide-Function", "request-traffic-type", "X-App-Version", "X-Ide-Version", "X-Ide-Version-Type"} {
 		if v, ok := detail[removed]; ok {
 			t.Fatalf("detail header %s should be absent, got %q", removed, v)
 		}
@@ -147,9 +242,12 @@ func TestModelCatalogEndpointHeaders(t *testing.T) {
 	if detail["x-ss-dp"] != "787976" || detail["package-type"] != "stable_cn" {
 		t.Fatalf("detail sdk headers = %#v", detail)
 	}
+	if detail["X-Os-Version"] != "Windows%2011%20Pro" || len(detail["x-tt-trace-id"]) != 55 || detail["sec-fetch-mode"] != "no-cors" {
+		t.Fatalf("detail os/trace/fetch headers = os:%q tt:%q sec:%q", detail["X-Os-Version"], detail["x-tt-trace-id"], detail["sec-fetch-mode"])
+	}
 
 	batch := batchDetailHeaders(ep, "tok", "uid", device)
-	if batch["X-App-Version-Code"] != "20261222" || batch["X-Ide-Version-Code"] != "20261222" {
+	if batch["X-App-Version-Code"] != "20261224" || batch["X-Ide-Version-Code"] != "20261224" {
 		t.Fatalf("batch version codes = %q/%q", batch["X-App-Version-Code"], batch["X-Ide-Version-Code"])
 	}
 	if batch["x-harness"] != "1" || batch["x-agent-host-type"] != "0" || batch["x-bridge-transport"] != "aha" || batch["x-user-region"] != "CN" || batch["x-ss-dp"] != "787976" {
@@ -168,6 +266,9 @@ func TestModelCatalogEndpointHeaders(t *testing.T) {
 	}
 	if batch["x-requested-at-ms"] == "" {
 		t.Fatal("batch x-requested-at-ms missing")
+	}
+	if batch["Referer"] != "https://trae-api-cn.mchost.guru/api/ide/v1/batch_get_detail_param" || len(batch["x-tt-trace-id"]) != 55 {
+		t.Fatalf("batch referer/tt-trace headers = %q / %q", batch["Referer"], batch["x-tt-trace-id"])
 	}
 }
 
@@ -201,7 +302,7 @@ func TestModeInfoAndUserPayStatusRequests(t *testing.T) {
 	if mode.body["function"] != "chat_v3" || mode.body["mode_type"] != float64(1) || mode.body["access_type"] != float64(0) {
 		t.Fatalf("get_mode_info body = %#v", mode.body)
 	}
-	if mode.headers.Get("X-App-Id") != DefaultAppID || mode.headers.Get("X-Ide-Version") != "3.4.44" || mode.headers.Get("X-Ide-Version-Code") != "20261222" || mode.headers.Get("Cache-Control") != "no-store" || mode.headers.Get("Package-Type") != "stable_cn" || mode.headers.Get("X-Ss-Dp") != "787976" {
+	if mode.headers.Get("X-App-Id") != DefaultAppID || mode.headers.Get("X-Ide-Version") != "3.4.44" || mode.headers.Get("X-Ide-Version-Code") != "20261224" || mode.headers.Get("Cache-Control") != "no-store" || mode.headers.Get("Package-Type") != "stable_cn" || mode.headers.Get("X-Ss-Dp") != "787976" {
 		t.Fatalf("get_mode_info headers = %#v", mode.headers)
 	}
 	if !strings.Contains(mode.headers.Get("User-Agent"), "Electron/39.2.7") {
@@ -223,56 +324,18 @@ func TestModeInfoAndUserPayStatusRequests(t *testing.T) {
 			t.Fatalf("UserPayStatus should not send %s, got %q", absent, v)
 		}
 	}
-	if pay.headers.Get("X-User-Region") != "CN" {
-		t.Fatalf("UserPayStatus X-User-Region = %q", pay.headers.Get("X-User-Region"))
+	if pay.headers.Get("X-User-Region") != "CN" || pay.headers.Get("App-Version") != "3.4.44" || len(pay.headers.Get("X-Request-Id")) != 36 || len(pay.headers.Get("X-Tt-Trace-Id")) != 55 {
+		t.Fatalf("UserPayStatus headers = %#v", pay.headers)
 	}
 
 	if res := CreditUsage(context.Background(), srv.Client(), opts, "tok", device); !res.OK {
 		t.Fatalf("CreditUsage = %+v", res)
 	}
 	credit := got[2]
-	if credit.headers.Get("X-Device-Id") != "" || credit.headers.Get("X-User-Region") != "CN" {
+	if credit.headers.Get("X-Device-Id") != "" || credit.headers.Get("X-User-Region") != "CN" || credit.headers.Get("App-Version") != "3.4.44" {
 		t.Fatalf("CreditUsage headers = %#v", credit.headers)
 	}
 	if credit.body["require_usage"] != true || credit.body["req_source"] != float64(1) {
 		t.Fatalf("CreditUsage body = %#v", credit.body)
-	}
-}
-
-// TestStreamRawRequestCancelledReturns499 覆盖请求还没拿到响应头时下游取消：
-// 上游请求被取消应归 499 client_disconnected，而不是 502 upstream_error。
-func TestStreamRawRequestCancelledReturns499(t *testing.T) {
-	started := make(chan struct{})
-	release := make(chan struct{})
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		close(started)
-		select {
-		case <-release:
-		case <-r.Context().Done():
-		}
-	}))
-	defer func() {
-		close(release)
-		srv.Close()
-	}()
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go func() {
-		<-started
-		cancel()
-	}()
-
-	ep := DefaultEndpoints()
-	ep.ModelGateway = srv.URL
-	resolved := &model.ResolvedModel{RawChatFunction: "chat_v3"}
-	_, err := StreamRawWithTranslatorOptions(ctx, srv.Client(), ep, "tok", "uid", account.DeviceProfile{},
-		resolved, map[string]any{"session_id": "s"}, nil, "", nil, TranslatorOptions{})
-	var ue *UpstreamError
-	if !errors.As(err, &ue) {
-		t.Fatalf("want *UpstreamError, got %T: %v", err, err)
-	}
-	if ue.Status != model.StatusClientClosedRequest || ue.ErrorCode() != "client_disconnected" {
-		t.Fatalf("status=%d code=%q message=%q, want 499 client_disconnected", ue.Status, ue.ErrorCode(), ue.Message)
 	}
 }

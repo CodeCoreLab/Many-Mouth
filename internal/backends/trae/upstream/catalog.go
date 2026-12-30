@@ -11,7 +11,7 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"sort"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,7 +23,7 @@ import (
 )
 
 // IDEHeaders 按官方客户端拼接 IDE 文本通道请求头。
-// 云端请求头与 X-App-Id / 版本头对齐 3.4.44 / Electron UA / SDK 头；模型目录与 V3 端点由专用构造器覆盖。
+// 云端请求头与 X-App-Id / 版本头对齐 3.4.46 / Electron UA / SDK 头；模型目录与 V3 端点由专用构造器覆盖。
 func addTraeSDKBaseHeaders(h map[string]string) {
 	h["package-type"] = "stable_cn"
 	h["x-lgw-req-sdk-type"] = "3"
@@ -36,6 +36,7 @@ func IDEHeaders(ep Endpoints, token, userID string, device account.DeviceProfile
 		function = "chat_v3"
 	}
 	trace := randomHex(16)
+	span := randomHex(8)
 	if requestID == "" {
 		requestID = randomUUID()
 	}
@@ -77,8 +78,8 @@ func IDEHeaders(ep Endpoints, token, userID string, device account.DeviceProfile
 		"X-Ide-Function":       function,
 		"X-Request-Id":         requestID,
 		"X-Custom-Trace-Id":    trace,
-		"X-Flow-Traceparent":   fmt.Sprintf("04-%s-%s-01", trace, randomHex(8)),
-		"traceparent":          fmt.Sprintf("00-%s-%s-01", trace, randomHex(8)),
+		"X-Flow-Traceparent":   fmt.Sprintf("04-%s-%s-01", trace, span),
+		"traceparent":          fmt.Sprintf("00-%s-%s-01", trace, span),
 		"request-traffic-type": "prod",
 		"X-Device-Cpu":         cpu,
 		"X-Device-Id":          device.DeviceID,
@@ -113,12 +114,22 @@ func detailParamHeaders(ep Endpoints, token, userID string, device account.Devic
 	delete(h, "X-Ide-Function")
 	delete(h, "request-traffic-type")
 	delete(h, "X-App-Version-Code")
+	delete(h, "X-App-Version")
+	delete(h, "X-Ide-Version")
+	delete(h, "X-Ide-Version-Type")
 	if versionCode := ep.EndpointVersionCode("get_detail_param", function, ""); versionCode != "" {
 		h["X-Ide-Version-Code"] = versionCode
 	} else {
 		delete(h, "X-Ide-Version-Code")
 	}
+	if osVersion := h["X-Os-Version"]; osVersion != "" {
+		h["X-Os-Version"] = url.PathEscape(osVersion)
+	}
 	h["x-ss-dp"] = "787976"
+	h["sec-fetch-dest"] = "empty"
+	h["sec-fetch-mode"] = "no-cors"
+	h["sec-fetch-site"] = "none"
+	h["x-tt-trace-id"] = nativeTTTraceID()
 	return h
 }
 
@@ -137,29 +148,11 @@ func batchDetailHeaders(ep Endpoints, token, userID string, device account.Devic
 	h["x-harness"] = "1"
 	h["x-agent-host-type"] = "0"
 	h["x-bridge-transport"] = "aha"
-	return h
-}
-
-// WebHeaders 拼接 web 通道请求头。
-func WebHeaders(cfg *config.Config, ep Endpoints, token, userID, channel string) map[string]string {
-	origin := cfg.TraeProfile().WebOrigin
-	h := map[string]string{
-		"Authorization":          "Cloud-IDE-JWT " + token,
-		"Content-Type":           "application/json",
-		"X-Trae-Client-Type":     "web",
-		"X-Preferenced-Language": "zh-CN",
-		"x-user-region":          "CN",
-		"Origin":                 origin,
-		"Referer":                origin + "/",
-		"x-uid":                  userID,
-		"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
-			"(KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36",
-	}
-	if channel != "" {
-		if versionCode := ep.ChannelVersionCode("", channel); versionCode != "" {
-			h["X-IDE-Version-Code"] = versionCode
-		}
-	}
+	h["Referer"] = strings.TrimRight(DefaultModelGateway, "/") + "/api/ide/v1/batch_get_detail_param"
+	h["sec-fetch-dest"] = "empty"
+	h["sec-fetch-mode"] = "no-cors"
+	h["sec-fetch-site"] = "none"
+	h["x-tt-trace-id"] = nativeTTTraceID()
 	return h
 }
 
@@ -295,49 +288,6 @@ func (t *DynamicTransport) ResponseHeaderTimeout() time.Duration {
 		return 0
 	}
 	return t.tr.ResponseHeaderTimeout
-}
-
-// WebModelNames 拉取 web 目录的模型名列表（参考 catalog.py fetch_web_models）。
-func WebModelNames(ctx context.Context, client *http.Client, cfg *config.Config, ep Endpoints, token, userID string) ([]string, error) {
-	if client == nil {
-		client = newHTTPClientForConfig(cfg)
-	}
-	url := ep.WebAPIBase + "/models?functions=solo_agent_remote%2Csolo_work_remote&show_custom_model=true"
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return nil, err
-	}
-	for k, v := range WebHeaders(cfg, ep, token, userID, "") {
-		req.Header.Set(k, v)
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	if resp.StatusCode >= http.StatusBadRequest {
-		return nil, fmt.Errorf("web models HTTP %d: %s", resp.StatusCode, truncateBytes(body, 300))
-	}
-	var payload any
-	if err := json.Unmarshal(body, &payload); err != nil {
-		return nil, fmt.Errorf("web models invalid JSON: %w", err)
-	}
-	names := map[string]struct{}{}
-	walkModels(payload, func(m map[string]any) {
-		for _, key := range []string{"config_name", "name", "model_name"} {
-			if v, ok := m[key].(string); ok && strings.TrimSpace(v) != "" {
-				names[v] = struct{}{}
-				break
-			}
-		}
-	})
-	out := make([]string, 0, len(names))
-	for name := range names {
-		out = append(out, name)
-	}
-	sort.Strings(out)
-	return out, nil
 }
 
 func walkModels(node any, visit func(map[string]any)) {

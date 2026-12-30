@@ -1,7 +1,13 @@
 package trae
 
 import (
+	"bytes"
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -10,6 +16,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/klauspost/compress/zstd"
 
 	"github.com/many-mouth/many-mouth/internal/backends/trae/account"
 	"github.com/many-mouth/many-mouth/internal/backends/trae/upstream"
@@ -53,7 +61,7 @@ func TestV5CancelMidStreamDropsDirtySession(t *testing.T) {
 	}))
 	defer server.Close()
 
-	p := newTestProvider(t, &config.Config{ModelGateway: server.URL, NativeTools: true, NativeV5: true, NativeRetries: 0}, newTestDB(t))
+	p := newTestProvider(t, &config.Config{ModelGateway: server.URL, NativeTools: true, NativeV5: true, NativeContinuation: true, NativeRetries: 0}, newTestDB(t))
 	p.billing = nil
 	ctx := context.Background()
 	convKey := "conv-v5-cancel-clean"
@@ -105,10 +113,13 @@ func TestV5CancelMidStreamDropsDirtySession(t *testing.T) {
 	for _, it := range list {
 		if it.ContextID == "ctx-clean" {
 			foundClean = true
+			if len(it.Pending) != 0 || len(it.HistoryIDs) == 0 || it.ContSig == "" {
+				t.Fatalf("completed turn should keep resumable context with histories/signature: %+v", it)
+			}
 		}
 	}
 	if !foundClean {
-		t.Fatalf("completed clean context not saved: %+v", list)
+		t.Fatalf("completed user turn should leave resumable server context for continuation: %+v", list)
 	}
 }
 
@@ -176,3 +187,98 @@ func runV5Late409Recovery(t *testing.T, busy bool) {
 
 func TestV5LateBusy409RetriesWithoutV3Fallback(t *testing.T)     { runV5Late409Recovery(t, true) }
 func TestV5LateRebuild409RebuildsWithoutV3Fallback(t *testing.T) { runV5Late409Recovery(t, false) }
+
+// 旧会话没有 cont_sig（服务端续聊匹配签名）时不能用于续聊，仍走全量重放新上下文。
+func TestV5SessionWithoutContSigFallsBackToFullReplay(t *testing.T) {
+	var bodies []map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		pinHex := r.Header.Get("x-request-pin")
+		atStr := r.Header.Get("x-requested-at")
+		master, _ := hex.DecodeString(config.TraeNativeMasterKeyHex)
+		pin, _ := hex.DecodeString(pinHex)
+		key := append([]byte(nil), master...)
+		for i := 0; i < 8 && i < len(pin); i++ {
+			key[i] ^= pin[i]
+		}
+		s := string(raw)
+		nonce, _ := base64.StdEncoding.DecodeString(s[:16])
+		sealed, _ := base64.StdEncoding.DecodeString(s[16:])
+		block, _ := aes.NewCipher(key)
+		gcm, _ := cipher.NewGCM(block)
+		plain, err := gcm.Open(nil, nonce, sealed, []byte(atStr))
+		if err == nil && r.Header.Get("x-trae-body-encoding") == "zstd" {
+			if zr, zerr := zstd.NewReader(bytes.NewReader(plain)); zerr == nil {
+				if dec, derr := io.ReadAll(zr); derr == nil {
+					plain = dec
+				}
+				zr.Close()
+			}
+		}
+		if err == nil {
+			var m map[string]any
+			if jerr := json.Unmarshal(plain, &m); jerr == nil {
+				bodies = append(bodies, m)
+			}
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		v5WriteSSE(w, "context_config", `{"context_id":"ctx-srv-fresh"}`)
+		v5WriteSSE(w, "output_text_delta", `{"delta":"OK"}`)
+		v5WriteSSE(w, "request_completion", `{"status":"completed","finish_reason":"stop"}`)
+	}))
+	defer server.Close()
+
+	p := newTestProvider(t, &config.Config{ModelGateway: server.URL, NativeTools: true, NativeV5: true, NativeRetries: 0}, newTestDB(t))
+	p.billing = nil
+	ctx := context.Background()
+	convKey := "conv-v5-stateless"
+	// 预置一个旧的服务端上下文（无 Pending、无 cont_sig），模拟升级前的历史会话记录。
+	_ = p.nativeSessions.Save(ctx, &upstream.NativeSession{
+		ConversationKey: convKey, ConversationID: "conv-old", AccountID: "acct-1", Model: "ide-m1",
+		Protocol: "v5", ContextID: "ctx-old-resume", UserMessageID: "m-old",
+		HistoryIDs: []string{"h-old"}, Histories: []map[string]any{{"history_id": "h-old"}}, UpdatedAt: time.Now().Unix(),
+	})
+	req := &model.ChatRequest{RequestID: "req-s1", ConversationID: convKey, Model: "ide-m1", Stream: true, Messages: []model.Message{
+		{Role: model.RoleUser, Content: []model.ContentPart{{Type: "text", Text: "first"}}},
+		{Role: model.RoleAssistant, Content: []model.ContentPart{{Type: "text", Text: "ans1"}}},
+		{Role: model.RoleUser, Content: []model.ContentPart{{Type: "text", Text: "followup"}}},
+	}}
+	acct := &model.AccountRef{ID: "acct-1", UserID: "user-1"}
+	for turnIdx := 0; turnIdx < 2; turnIdx++ {
+		s, ok := p.openNativeV5Chat(ctx, req, acct, "tok", account.DeviceProfile{DeviceID: "dev"}, &upstream.ResolvedModel{ConfigName: "m1", ModelName: "m1"}, nil)
+		if !ok || s == nil {
+			t.Fatalf("open turn %d failed", turnIdx)
+		}
+		text := drainTestStream(t, ctx, s)
+		if !strings.Contains(text, "OK") {
+			t.Fatalf("turn %d text = %q", turnIdx, text)
+		}
+	}
+	if len(bodies) != 2 {
+		t.Fatalf("decrypted bodies = %d, want 2", len(bodies))
+	}
+	for i, b := range bodies {
+		if cid, _ := b["context_id"].(string); cid != "" {
+			t.Fatalf("turn %d sent server context_id %q, want fresh context (no usable continuation)", i, cid)
+		}
+		if hl, ok := b["history_id_list"].([]any); ok && len(hl) > 0 {
+			t.Fatalf("turn %d sent non-empty history_id_list: %#v", i, hl)
+		}
+		if _, hasH := b["histories"]; hasH {
+			t.Fatalf("turn %d sent histories field", i)
+		}
+		input := b["input"].(map[string]any)
+		msgs := input["user_message"].(map[string]any)["messages"].([]any)
+		joined := ""
+		for _, m := range msgs {
+			joined += m.(map[string]any)["text_content"].(string)
+		}
+		if !strings.Contains(joined, "followup") || !strings.Contains(joined, "first") {
+			t.Fatalf("turn %d prompt missing full local history: %q", i, joined)
+		}
+	}
+	// 测试服务器没有下发 history 事件，干净完成轮没有可续聊的 history 引用，旧行也被清掉。
+	if list, _ := p.nativeSessions.List(ctx, convKey); len(list) != 0 {
+		t.Fatalf("sessions without history events must not keep resumable state: %+v", list)
+	}
+}

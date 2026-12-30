@@ -18,6 +18,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/many-mouth/many-mouth/internal/core/convkey"
 	"github.com/many-mouth/many-mouth/internal/core/egress"
 	"github.com/many-mouth/many-mouth/internal/core/features"
 	"github.com/many-mouth/many-mouth/internal/core/fingerprint"
@@ -153,6 +154,10 @@ func (g *Gateway) prepareAndServe(w http.ResponseWriter, r *http.Request, req *m
 		opts.publicConversationID = conversationKey
 	}
 	req.ConversationID = conversationKey
+	// 隐式会话：把网关计算会话键所用的 namespace / user 透传给后端，
+	// 后端在第 1 轮拿到助手回复后用同一材料重算「完整键」并补写会话，使第 2 轮起能续聊。
+	req.ConversationNamespace = namespace
+	req.ConversationUser = extraString(extras, "user", "safety_identifier")
 	opts.explicitSession = explicitKey
 	opts.conversationFamily = g.conversationFamily(req, r, namespace, extras)
 	req.ConversationFamily = opts.conversationFamily
@@ -298,24 +303,17 @@ func (g *Gateway) prepareAndServe(w http.ResponseWriter, r *http.Request, req *m
 		opts.responseModel = req.Model
 	}
 	opts.inputFloor = requestInputFloor(req)
-	// 计算通道标记；文本桥 transport 记为 raw，与 Python 口径一致。
+	// 计算通道标记：Trae 非 web 请求固定走原生通道（transport 为 native），web 模型走 web。
 	transport := "raw"
 	channel := "text"
-	if opts.resolved != nil {
-		if opts.resolved.Web {
-			transport, channel = "web", "web"
-		} else if g.cfg != nil && g.cfg.NativeTools && len(req.Tools) > 0 &&
-			(req.ToolChoice == nil || req.ToolChoice.Mode != "none") &&
-			opts.resolved.Channel != "remote" && opts.resolved.Channel != "work" {
-			transport, channel = "native", "v3"
-		}
+	if opts.resolved != nil && opts.resolved.Web {
+		transport, channel = "web", "web"
+	} else if providerID == "trae" {
+		transport, channel = "native", "v3"
 	}
 	opts.transport = transport
 	opts.channel = channel
 	opts.toolsUsed = len(req.Tools) > 0
-	if _, ok := prov.(provider.HistoryRenderer); ok && transport == "raw" {
-		g.applyTextHistoryBudget(req, prov, &opts)
-	}
 	doneInflight := trackInflightModel(req.RequestID, providerID, req.Model)
 	defer doneInflight()
 	g.serveChat(w, r, req, prov, providerID, auth, opts, started, requestedAccount)
@@ -402,10 +400,6 @@ func (g *Gateway) serveChat(
 	started time.Time,
 	requestedAccount string,
 ) {
-	nativeTextFallback := false
-	if nf, ok := prov.(provider.NativeFallback); ok && nf.NativeTextFallback() {
-		nativeTextFallback = true
-	}
 	basePolicy := model.PickPolicy{
 		APIKeyID:        auth.KeyID,
 		PoolID:          auth.poolForProvider(providerID),
@@ -439,10 +433,7 @@ func (g *Gateway) serveChat(
 	attempts := 0
 	detachedTries := 0
 	emptyRetries := 0
-	nativeTransientFailures := 0
-	textFallbackTried := false
 	const detachedLimit = 10
-	const nativeTransientAttemptLimit = 2
 	refreshed := map[string]bool{}
 	// 流式请求在换号重试期间提前进入 SSE 并以心跳保活，避免客户端长时间收不到数据而报错。
 	respW := w
@@ -494,71 +485,6 @@ func (g *Gateway) serveChat(
 		}
 		defer stopHeartbeat()
 	}
-	type failureSignature struct {
-		status  int
-		message string
-	}
-	var lastFailure *failureSignature
-	sameFailure := 0
-	repeatedFailure := func(err error) bool {
-		if err == nil {
-			return false
-		}
-		status := errorStatus(err)
-		if status != 0 && status != http.StatusTooManyRequests && status < http.StatusInternalServerError {
-			return false
-		}
-		sig := failureSignature{status: status, message: strings.TrimSpace(err.Error())}
-		if lastFailure != nil && *lastFailure == sig {
-			sameFailure++
-		} else {
-			lastFailure = &sig
-			sameFailure = 1
-		}
-		return sameFailure >= 2
-	}
-	isModelServiceUnavailableError := func(err error) bool {
-		if err == nil {
-			return false
-		}
-		var apiErr *model.APIError
-		if errors.As(err, &apiErr) && apiErr != nil {
-			if strings.TrimSpace(apiErr.Code) == "3003" {
-				return true
-			}
-			return strings.Contains(strings.ToLower(apiErr.Message), "model service is unavailable")
-		}
-		text := strings.ToLower(err.Error())
-		return strings.Contains(text, "code 3003") || strings.Contains(text, "model service is unavailable")
-	}
-	nativeCapable := func() bool {
-		if opts.transport == "native" {
-			return true
-		}
-		if opts.resolved != nil {
-			return false
-		}
-		return opts.toolsUsed && g.cfg != nil && g.cfg.NativeTools
-	}
-	noteNativeTransient := func(err error) {
-		if req.ForceText || !nativeTextFallback || !nativeCapable() || !isModelServiceUnavailableError(err) {
-			return
-		}
-		nativeTransientFailures++
-	}
-	triggerTextFallback := func() bool {
-		if textFallbackTried || req.ForceText || !nativeTextFallback || !nativeCapable() {
-			return false
-		}
-		if nativeTransientFailures == 0 || !isModelServiceUnavailableError(lastErr) {
-			return false
-		}
-		textFallbackTried = true
-		req.ForceText = true
-		exclude = nil
-		maxAttempts = attempts + 1
-		return true
-	}
 attemptLoop:
 	for attempts < maxAttempts {
 		attempts++
@@ -572,15 +498,9 @@ attemptLoop:
 			if lastErr == nil {
 				lastErr = err
 			}
-			if triggerTextFallback() {
-				continue attemptLoop
-			}
 			break
 		}
 		if acct == nil || acct.ID == "" {
-			if triggerTextFallback() {
-				continue attemptLoop
-			}
 			lastErr = model.NewAPIError(http.StatusServiceUnavailable, "no_account", "no active account")
 			break
 		}
@@ -597,8 +517,6 @@ attemptLoop:
 		}
 	accountLoop:
 		for {
-			// 上游会话 id 每次请求独立，文本通道与账单回查共用。
-			req.UpstreamSessionID = uuid4()
 			acctCtx := egress.WithAccount(r.Context(), providerID, acct.ID)
 			stream, err := prov.OpenChat(acctCtx, req, acct)
 			if err != nil {
@@ -616,7 +534,6 @@ attemptLoop:
 				}
 				exclude = append(exclude, acct.ID)
 				lastErr = err
-				noteNativeTransient(err)
 				if providerID == "buddy" {
 					if until, ok := buddyModelRateLimitUntil(err); ok {
 						noteModelDetachedUntil(acct.ID, req.Model, until)
@@ -642,25 +559,9 @@ attemptLoop:
 					prov.ReleaseAccount(acct.ID)
 					continue attemptLoop
 				}
-				if shouldFailoverErr(err) && repeatedFailure(err) {
-					prov.ReleaseAccount(acct.ID)
-					if !req.ForceText && isModelServiceUnavailableError(err) && (nativeTransientFailures >= nativeTransientAttemptLimit || attempts >= maxAttempts) && triggerTextFallback() {
-						continue attemptLoop
-					}
-					break attemptLoop
-				}
 				g.reportErrorFailure(prov, acct.ID, req.Model, err)
 				prov.ReleaseAccount(acct.ID)
 				if !shouldFailoverErr(err) {
-					break attemptLoop
-				}
-				if req.ForceText {
-					break attemptLoop
-				}
-				if nativeTextFallback && isModelServiceUnavailableError(err) && (nativeTransientFailures >= nativeTransientAttemptLimit || attempts >= maxAttempts) {
-					if triggerTextFallback() {
-						continue attemptLoop
-					}
 					break attemptLoop
 				}
 				continue attemptLoop
@@ -703,7 +604,6 @@ attemptLoop:
 						continue accountLoop
 					}
 				}
-				noteNativeTransient(preErr)
 				prov.ReleaseAccount(acct.ID)
 				exclude = append(exclude, acct.ID)
 				if providerID == "buddy" {
@@ -738,23 +638,8 @@ attemptLoop:
 					maxAttempts = max(maxAttempts, attempts+1)
 					continue attemptLoop
 				}
-				if shouldFailoverAPI(preErr) && repeatedFailure(preErr) {
-					if !req.ForceText && isModelServiceUnavailableError(preErr) && (nativeTransientFailures >= nativeTransientAttemptLimit || attempts >= maxAttempts) && triggerTextFallback() {
-						continue attemptLoop
-					}
-					break attemptLoop
-				}
 				g.reportAccountFailure(prov, acct.ID, req.Model, preErr)
 				if !shouldFailoverAPI(preErr) {
-					break attemptLoop
-				}
-				if req.ForceText {
-					break attemptLoop
-				}
-				if nativeTextFallback && isModelServiceUnavailableError(preErr) && (nativeTransientFailures >= nativeTransientAttemptLimit || attempts >= maxAttempts) {
-					if triggerTextFallback() {
-						continue attemptLoop
-					}
 					break attemptLoop
 				}
 				continue attemptLoop
@@ -775,8 +660,7 @@ attemptLoop:
 			}
 			// 首个载荷事件已拿到，后续不能再换号。
 			firstEv := buffered[0]
-			// preflight 可能触发 provider 延迟回退（原生流切文本桥），
-			// 需在首事件后重新读取通道提示并同步 transport/channel。
+			// preflight 后重新读取通道提示并同步 transport/channel。
 			latestHint := ""
 			if hs, ok := stream.(interface{ ChannelHint() string }); ok {
 				latestHint = hs.ChannelHint()
@@ -801,11 +685,6 @@ attemptLoop:
 			}
 			if ac, ok := stream.(interface{ AfterCompaction() bool }); ok {
 				opts.afterCompaction = ac.AfterCompaction()
-			}
-			if hint == "" && opts.transport == "native" {
-				// provider 内部已回退文本桥（未给出通道提示）
-				opts.transport = "raw"
-				opts.channel = "text"
 			}
 			stopHeartbeat()
 			g.setResponseHeaders(respW, req, providerID, acct.ID, attempts, opts)
@@ -845,6 +724,8 @@ func (g *Gateway) setResponseHeaders(w http.ResponseWriter, req *model.ChatReque
 	h.Set("X-Trae-Provider", providerID)
 	h.Set("X-Trae-Failover", boolString(attempts > 1))
 	h.Set("X-Trae-Channel", opts.channel)
+	// 隐式会话下这里的值就是网关实际使用的会话键：第 1 轮为不含助手回复的临时键，
+	// 第 2 轮起为含首条助手回复的完整键（两者不同，第 1 轮完成后后端会同时在完整键下落一份会话）。
 	h.Set("X-Trae-Conversation-Id", opts.publicConversationID)
 	h.Set("X-Trae-Session-Id", sessionHeaderID(accountID, opts))
 	h.Set("X-Trae-After-Compaction", boolString(opts.afterCompaction))
@@ -1103,52 +984,30 @@ func rewriteFingerprintSchema(node any, rewrite func(string) string) bool {
 	return changed
 }
 
-func messageFingerprintText(msg model.Message) string {
-	var parts []string
-	for _, part := range msg.Content {
-		switch part.Type {
-		case "text", "input_text", "output_text":
-			parts = append(parts, part.Text)
-		case "image_url", "image", "input_image":
-			raw, _ := json.Marshal(map[string]any{"type": part.Type, "image_url": map[string]any{"url": part.ImageURL}})
-			parts = append(parts, string(raw))
-		}
-	}
-	return strings.Join(parts, "")
-}
-
+// firstConversationTexts 返回首条用户消息与首条系统消息文本（供会话族键等仍需 system 文本的调用方使用）。
 func firstConversationTexts(req *model.ChatRequest) (string, string) {
-	firstUser, systemText := "", ""
-	for _, msg := range req.Messages {
-		role := strings.ToLower(string(msg.Role))
-		text := messageFingerprintText(msg)
-		if role == "system" && systemText == "" {
-			systemText = text
-		} else if role == "user" && firstUser == "" {
-			firstUser = text
-		}
-	}
+	firstUser, _, systemText := convkey.FirstTexts(req.Messages)
 	return firstUser, systemText
 }
 
+// conversationKey 计算本次请求的会话键：
+//   - 显式会话（X-Conversation-Id / conversation_id / session_id / prompt_cache_key）按 namespace 作用域派生，保持不变；
+//   - 隐式会话 = namespace + user + 首条用户消息 + 首条助手回复（不再包含模型名，切换模型仍可续聊）。
+//     第 1 轮请求尚无助手回复，得到的是「临时键」；第 1 轮完成后 Trae 后端会按完整材料再落一份会话，
+//     使第 2 轮起（历史已含助手回复）算出的完整键能接上同一服务端会话。
 func (g *Gateway) conversationKey(req *model.ChatRequest, r *http.Request, namespace string, extras map[string]any) (string, bool, string) {
 	if v := explicitConversationValue(req, r, extras); v != "" {
 		if scoped, external := explicitSessionKey(v, namespace); scoped != "" {
 			return scoped, true, external
 		}
 	}
-	firstUser, systemText := firstConversationTexts(req)
 	userKey := extraString(extras, "user", "safety_identifier")
-	fallbackSystem := ""
-	if firstUser == "" {
-		fallbackSystem = systemText
-	}
-	material := strings.Join([]string{
-		"trae-mouth-conversation-v1", namespace, modelKey(req.Model), userKey, firstUser, fallbackSystem,
-	}, "\x1f")
-	return uuid5(namespaceURL, material), false, ""
+	return convkey.MaterialFromMessages(namespace, userKey, req.Messages).Key(), false, ""
 }
 
+// conversationFamily 是跨模型的会话族键（用于会话分组 / 跨模型续聊列表），不包含模型名：
+// namespace + user + 首条用户消息（+ 无用户消息时退回 system 文本）。
+// 族键不含首条助手回复，这样同一对话的临时键与完整键都归入同一族。
 func (g *Gateway) conversationFamily(req *model.ChatRequest, r *http.Request, namespace string, extras map[string]any) string {
 	if v := explicitConversationValue(req, r, extras); v != "" {
 		if scoped, _ := explicitSessionKey(v, namespace); scoped != "" {
@@ -1552,10 +1411,6 @@ func (g *Gateway) streamResponse(
 				saveCancel()
 			}
 		}
-		if status == http.StatusOK && (opts.transport == "raw" || opts.transport == "text") {
-			// 原生通道由 provider 内部 billing.Before/After 结算，网关只处理文本通道。
-			g.scheduleTextBilling(req, acct.ID, rawUsage)
-		}
 		rawPrompt := 0
 		if rawUsage != nil {
 			rawPrompt = rawUsage.PromptTokens
@@ -1853,10 +1708,6 @@ func (g *Gateway) nonStreamResponse(
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(body)
-	if status == http.StatusOK && (opts.transport == "raw" || opts.transport == "text") {
-		// 原生通道由 provider 内部 billing.Before/After 结算，网关只处理文本通道。
-		g.scheduleTextBilling(req, acct.ID, rawUsage)
-	}
 	recordUsageNow(status, errorText)
 	if status == http.StatusOK && req.Provider == "xhx" && rawUsage != nil {
 		g.attachProviderRealtimeBilling(req, acct.ID, rawUsage)
@@ -1881,9 +1732,6 @@ func (g *Gateway) recordStreamUsage(
 ) {
 	if status != http.StatusOK {
 		g.metrics.ErrorsTotal.Add(1)
-	}
-	if render, ok := popRequestRender(req.RequestID); ok && render.mode == "replay" {
-		rememberHistoryRatio(render.family, render.chars, rawPromptTokens)
 	}
 	rec := usageRecord{
 		RequestID:        req.RequestID,
@@ -2056,7 +1904,7 @@ func shouldFailoverAPI(apiErr *model.APIError) bool {
 // isModelLevelFailureCode 判断是否「账号×模型」级不可用（模型不存在、套餐不支持、权益被摘除）。
 func isModelLevelFailureCode(code string) bool {
 	switch strings.TrimSpace(code) {
-	case "4023", "1005", "4031":
+	case "4023", "1005", "4031", "xhx_model_unserved":
 		return true
 	}
 	return false

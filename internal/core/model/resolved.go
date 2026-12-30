@@ -57,11 +57,3 @@ type NativeSessionInfo struct {
 	AccountID       string
 	UpdatedAt       int64
 }
-
-// SessionUsage 是文本通道会话账单回查结果。
-type SessionUsage struct {
-	InputTokens  int
-	OutputTokens int
-	CachedTokens int
-	Credits      float64
-}

@@ -352,7 +352,7 @@ func startLoops(ctx context.Context, wg *sync.WaitGroup, cfg *config.Config, db 
 					log.Printf("auto update %s: target=%s idle_seconds=%.0f", status, latest, idle)
 				}
 			} else {
-				update.CheckUpdate(ctx, runtime.Version, update.CheckOptions{Force: true})
+				update.CheckUpdate(ctx, runtime.Version, update.CheckOptions{})
 			}
 			t := time.NewTimer(delay)
 			select {

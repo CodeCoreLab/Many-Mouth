@@ -97,10 +97,7 @@ func (p *Provider) InflightStats() (active, accounts, limit int) {
 
 // New 读取 BUDDY_* 环境变量并构造 buddy Provider。
 func New(cfg *config.Config, db *store.DB) provider.Provider {
-	nativeDefault := false
-	if cfg != nil {
-		nativeDefault = cfg.NativeTools
-	}
+	nativeDefault := true
 	caps := model.ProviderCapabilities{
 		Tools:       config.EnvBool(envPrefix+"TOOLS", true),
 		Multimodal:  config.EnvBool(envPrefix+"MULTIMODAL", true),

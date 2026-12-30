@@ -35,8 +35,8 @@ func TestIDEHeadersOfficialDefaultsAndConfigurableHeaders(t *testing.T) {
 	ep := DefaultEndpoints()
 	device := account.DeviceProfile{DeviceID: "dev", MachineID: "machine", DeviceModel: "83DG", OSName: "windows"}
 	headers := IDEHeaders(ep, "tok", "uid", device, "chat_v3", "", "")
-	if headers["X-App-Version"] != "3.4.44" {
-		t.Fatalf("X-App-Version = %q, want 3.4.44", headers["X-App-Version"])
+	if headers["X-App-Version"] != "3.4.46" {
+		t.Fatalf("X-App-Version = %q, want 3.4.46", headers["X-App-Version"])
 	}
 	if headers["User-Agent"] != DesktopUA {
 		t.Fatalf("User-Agent = %q, want %q", headers["User-Agent"], DesktopUA)
@@ -349,7 +349,6 @@ func TestV5BodiesIncludeBizContext(t *testing.T) {
 		}
 	}
 	check("new", V5BuildNewBody(resolved, nil, "hi", turn, V5BodyOptions{}))
-	check("resume", V5BuildResumeBody(turn, "hi", nil, V5BodyOptions{}))
 	check("continue", V5BuildContinueBody(turn, nil, nil, false))
 }
 

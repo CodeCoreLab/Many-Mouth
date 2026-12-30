@@ -13,7 +13,7 @@ import (
 
 const (
 	configSettingKey              = "backend:xhx:config"
-	defaultOrigin                 = "https://xiaohuanxiong.com"
+	defaultOrigin                 = "https://www.xiaohuanxiong.com"
 	defaultAccountRequestsPerHour = 45
 )
 
@@ -50,6 +50,10 @@ type Config struct {
 	RendererLanguage      string `json:"renderer_language"`
 	// AccountRequestsPerHour 是单账号每小时（滚动 60 分钟）请求上限；0 表示不限制，默认保守 45。
 	AccountRequestsPerHour int `json:"account_requests_per_hour"`
+	// V1FallbackOn200114 开启后 200114 才降级到 v1 非流式旁路；默认关闭，避免在模型服务被拒时继续打 v1。
+	V1FallbackOn200114 bool `json:"v1_fallback_on_200114"`
+	// QuietDefaultsV2 标记已完成降噪默认值迁移（心跳默认关、默认 www 域名），仅做一次性迁移用。
+	QuietDefaultsV2 bool `json:"quiet_defaults_v2"`
 }
 
 func defaultConfig() Config {
@@ -64,9 +68,9 @@ func defaultConfig() Config {
 		PreferExpiring:         true,
 		MinCredits:             0,
 		CreditShare:            0,
-		DeviceHeartbeat:        true,
+		DeviceHeartbeat:        false,
 		HeartbeatInterval:      60,
-		RuntimeHeartbeat:       true,
+		RuntimeHeartbeat:       false,
 		RendererPlatform:       clientPlatform,
 		RendererClientVersion:  clientVersion,
 		RendererLanguage:       "",
@@ -78,6 +82,7 @@ func defaultConfig() Config {
 		AccountStaggerSeconds:  30,
 		AccountJitterSeconds:   90,
 		ScheduleJitterMinutes:  60,
+		QuietDefaultsV2:        true,
 	}
 	if v := strings.TrimSpace(os.Getenv("XHX_ORIGIN")); v != "" {
 		cfg.Origin = v
@@ -89,8 +94,8 @@ func normalizeConfig(cfg Config) Config {
 	def := Config{
 		Origin: defaultOrigin, RefreshDays: 3,
 		Cooldown: 60, RequestTimeout: 180, RequestRetries: 0, AutoRenew: true, MaxInflight: 1,
-		PreferExpiring: true, MinCredits: 0, CreditShare: 0, DeviceHeartbeat: true,
-		HeartbeatInterval: 60, RuntimeHeartbeat: true, CatalogRefreshHours: 24, CatalogRefreshTime: "10:00",
+		PreferExpiring: true, MinCredits: 0, CreditShare: 0, DeviceHeartbeat: false,
+		HeartbeatInterval: 60, RuntimeHeartbeat: false, CatalogRefreshHours: 24, CatalogRefreshTime: "10:00",
 		CreditRefreshTimes: "10:00",
 		TokenRefreshTimes:  "09:00,21:00", AccountStaggerSeconds: 30, AccountJitterSeconds: 90, ScheduleJitterMinutes: 60,
 		RendererPlatform: clientPlatform, RendererClientVersion: clientVersion, RendererLanguage: "",
@@ -202,6 +207,7 @@ func loadConfig(ctx context.Context, db *store.DB) Config {
 		RendererClientVersion    *string  `json:"renderer_client_version"`
 		RendererLanguage         *string  `json:"renderer_language"`
 		AccountRequestsPerHour   *int     `json:"account_requests_per_hour"`
+		V1FallbackOn200114       *bool    `json:"v1_fallback_on_200114"`
 	}
 	if json.Unmarshal([]byte(raw), &probe) == nil {
 		if probe.CatalogRefreshTime != nil {
@@ -256,7 +262,21 @@ func loadConfig(ctx context.Context, db *store.DB) Config {
 			base.AccountRequestsPerHour = *probe.AccountRequestsPerHour
 		}
 	}
+	if probe.V1FallbackOn200114 != nil {
+		base.V1FallbackOn200114 = *probe.V1FallbackOn200114
+	}
 	base.ForwardSamplingParams = stored.ForwardSamplingParams
+	if !stored.QuietDefaultsV2 {
+		// 旧版本保存的默认 true 心跳与裸域 origin 一次性迁移到降噪默认值；
+		// 迁移完成后用户在设置里显式开启的心跳或填写的 origin 原样保留。
+		base.QuietDefaultsV2 = true
+		base.DeviceHeartbeat = false
+		base.RuntimeHeartbeat = false
+		storedOrigin := strings.TrimSpace(stored.Origin)
+		if strings.TrimSpace(os.Getenv("XHX_ORIGIN")) == "" && (storedOrigin == "" || storedOrigin == "https://xiaohuanxiong.com") {
+			base.Origin = defaultOrigin
+		}
+	}
 	return normalizeConfig(base)
 }
 

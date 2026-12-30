@@ -147,7 +147,7 @@ func TestMapUsageNested(t *testing.T) {
 	}
 }
 
-func TestResolveModelAndBuildBody(t *testing.T) {
+func TestResolveModel(t *testing.T) {
 	catalog := map[string]any{
 		"groups": map[string]any{
 			"ide": map[string]any{
@@ -180,27 +180,5 @@ func TestResolveModelAndBuildBody(t *testing.T) {
 	}
 	if ResolveModel(catalog, "deepseek-v4.1-flash", false, "") != nil {
 		t.Fatal("model without channel prefix should not resolve")
-	}
-
-	messages := []model.Message{
-		{Role: model.RoleSystem, Content: []model.ContentPart{{Type: "text", Text: "sys"}}},
-		{Role: model.RoleUser, Content: []model.ContentPart{
-			{Type: "text", Text: "hi"},
-			{Type: "image_url", ImageURL: "https://example.com/a.png"},
-		}},
-	}
-	body := BuildBody(resolved, messages, "sess-1", "extra_high")
-	if body["config_name"] != "deepseek-v4.1-flash" || body["session_id"] != "sess-1" {
-		t.Fatalf("unexpected body: %+v", body)
-	}
-	if body["reasoning_effort"] != "max" {
-		t.Fatalf("reasoning_effort = %v, want max", body["reasoning_effort"])
-	}
-	converted, ok := body["messages"].([]map[string]any)
-	if !ok || len(converted) != 2 {
-		t.Fatalf("unexpected messages: %+v", body["messages"])
-	}
-	if converted[0]["role"] != "system" {
-		t.Fatalf("first message should be system: %+v", converted[0])
 	}
 }

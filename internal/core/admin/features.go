@@ -563,8 +563,7 @@ func (a *Admin) handlePlayground(w http.ResponseWriter, r *http.Request) {
 		ReasoningEffort: body.ReasoningEffort,
 	}
 	if body.Probe {
-		// 原生通道注入无参测试工具，验证工具调用链路；
-		// 探针不受 native_tools 开关影响，强制走原生通道。
+		// 原生通道注入无参测试工具，验证工具调用链路，强制走原生通道。
 		req.Tools = []model.Tool{{
 			Type: "function",
 			Function: model.ToolFunctionDefinition{

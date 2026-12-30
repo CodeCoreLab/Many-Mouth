@@ -37,6 +37,10 @@ func (a *Admin) handleUpdateToken(w http.ResponseWriter, r *http.Request, userID
 			"ok": true, "configured": update.GitHubToken() != "",
 		})
 	case http.MethodPost:
+		if a.selfUpdateDisabled() {
+			writeAdminError(w, http.StatusForbidden, a.selfUpdateDisabledMessage())
+			return
+		}
 		var body struct {
 			Token string `json:"token"`
 		}

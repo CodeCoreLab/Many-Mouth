@@ -294,7 +294,25 @@ func ExchangeAuthCode(ctx context.Context, authCode, codeVerifier string, opts E
 	if client == nil {
 		client = egress.NewHTTPClient(30 * time.Second)
 	}
-	body, status, text, err := postJSON(ctx, client, base+path, payload, map[string]string{"x-cloudide-token": ""})
+	appVersion := version
+	if appVersion == "" {
+		appVersion = config.TraeDefaultAppVersion
+	}
+	body, status, text, err := postJSON(ctx, client, base+path, payload, map[string]string{
+		"User-Agent":         config.TraeDesktopUserAgent(),
+		"Accept":             "*/*",
+		"accept-language":    "zh-CN",
+		"app-version":        appVersion,
+		"package-type":       "stable_cn",
+		"x-lgw-req-sdk-type": "3",
+		"x-lscbd-aid":        "787976",
+		"x-lscbd-platform":   "windows",
+		"sec-fetch-dest":     "empty",
+		"sec-fetch-mode":     "no-cors",
+		"sec-fetch-site":     "none",
+		"x-request-id":       security.UUID4(),
+		"x-tt-trace-id":      accountTraceID(),
+	})
 	if err != nil {
 		return nil, err
 	}

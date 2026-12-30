@@ -270,7 +270,6 @@ func V5AdaptFull(ctx context.Context, client *http.Client, cfg *config.Config, e
 		usageTotal := map[string]int{}
 		usageCtx := map[string]int{}
 		rounds := 0
-		historyRetries := 0
 		outputRetries := 0
 		currentBody := body
 		declaredNames := map[string]bool{}
@@ -380,7 +379,7 @@ func V5AdaptFull(ctx context.Context, client *http.Client, cfg *config.Config, e
 			var finishReason string
 			completed := false
 			completionStatus := ""
-			var missingHistoryIDs []string
+			missingHistory := false
 			var rejectedTools []string
 			var outputFailure map[string]any
 			var outputErrorData map[string]any
@@ -506,13 +505,7 @@ func V5AdaptFull(ctx context.Context, client *http.Client, cfg *config.Config, e
 					reasoningSeen = false
 				case "output_text_done", "context_usage", "timing_cost", "metadata", "tool_schema_snapshot", "progress_notice":
 				case "missing_history":
-					if ids, ok := data["history_ids"].([]any); ok {
-						for _, item := range ids {
-							if s, ok := item.(string); ok && s != "" {
-								missingHistoryIDs = append(missingHistoryIDs, s)
-							}
-						}
-					}
+					missingHistory = true
 				case "compaction":
 					if updates, ok := data["updates"].([]any); ok && len(updates) > 0 {
 						compactedThisTurn = true
@@ -760,41 +753,9 @@ func V5AdaptFull(ctx context.Context, client *http.Client, cfg *config.Config, e
 				failOrFallback("native v5 compaction_required")
 				return
 			}
-			if completionStatus == "history_required" || len(missingHistoryIDs) > 0 {
-				if historyRetries >= 2 {
-					failOrFallback("native v5 history retry limit reached")
-					return
-				}
-				var requestedIDs []string
-				if requested, ok := currentBody["history_id_list"].([]string); ok {
-					requestedIDs = requested
-				} else if requested, ok := currentBody["history_id_list"].([]any); ok {
-					for _, item := range requested {
-						if s, ok := item.(string); ok {
-							requestedIDs = append(requestedIDs, s)
-						}
-					}
-				}
-				historyMap := map[string]map[string]any{}
-				for _, item := range turn.Histories {
-					historyMap[strValue(item["history_id"])] = item
-				}
-				var inline []map[string]any
-				for _, id := range requestedIDs {
-					if item, ok := historyMap[id]; ok {
-						inline = append(inline, item)
-					}
-				}
-				if len(requestedIDs) == 0 || len(inline) != len(requestedIDs) {
-					failOrFallback("native v5 missing history cannot be recovered inline")
-					return
-				}
-				retryBody := copyMapShallow(currentBody)
-				retryBody["histories"] = inline
-				historyRetries++
-				currentBody = retryBody
-				retries = 0
-				continue
+			if completionStatus == "history_required" || missingHistory {
+				failOrFallback("native v5 missing history")
+				return
 			}
 			if completionStatus != "" && completionStatus != "completed" && completionStatus != "success" {
 				if completionStatus == "context_required" {

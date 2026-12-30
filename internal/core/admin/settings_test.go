@@ -17,13 +17,8 @@ func TestSettingsPatchNewWritableFields(t *testing.T) {
 	cfg := &config.Config{}
 	a := &Admin{cfg: cfg, db: db}
 	values := map[string]any{
-		"native_v5_followup_continue":   false,
-		"native_history_chars":          64000,
-		"native_history_ttl":            7200,
-		"account_rotation_idle_seconds": 900,
-		"conversation_affinity_ttl":     3600,
-		"stream_heartbeat":              20,
-		"image_history_ttl":             43200,
+		"conversation_affinity_ttl": 3600,
+		"stream_heartbeat":          20,
 	}
 	body, err := json.Marshal(map[string]any{"values": values})
 	if err != nil {
@@ -45,35 +40,20 @@ func TestSettingsPatchNewWritableFields(t *testing.T) {
 	if !resp.OK {
 		t.Fatalf("patch response not ok: %s", rec.Body.String())
 	}
-	if cfg.NativeV5FollowupContinue {
-		t.Fatalf("v5 flags not updated: %+v", cfg)
-	}
-	if cfg.NativeHistoryChars != 64000 || cfg.NativeHistoryTTL != 7200 ||
-		cfg.AccountRotationIdleSeconds != 900 || cfg.ConversationAffinityTTL != 3600 ||
-		cfg.StreamHeartbeat != 20 || cfg.ImageHistoryTTL != 43200 {
+	if cfg.ConversationAffinityTTL != 3600 || cfg.StreamHeartbeat != 20 {
 		t.Fatalf("int settings not updated: %+v", cfg)
 	}
 	for key, want := range map[string]any{
-		"native_v5_followup_continue":   false,
-		"native_history_chars":          float64(64000),
-		"native_history_ttl":            float64(7200),
-		"account_rotation_idle_seconds": float64(900),
-		"conversation_affinity_ttl":     float64(3600),
-		"stream_heartbeat":              float64(20),
-		"image_history_ttl":             float64(43200),
+		"conversation_affinity_ttl": float64(3600),
+		"stream_heartbeat":          float64(20),
 	} {
 		if got := resp.Settings[key]; got != want {
 			t.Fatalf("response settings[%s] = %#v, want %#v", key, got, want)
 		}
 	}
 	for key, want := range map[string]string{
-		"config:native_v5_followup_continue":   "false",
-		"config:native_history_chars":          "64000",
-		"config:native_history_ttl":            "7200",
-		"config:account_rotation_idle_seconds": "900",
-		"config:conversation_affinity_ttl":     "3600",
-		"config:stream_heartbeat":              "20",
-		"config:image_history_ttl":             "43200",
+		"config:conversation_affinity_ttl": "3600",
+		"config:stream_heartbeat":          "20",
 	} {
 		raw, ok, err := db.GetSetting(context.Background(), key)
 		if err != nil || !ok || raw != want {
@@ -90,12 +70,8 @@ func TestSettingsPatchClampsNewIntFields(t *testing.T) {
 		limit int
 		got   func() int
 	}{
-		{"native_history_chars", 10000000, func() int { return cfg.NativeHistoryChars }},
-		{"native_history_ttl", 30 * 86400, func() int { return cfg.NativeHistoryTTL }},
-		{"account_rotation_idle_seconds", 30 * 86400, func() int { return cfg.AccountRotationIdleSeconds }},
 		{"conversation_affinity_ttl", 30 * 86400, func() int { return cfg.ConversationAffinityTTL }},
 		{"stream_heartbeat", 3600, func() int { return cfg.StreamHeartbeat }},
-		{"image_history_ttl", 30 * 86400, func() int { return cfg.ImageHistoryTTL }},
 	}
 	for _, tc := range cases {
 		got, err := a.applySettingValue(tc.key, -5, false)
@@ -115,46 +91,56 @@ func TestSettingsPatchClampsNewIntFields(t *testing.T) {
 	}
 }
 
-func TestApplyPersistedSettingsNewFields(t *testing.T) {
+func TestApplyPersistedSettingsIgnoresFixedDefaults(t *testing.T) {
 	db := adminTestDB(t)
 	ctx := context.Background()
 	for key, value := range map[string]string{
-		"native_v5_followup_continue":   "false",
-		"native_history_chars":          "64000",
-		"native_history_ttl":            "7200",
-		"account_rotation_idle_seconds": "900",
-		"conversation_affinity_ttl":     "3600",
-		"stream_heartbeat":              "0",
-		"image_history_ttl":             "43200",
+		"native_v5_followup_continue": "false",
+		"stream_heartbeat":            "0",
+		"native_tools":                "false",
+		"strict_tool_args":            "false",
+		"refresh_device_info":         "false",
+		"text_history_ratio":          "0.5",
+		"native_history_ratio":        "0.5",
+		"native_history_chars":        "64000",
+		"image_history_ttl":           "999",
 	} {
 		if err := db.SetSetting(ctx, "config:"+key, value); err != nil {
 			t.Fatal(err)
 		}
 	}
+	// native_history_ttl 是可写持久化设置（「会话续聊时长」），启动时必须应用。
+	if err := db.SetSetting(ctx, "config:native_history_ttl", "7200"); err != nil {
+		t.Fatal(err)
+	}
 	cfg := &config.Config{
-		NativeV5FollowupContinue: true,
-		StreamHeartbeat:          30,
+		StreamHeartbeat:    30,
+		NativeTools:        true,
+		StrictToolArgs:     true,
+		RefreshDeviceInfo:  true,
+		NativeHistoryRatio: 1,
+		NativeHistoryChars: 0,
+		NativeHistoryTTL:   config.SecondsPerDay,
+		ImageHistoryTTL:    12 * 3600,
 	}
 	ApplyPersistedSettings(ctx, cfg, db)
-	if cfg.NativeV5FollowupContinue {
-		t.Fatalf("persisted v5 flags not applied: %+v", cfg)
+	if cfg.StreamHeartbeat != 0 {
+		t.Fatalf("persisted writable settings not applied: %+v", cfg)
 	}
-	if cfg.NativeHistoryChars != 64000 || cfg.NativeHistoryTTL != 7200 ||
-		cfg.AccountRotationIdleSeconds != 900 || cfg.ConversationAffinityTTL != 3600 ||
-		cfg.StreamHeartbeat != 0 || cfg.ImageHistoryTTL != 43200 {
-		t.Fatalf("persisted int settings not applied: %+v", cfg)
+	if !cfg.NativeTools || !cfg.StrictToolArgs || !cfg.RefreshDeviceInfo ||
+		cfg.NativeHistoryRatio != 1 || cfg.NativeHistoryChars != 0 ||
+		cfg.ImageHistoryTTL != 12*3600 {
+		t.Fatalf("fixed defaults overwritten by stale persisted values: %+v", cfg)
+	}
+	if cfg.NativeHistoryTTL != 7200 {
+		t.Fatalf("persisted native_history_ttl not applied: %d, want 7200", cfg.NativeHistoryTTL)
 	}
 }
 
 func TestSettingsResponseNewFieldsAndDiagnostics(t *testing.T) {
 	cfg := &config.Config{
-		NativeV5FollowupContinue:   false,
-		NativeHistoryChars:         64000,
-		NativeHistoryTTL:           7200,
-		AccountRotationIdleSeconds: 900,
-		ConversationAffinityTTL:    3600,
-		StreamHeartbeat:            20,
-		ImageHistoryTTL:            43200,
+		ConversationAffinityTTL: 3600,
+		StreamHeartbeat:         20,
 	}
 	a := &Admin{cfg: cfg}
 	t.Setenv("TRAE_CLOUD_USER_AGENT", "TraeTest/1.0")
@@ -173,25 +159,32 @@ func TestSettingsResponseNewFieldsAndDiagnostics(t *testing.T) {
 		t.Fatalf("missing settings map: %#v", resp)
 	}
 	wantFields := map[string]any{
-		"native_v5_followup_continue":   false,
-		"native_history_chars":          64000,
-		"native_history_ttl":            7200,
-		"account_rotation_idle_seconds": 900,
-		"conversation_affinity_ttl":     3600,
-		"stream_heartbeat":              20,
-		"image_history_ttl":             43200,
-		"cloud_user_agent":              "TraeTest/1.0",
-		"authorized_services":           "chat,agent",
-		"exec_review_capability":        "review-v1",
-		"legacy_token_headers":          true,
-		"activity_rust_timeout":         "15s",
-		"bridge_transport":              "aha",
-		"v5_zstd_threshold":             2048,
+		"conversation_affinity_ttl": 3600,
+		"stream_heartbeat":          20,
+		"native_tools":              true,
+		"strict_tool_args":          true,
+		"refresh_device_info":       true,
+		"cloud_user_agent":          "TraeTest/1.0",
+		"authorized_services":       "chat,agent",
+		"exec_review_capability":    "review-v1",
+		"legacy_token_headers":      true,
+		"activity_rust_timeout":     "15s",
+		"bridge_transport":          "aha",
+		"v5_zstd_threshold":         2048,
 	}
 	for key, want := range wantFields {
 		if got := settings[key]; got != want {
 			t.Fatalf("settings[%s] = %#v, want %#v", key, got, want)
 		}
+	}
+	for _, removed := range []string{"text_history_ratio", "native_history_ratio", "native_history_chars", "image_history_ttl"} {
+		if _, exists := settings[removed]; exists {
+			t.Fatalf("removed setting %s should not appear in settingsResponse", removed)
+		}
+	}
+	// account_rotation_idle_seconds 为可读写设置（Buddy / Xhx 始终使用；Trae 仅在续聊关闭时使用），需在 settingsResponse 中回显。
+	if got := settings["account_rotation_idle_seconds"]; got != 0 {
+		t.Fatalf("settings[account_rotation_idle_seconds] = %#v, want 0", got)
 	}
 	for key, want := range map[string]any{
 		"cloud_user_agent":       "TraeTest/1.0",
@@ -235,7 +228,6 @@ func TestSettingsPatchRejectsOutOfRange(t *testing.T) {
 		a.patchSettings(rec, req, "")
 		return rec
 	}
-	// 冷却时长下限统一 30s，越界返回 400 而不是静默 clamp。
 	if rec := patch(map[string]any{"account_cooldown": 10}); rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "冷却时长") {
 		t.Fatalf("account_cooldown=10 status=%d body=%s", rec.Code, rec.Body.String())
 	}
@@ -245,7 +237,6 @@ func TestSettingsPatchRejectsOutOfRange(t *testing.T) {
 	if rec := patch(map[string]any{"account_cooldown": 30}); rec.Code != http.StatusOK || cfg.AccountCooldown != 30 {
 		t.Fatalf("account_cooldown=30 status=%d body=%s cfg=%d", rec.Code, rec.Body.String(), cfg.AccountCooldown)
 	}
-	// 其他数值字段越界同样拒绝。
 	for _, tc := range []struct {
 		key   string
 		value any
@@ -258,5 +249,163 @@ func TestSettingsPatchRejectsOutOfRange(t *testing.T) {
 		if rec := patch(map[string]any{tc.key: tc.value}); rec.Code != http.StatusBadRequest {
 			t.Fatalf("PATCH %s=%v should be 400, got %d body=%s", tc.key, tc.value, rec.Code, rec.Body.String())
 		}
+	}
+	for _, key := range []string{
+		"native_tools", "strict_tool_args", "refresh_device_info", "text_history_ratio",
+		"native_history_ratio", "native_history_chars", "image_history_ttl",
+	} {
+		if rec := patch(map[string]any{key: false}); rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "settings_not_writable") {
+			t.Fatalf("fixed setting %s must not be writable: status=%d body=%s", key, rec.Code, rec.Body.String())
+		}
+	}
+	if rec := patch(map[string]any{"native_v5": false}); rec.Code != http.StatusOK || cfg.NativeV5 {
+		t.Fatalf("native_v5 should remain toggleable: status=%d cfg.NativeV5=%v", rec.Code, cfg.NativeV5)
+	}
+	if rec := patch(map[string]any{"native_continuation": true}); rec.Code != http.StatusOK || !cfg.NativeContinuation {
+		t.Fatalf("native_continuation should be toggleable: status=%d cfg.NativeContinuation=%v", rec.Code, cfg.NativeContinuation)
+	}
+	if rec := patch(map[string]any{"native_continuation": false}); rec.Code != http.StatusOK || cfg.NativeContinuation {
+		t.Fatalf("native_continuation should be toggleable back off: status=%d cfg.NativeContinuation=%v", rec.Code, cfg.NativeContinuation)
+	}
+	// account_rotation_credit_share 不直接可写：面板写的是 session_credit_share，后端经 settingsPersistMap 映射到该键。
+	for _, key := range []string{"account_rotation_credit_share"} {
+		if rec := patch(map[string]any{key: 1}); rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "settings_not_writable") {
+			t.Fatalf("mapped setting %s must not be directly writable: status=%d body=%s", key, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+// account_rotation_idle_seconds 为可写设置：Buddy / Xhx 始终按空闲换号；Trae 仅在「服务端续聊」关闭时按空闲换号。
+func TestSettingsPatchAccountRotationIdleSeconds(t *testing.T) {
+	db := adminTestDB(t)
+	cfg := &config.Config{}
+	a := &Admin{cfg: cfg, db: db}
+	patch := func(values map[string]any) *httptest.ResponseRecorder {
+		body, err := json.Marshal(map[string]any{"values": values})
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest(http.MethodPatch, "/admin/api/common/settings", bytes.NewReader(body))
+		rec := httptest.NewRecorder()
+		a.patchSettings(rec, req, "")
+		return rec
+	}
+	rec := patch(map[string]any{"account_rotation_idle_seconds": 900})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PATCH account_rotation_idle_seconds=900 status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if cfg.AccountRotationIdleSeconds != 900 {
+		t.Fatalf("cfg.AccountRotationIdleSeconds = %d, want 900", cfg.AccountRotationIdleSeconds)
+	}
+	var resp struct {
+		Changed  []string       `json:"changed"`
+		Settings map[string]any `json:"settings"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Changed) != 1 || resp.Changed[0] != "account_rotation_idle_seconds" {
+		t.Fatalf("changed = %#v, want [account_rotation_idle_seconds]", resp.Changed)
+	}
+	if got := resp.Settings["account_rotation_idle_seconds"]; got != float64(900) {
+		t.Fatalf("response settings[account_rotation_idle_seconds] = %#v, want 900", got)
+	}
+	raw, ok, err := db.GetSetting(context.Background(), "config:account_rotation_idle_seconds")
+	if err != nil || !ok || raw != "900" {
+		t.Fatalf("persisted config:account_rotation_idle_seconds = %q ok=%v err=%v, want %q", raw, ok, err, "900")
+	}
+	// GET 回显当前值，供面板回填。
+	settings := a.settingsResponse(httptest.NewRequest(http.MethodGet, "/admin/api/common/settings", nil))["settings"].(map[string]any)
+	if got := settings["account_rotation_idle_seconds"]; got != 900 {
+		t.Fatalf("GET settings[account_rotation_idle_seconds] = %#v, want 900", got)
+	}
+	// 0 表示不按空闲换号，必须允许写入。
+	if rec := patch(map[string]any{"account_rotation_idle_seconds": 0}); rec.Code != http.StatusOK || cfg.AccountRotationIdleSeconds != 0 {
+		t.Fatalf("PATCH account_rotation_idle_seconds=0 status=%d body=%s cfg=%d", rec.Code, rec.Body.String(), cfg.AccountRotationIdleSeconds)
+	}
+	// 超过 30 天上限返回 400，不再静默 clamp。
+	if rec := patch(map[string]any{"account_rotation_idle_seconds": 30*86400 + 1}); rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "账号轮换空闲时长") {
+		t.Fatalf("out-of-range account_rotation_idle_seconds status=%d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+// account_rotation_idle_seconds 与 account_rotation_credit_share 均为有效持久化设置，启动时应正常应用。
+func TestApplyPersistedSettingsRotationKeys(t *testing.T) {
+	db := adminTestDB(t)
+	ctx := context.Background()
+	for key, value := range map[string]string{"account_rotation_idle_seconds": "900", "account_rotation_credit_share": "0.5"} {
+		if err := db.SetSetting(ctx, "config:"+key, value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg := &config.Config{}
+	ApplyPersistedSettings(ctx, cfg, db)
+	if cfg.AccountRotationIdleSeconds != 900 {
+		t.Fatalf("persisted account_rotation_idle_seconds not applied: %+v", cfg)
+	}
+	if cfg.AccountRotationCreditShare != 0.5 {
+		t.Fatalf("persisted account_rotation_credit_share not applied: %+v", cfg)
+	}
+}
+
+// native_history_ttl（会话续聊时长）为可写持久化设置：PATCH 落库、GET 回显，范围 1 小时 ~ 30 天。
+func TestSettingsPatchNativeHistoryTTL(t *testing.T) {
+	db := adminTestDB(t)
+	cfg := &config.Config{NativeHistoryTTL: 2 * config.SecondsPerDay}
+	a := &Admin{cfg: cfg, db: db}
+	patch := func(values map[string]any) *httptest.ResponseRecorder {
+		body, err := json.Marshal(map[string]any{"values": values})
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest(http.MethodPatch, "/admin/api/common/settings", bytes.NewReader(body))
+		rec := httptest.NewRecorder()
+		a.patchSettings(rec, req, "")
+		return rec
+	}
+
+	rec := patch(map[string]any{"native_history_ttl": 7200})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PATCH native_history_ttl=7200 status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if cfg.NativeHistoryTTL != 7200 {
+		t.Fatalf("cfg.NativeHistoryTTL = %d, want 7200", cfg.NativeHistoryTTL)
+	}
+	var resp struct {
+		Changed  []string       `json:"changed"`
+		Settings map[string]any `json:"settings"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Changed) != 1 || resp.Changed[0] != "native_history_ttl" {
+		t.Fatalf("changed = %#v, want [native_history_ttl]", resp.Changed)
+	}
+	if got := resp.Settings["native_history_ttl"]; got != float64(7200) {
+		t.Fatalf("response settings[native_history_ttl] = %#v, want 7200", got)
+	}
+	raw, ok, err := db.GetSetting(context.Background(), "config:native_history_ttl")
+	if err != nil || !ok || raw != "7200" {
+		t.Fatalf("persisted config:native_history_ttl = %q ok=%v err=%v, want %q", raw, ok, err, "7200")
+	}
+	// GET 回显当前值，供面板回填。
+	settings := a.settingsResponse(httptest.NewRequest(http.MethodGet, "/admin/api/trae/settings", nil))["settings"].(map[string]any)
+	if got := settings["native_history_ttl"]; got != 7200 {
+		t.Fatalf("GET settings[native_history_ttl] = %#v, want 7200", got)
+	}
+
+	// 低于 1 小时或高于 30 天均返回 400，不再静默 clamp。
+	for _, tc := range []struct {
+		value int
+	}{
+		{3599},
+		{30*86400 + 1},
+	} {
+		if rec := patch(map[string]any{"native_history_ttl": tc.value}); rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "会话续聊时长") {
+			t.Fatalf("out-of-range native_history_ttl=%d status=%d body=%s", tc.value, rec.Code, rec.Body.String())
+		}
+	}
+	if cfg.NativeHistoryTTL != 7200 {
+		t.Fatalf("out-of-range patch must not be applied, cfg.NativeHistoryTTL = %d", cfg.NativeHistoryTTL)
 	}
 }

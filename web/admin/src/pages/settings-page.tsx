@@ -129,23 +129,20 @@ function readSettingsTab(): SettingsTab {
     : "system";
 }
 
-// 模型返回：哪些通道的模型出现在 /v1/models 里；r / w 只在 web 通道启用时可用
+// 模型返回：控制 /v1/models 列出哪些 Trae 前缀通道（IDE / SOLO / AGENT）的模型及合并规则
 const MODEL_RESPONSE_KEYS = [
   "models_list_ide",
   "models_list_solo",
-  "models_list_remote",
-  "models_list_work",
+  "models_list_agent",
+  "models_merge_channels",
 ] as const;
 
 const BOOLEAN_KEYS = [
-  "native_tools",
-  "strict_tool_args",
+  "native_v5",
+  "native_continuation",
   "reasoning_as_content",
   "prewarm_catalogs",
-  "native_v5",
-  "native_v5_followup_continue",
   "prefer_expiring_credits",
-  "refresh_device_info",
 ] as const;
 
 // Trae 面板里的数字输入字段：清空或非法值不提交，避免后端收到 NaN 或空串。
@@ -165,16 +162,12 @@ const TRAE_NUMERIC_KEYS = [
   "first_token_timeout",
   "min_account_credits",
   "session_credit_share",
+  "account_rotation_idle_seconds",
   "native_interval",
   "native_retries",
-  "native_history_ratio",
-  "text_history_ratio",
-  "native_history_chars",
-  "native_history_ttl",
-  "account_rotation_idle_seconds",
   "conversation_affinity_ttl",
+  "native_history_ttl",
   "stream_heartbeat",
-  "image_history_ttl",
   "billing_window_seconds",
   "billing_scan_seconds",
   "max_request_bytes",
@@ -398,9 +391,9 @@ function useBuddySettingsEditor(onSavingChange?: (saving: boolean) => void) {
       enterprise_skip_device_token: Boolean(settings.enterprise_skip_device_token),
       credit_refresh_times: settings.credit_refresh_times ?? "10:00",
       token_refresh_times: settings.token_refresh_times ?? "10:30",
-      schedule_jitter_minutes: settings.schedule_jitter_minutes ?? 60,
-      account_stagger_seconds: settings.account_stagger_seconds ?? 30,
-      account_jitter_seconds: settings.account_jitter_seconds ?? 90,
+      schedule_jitter_minutes: settings.schedule_jitter_minutes ?? 10,
+      account_stagger_seconds: settings.account_stagger_seconds ?? 10,
+      account_jitter_seconds: settings.account_jitter_seconds ?? 10,
       prefer_expiring: Boolean(settings.prefer_expiring),
       checkin_auto: Boolean(settings.checkin_auto),
       checkin_auto_time: settings.checkin_auto_time ? String(settings.checkin_auto_time) : "09:00,21:00",
@@ -911,10 +904,10 @@ const TraeSettingsPanel = memo(function TraeSettingsPanel({ tab, onSavingChange 
   }, [focusUpdate, tab, settingsQuery.isLoading]);
   const updateQuery = useQuery({
     queryKey: ["admin", "update"],
-    // 打开或刷新页面时立即检查一次；后端有最短间隔，不会打爆 GitHub 额度
-    queryFn: () => apiGet<UpdateInfo>(`/update${queryString({ fresh: 1 })}`),
+    // 每 1 小时检查一次，走后端 1 小时缓存（只有手动点「检查更新」才强制 fresh）
+    queryFn: () => apiGet<UpdateInfo>("/update"),
     refetchInterval: 3_600_000,
-    staleTime: 0,
+    staleTime: 3_600_000,
     refetchOnWindowFocus: false,
   });
   const maintenanceQuery = useQuery({
@@ -1118,7 +1111,6 @@ const TraeSettingsPanel = memo(function TraeSettingsPanel({ tab, onSavingChange 
       (MODEL_RESPONSE_KEYS as readonly string[]).includes(key) ||
       key === "stream_heartbeat_failover" ||
       key === "stream_smooth" ||
-      key === "global_ide" ||
       key === "auto_update"
     ) {
       delete timers.current[key];
@@ -1144,16 +1136,9 @@ const TraeSettingsPanel = memo(function TraeSettingsPanel({ tab, onSavingChange 
     saveMutation.mutate({ key: "auto_update_scope", value });
   }
 
-  // remote 与 work 两个通道版本码在界面上合并为一个输入框，保存时同步写入两个字段。
-  function saveWebVersionCode(value: string) {
-    field("remote_version_code")(value);
-    field("work_version_code")(value);
-  }
-
   const field = useFieldHandlers(setField);
   const saveCreditTimesStable = useStableCallback(saveCreditTimes);
   const changeAutoUpdateScopeStable = useStableCallback(changeAutoUpdateScope);
-  const saveWebVersionCodeStable = useStableCallback(saveWebVersionCode);
 
   async function changePassword(event: React.FormEvent) {
     event.preventDefault();
@@ -1181,10 +1166,14 @@ const TraeSettingsPanel = memo(function TraeSettingsPanel({ tab, onSavingChange 
 
   const updateInfo = updateQuery.data;
   const hasUpdate = Boolean(updateInfo?.available);
+  // 「服务端续聊」开关决定 Trae 粘性规则：开启时按会话续聊时长粘住账号，关闭时回退为按空闲换号。
+  // 设置尚未加载完成时按默认值（开启）处理，避免首帧把续聊时长字段误置灰。
+  const nativeContinuation = values.native_continuation !== false;
   const autoUpdateScope: AutoUpdateScope =
     values.auto_update_scope === "minor" ? "minor" : "patch";
+  const installerManaged = Boolean(updateInfo?.installer_managed);
   const autoUpdateDisabled =
-    Boolean(updateInfo?.disabled) || Boolean(updateInfo?.self_update_disabled);
+    Boolean(updateInfo?.disabled) || (!installerManaged && Boolean(updateInfo?.self_update_disabled));
   const autoUpdateOptions = useMemo(
     () =>
       AUTO_UPDATE_SCOPES.map((option) => ({
@@ -1218,7 +1207,7 @@ const TraeSettingsPanel = memo(function TraeSettingsPanel({ tab, onSavingChange 
         <>
           <SectionCard
             title="网关全局设置"
-            description="以下为网关全局设置，三端共用；保存后立即生效"
+            description="三端共用，保存后立即生效"
           >
             <div className="grid gap-3 md:grid-cols-2">
               <CommonTokenRefreshSwitches />
@@ -1234,9 +1223,17 @@ const TraeSettingsPanel = memo(function TraeSettingsPanel({ tab, onSavingChange 
                 checked={Boolean(values.stream_smooth)}
                 onChange={field("stream_smooth")}
               />
+            </div>
+          </SectionCard>
+
+          <SectionCard
+            title="换号重试"
+            description="三端共用，保存后立即生效"
+          >
+            <div className="grid gap-3 md:grid-cols-2">
               <NumberField
                 label="最多换号次数"
-                hint="单次请求失败后最多换号重试次数；默认与上限均为账号池账号数 - 1"
+                hint="失败重试换号上限，默认账号数 - 1"
                 value={values.account_failover_limit}
                 onChange={field("account_failover_limit")}
               />
@@ -1306,20 +1303,20 @@ const TraeSettingsPanel = memo(function TraeSettingsPanel({ tab, onSavingChange 
           <>
           <SectionCard
             title="上游连接"
-            description="地址保存后立即生效"
+            description="保存后立即生效"
           >
             <div className="grid gap-3 md:grid-cols-2">
               <TextField
                 label="上游地址"
-                hint="Trae API 基地址；留空使用官方默认地址；保存后立即生效"
+                hint="对话与模型接口域名，留空用官方默认"
                 value={values.model_gateway}
                 onChange={field("model_gateway")}
               />
               <TextField
-                label="Web API 地址"
-                hint="Web 通道基地址；留空使用默认；保存后立即生效"
-                value={values.web_api_base}
-                onChange={field("web_api_base")}
+                label="认证服务地址"
+                hint="登录换票与积分查询域名，留空默认 https://api.trae.cn（账号绑定域名优先）"
+                value={values.auth_host}
+                onChange={field("auth_host")}
               />
             </div>
           </SectionCard>
@@ -1330,27 +1327,15 @@ const TraeSettingsPanel = memo(function TraeSettingsPanel({ tab, onSavingChange 
             <div className="grid gap-3 md:grid-cols-2">
               <TextField
                 label="IDE 版本"
-                hint="X-Ide-Version 头；实测 3.4.30 可正常使用"
+                hint="X-Ide-Version 头；IDE / SOLO / AGENT 通用"
                 value={values.ide_version}
                 onChange={field("ide_version")}
               />
               <TextField
-                label="IDE 版本码"
-                hint="chat_v3 / 模型目录 / 上传 / 图片视频；改动后自动重拉目录"
+                label="IDE/SOLO/AGENT版本码"
+                hint="IDE / SOLO / AGENT 通道共用版本码（chat_v3 / solo_agent / 目录 / 上传）；改动后自动重拉目录"
                 value={values.ide_version_code}
                 onChange={field("ide_version_code")}
-              />
-              <TextField
-                label="Solo 版本码"
-                hint="solo_agent 文本与原生通道；默认 20261216（含 1214 与 1M 变体）"
-                value={values.solo_version_code}
-                onChange={field("solo_version_code")}
-              />
-              <TextField
-                label="Remote / Work 版本码"
-                hint="remote- 与 work- 通道共用；0 或留空表示不发送该头"
-                value={values.remote_version_code ?? values.work_version_code}
-                onChange={saveWebVersionCodeStable}
               />
             </div>
             <div className="mt-3 grid grid-cols-2 gap-3">
@@ -1372,31 +1357,15 @@ const TraeSettingsPanel = memo(function TraeSettingsPanel({ tab, onSavingChange 
               />
             </div>
             <div className="mt-3 grid gap-3 md:grid-cols-2">
-              <ToggleRow
-                label={BOOLEAN_LABELS.global_ide}
-                hint={BOOLEAN_HINTS.global_ide}
-                checked={Boolean(values.global_ide)}
-                onChange={field("global_ide")}
-              />
-              {MODEL_RESPONSE_KEYS.map((key) => {
-                const webChannel =
-                  key === "models_list_remote" || key === "models_list_work";
-                const disabled = webChannel && Boolean(values.global_ide);
-                return (
-                  <ToggleRow
-                    key={key}
-                    label={BOOLEAN_LABELS[key]}
-                    hint={
-                      disabled
-                        ? "关闭 web 通道时不返回该通道的模型"
-                        : BOOLEAN_HINTS[key]
-                    }
-                    checked={disabled ? false : Boolean(values[key])}
-                    disabled={disabled}
-                    onChange={field(key)}
-                  />
-                );
-              })}
+              {MODEL_RESPONSE_KEYS.map((key) => (
+                <ToggleRow
+                  key={key}
+                  label={BOOLEAN_LABELS[key]}
+                  hint={BOOLEAN_HINTS[key]}
+                  checked={Boolean(values[key])}
+                  onChange={field(key)}
+                />
+              ))}
             </div>
           </SectionCard>
           </>
@@ -1480,12 +1449,12 @@ const TraeSettingsPanel = memo(function TraeSettingsPanel({ tab, onSavingChange 
           {traeSub === "limits" ? (
           <SectionCard
             title="并发与限流"
-            description="Trae 账号并发、冷却、换号、积分阈值与原生通道参数"
+            description="保存后立即生效；单账号并发修改会覆盖所有账号单独的并发设置"
           >
             <div className="grid grid-cols-2 gap-3">
               <NumberField
                 label="单账号并发数"
-                hint="同一账号同时处理的请求数，超出排队；保存后会覆盖全部 Trae 账号的单独并发限制"
+                hint="同一账号同时处理的请求数，超出排队；保存会覆盖全部 Trae 账号的单独并发限制"
                 value={values.default_concurrency}
                 onChange={field("default_concurrency")}
               />
@@ -1493,7 +1462,7 @@ const TraeSettingsPanel = memo(function TraeSettingsPanel({ tab, onSavingChange 
                 label="冷却时长"
                 baseUnit="s"
                 unit="min"
-                hint="账号失败或被限流后，此时长内不接新请求（30 s ~ 24 h）"
+                hint="账号遇到 429 限流、5xx 或网络错误后暂停使用此时长（30 s ~ 24 h）"
                 value={values.account_cooldown}
                 onChange={field("account_cooldown")}
               />
@@ -1501,7 +1470,7 @@ const TraeSettingsPanel = memo(function TraeSettingsPanel({ tab, onSavingChange 
                 label="首字超时"
                 baseUnit="s"
                 unit="min"
-                hint="上游超过此时长未返回首字即判失败并换号（10 s ~ 600 s）"
+                hint="超过此时长未收到首字响应则判失败并换号（10 s ~ 600 s）"
                 value={values.first_token_timeout}
                 onChange={field("first_token_timeout")}
               />
@@ -1509,27 +1478,29 @@ const TraeSettingsPanel = memo(function TraeSettingsPanel({ tab, onSavingChange 
                 label="流式心跳间隔"
                 baseUnit="s"
                 unit="s"
-                hint="SSE 流式响应的心跳间隔，默认 15 秒（0 ~ 3600 s）"
+                hint="流式输出与换号等待时发送心跳的间隔秒数；填 0 按默认 15 秒（不会关闭）"
                 value={values.stream_heartbeat}
                 onChange={field("stream_heartbeat")}
               />
               <NumberField
                 label="最低积分阈值"
-                hint="余额低于此值的账号不接新请求；0 表示不限，未刷新过积分的账号不受限"
+                hint="余额低于此值的账号不参与选号（默认 25）；接近闸值时主动换号并压缩上下文，0 不限，未刷新过积分的账号不受限"
                 value={values.min_account_credits}
                 onChange={field("min_account_credits")}
               />
               <NumberField
                 label="单会话消耗占比（%）"
-                hint="单会话消耗达到账号余额此比例后可换号，0 表示不换"
+                hint="同一会话在该账号上累计消耗达到其余额此比例后换号，0 表示不按比例换号"
+                disabled={values.native_continuation !== false}
                 value={values.session_credit_share}
                 onChange={field("session_credit_share")}
               />
               <DurationField
-                label="账号轮换空闲时长"
+                label="会话空闲换号时长"
                 baseUnit="s"
                 unit="min"
-                hint="账号空闲超过此时长后重新参与轮换，默认 30 分钟"
+                hint="同一会话超过此时长没有新对话，下次请求改为重新选号（0 不限，默认 30 分钟）"
+                disabled={values.native_continuation !== false}
                 value={values.account_rotation_idle_seconds}
                 onChange={field("account_rotation_idle_seconds")}
               />
@@ -1537,58 +1508,34 @@ const TraeSettingsPanel = memo(function TraeSettingsPanel({ tab, onSavingChange 
                 label="会话粘性时长"
                 baseUnit="s"
                 unit="h"
-                hint="同一会话固定使用同一账号的时长，默认 24 小时"
+                disabled={nativeContinuation}
+                hint="会话与账号的绑定关系保留多久；开启「服务端续聊」时跟随续聊时长，不可单独设置"
                 value={values.conversation_affinity_ttl}
                 onChange={field("conversation_affinity_ttl")}
+              />
+              <DurationField
+                label="会话续聊时长"
+                baseUnit="s"
+                unit="h"
+                disabled={!nativeContinuation}
+                hint="服务端历史保留时长，有效期内同一会话只发新消息；关闭「服务端续聊」时不生效。默认 48 小时"
+                value={values.native_history_ttl}
+                onChange={field("native_history_ttl")}
               />
               <DurationField
                 label="原生通道最小间隔"
                 baseUnit="s"
                 unit="s"
                 integerBase={false}
-                hint="同一账号两次原生请求的最小间隔，0 表示不等待；上游限流由重试兜底"
+                hint="同一账号已有请求在跑时，新原生请求至少间隔该秒数再发；0 表示不限制（0 ~ 120 s）"
                 value={values.native_interval}
                 onChange={field("native_interval")}
               />
               <NumberField
                 label="原生通道重试次数"
-                hint="连接失败、5xx 与 4011 限流时重试次数；0 表示失败即回退文本通道"
+                hint="网络错误、5xx、断流重连及图片上传的重试次数（0 ~ 10）；4011 限流固定重试 1 次不受此项控制"
                 value={values.native_retries}
                 onChange={field("native_retries")}
-              />
-              <NumberField
-                label="原生通道历史占比"
-                hint="按模型输入上限比例裁剪历史（0.875 即 87.5%）；0 表示不主动裁剪"
-                value={values.native_history_ratio}
-                onChange={field("native_history_ratio")}
-              />
-              <NumberField
-                label="文本通道历史占比"
-                hint="同上，作用于回退的文本通道；0 表示不主动裁剪，交由上游决定"
-                value={values.text_history_ratio}
-                onChange={field("text_history_ratio")}
-              />
-              <NumberField
-                label="原生通道历史字符上限"
-                hint="原生通道历史最大字符数；0 表示按模型上下文自动计算"
-                value={values.native_history_chars}
-                onChange={field("native_history_chars")}
-              />
-              <DurationField
-                label="原生历史缓存时长"
-                baseUnit="s"
-                unit="h"
-                hint="原生历史缓存有效期，默认 24"
-                value={values.native_history_ttl}
-                onChange={field("native_history_ttl")}
-              />
-              <DurationField
-                label="图片历史保留时长"
-                baseUnit="s"
-                unit="h"
-                hint="图片历史缓存有效期，默认 12"
-                value={values.image_history_ttl}
-                onChange={field("image_history_ttl")}
               />
             </div>
           </SectionCard>
@@ -1599,8 +1546,8 @@ const TraeSettingsPanel = memo(function TraeSettingsPanel({ tab, onSavingChange 
       {tab === "system" ? (
         <>
           <SectionCard
-            title="管理员安全"
-            description="修改管理员登录密码；其他会话按现有策略继续有效"
+            title="密码重置"
+            description="修改密码后，所有的网关会话将被强制踢出"
           >
             <form onSubmit={changePassword} className="flex flex-wrap items-end gap-3">
               <div className="flex min-w-[180px] flex-1 flex-col gap-1.5">
@@ -1639,9 +1586,17 @@ const TraeSettingsPanel = memo(function TraeSettingsPanel({ tab, onSavingChange 
           <>
           <SectionCard
             title="行为开关"
-            description="保存后影响新请求；V5 原生通道默认关闭，开启后失败自动回退 V3"
+            description="保存后作用于新请求（目录预热需重启生效）"
           >
             <div className="grid gap-3 md:grid-cols-2">
+              <ToggleRow
+                label="V3上游通道"
+                hint="固定开启的基础通道；V5 关闭、建流失败或 agent- 通道时使用"
+                checked
+                onChange={() => {}}
+                disabled
+                locked
+              />
               {BOOLEAN_KEYS.map((key) => (
                 <ToggleRow
                   key={key}
@@ -1669,7 +1624,7 @@ const TraeSettingsPanel = memo(function TraeSettingsPanel({ tab, onSavingChange 
           <>
           <div id="update-card" className="scroll-mt-20">
           <SectionCard
-            title="版本更新"
+            title="网关更新"
             description={
               updateInfo?.installer_managed
                 ? "由 Many Mouth 安装程序管理更新，请在托盘菜单中检查更新"
@@ -1684,8 +1639,14 @@ const TraeSettingsPanel = memo(function TraeSettingsPanel({ tab, onSavingChange 
               <div className="flex flex-wrap items-center gap-3">
                 <label className="flex items-center gap-2 text-13 text-ink">
                   <Switch
-                    checked={Boolean(values.auto_update)}
-                    onCheckedChange={field("auto_update")}
+                    checked={!installerManaged && Boolean(values.auto_update)}
+                    onCheckedChange={(checked) => {
+                      if (installerManaged) {
+                        toast.info("使用exe部署的网关只允许使用exe程序进行更新");
+                        return;
+                      }
+                      field("auto_update")(checked);
+                    }}
                     disabled={autoUpdateDisabled}
                     aria-label="自动更新"
                   />
@@ -1742,6 +1703,7 @@ const TraeSettingsPanel = memo(function TraeSettingsPanel({ tab, onSavingChange 
                     variant="outline"
                     size="sm"
                     onClick={() => setGithubTokenOpen(true)}
+                    disabled={Boolean(updateInfo?.self_update_disabled)}
                   >
                     GitHub Token
                   </Button>
@@ -1838,7 +1800,7 @@ const TraeSettingsPanel = memo(function TraeSettingsPanel({ tab, onSavingChange 
           </SectionCard>
           </div>
           <GitHubTokenDialog
-            open={githubTokenOpen}
+            open={githubTokenOpen && !updateInfo?.self_update_disabled}
             onOpenChange={setGithubTokenOpen}
           />
           <SectionCard
@@ -2001,21 +1963,21 @@ const CommonTokenRefreshSwitches = memo(function CommonTokenRefreshSwitches() {
     {
       backend: "trae" as const,
       label: "Trae 令牌自动刷新",
-      hint: "关闭后不再自动换新令牌；同一账号同时在本地 Trae 等处登录时可关闭，避免互踢（过期后需重新导入）",
+      hint: "关闭后不自动续期；多端同登可关避免互踢（过期需重导）",
       checked: Boolean(traeSettings.token_refresh_enabled),
       loading: traeQuery.isLoading,
     },
     {
       backend: "xhx" as const,
       label: "Xhx 令牌自动刷新",
-      hint: "关闭后不再定时续期，也不在请求前或鉴权失败后自动换票；手动刷新不受影响",
+      hint: "关闭后不自动续期，手动刷新不受影响",
       checked: Boolean(xhxSettings.auto_renew),
       loading: xhxQuery.isLoading,
     },
     {
       backend: "buddy" as const,
       label: "Buddy 令牌自动刷新",
-      hint: "关闭后定时任务与自动流程不再换新令牌；手动刷新不受影响",
+      hint: "关闭后不自动续期，手动刷新不受影响",
       checked: Boolean(buddySettings.token_refresh_enabled),
       loading: buddyQuery.isLoading,
     },
@@ -2398,38 +2360,30 @@ const XhxSettingsPanel = memo(function XhxSettingsPanel({ onSavingChange }: { on
 
 const BOOLEAN_LABELS: Record<string, string> = {
   reasoning_as_content: "推理内容回退正文",
-  strict_tool_args: "严格工具参数",
-  global_ide: "关闭 web 通道",
   models_list_ide: "模型列表包含 IDE",
   models_list_solo: "模型列表包含 SOLO",
-  models_list_remote: "模型列表包含 Remote",
-  models_list_work: "模型列表包含 Work",
-  native_tools: "原生工具通道",
-  native_v5: "V5 原生通道",
-  native_v5_followup_continue: "V5 追问续用会话",
+  models_list_agent: "模型列表包含 AGENT",
+  models_merge_channels: "合并所有通道模型",
+  native_v5: "V5上游通道",
+  native_continuation: "服务端续聊",
   prewarm_catalogs: "模型目录预热",
   stream_heartbeat_failover: "间隔心跳保活",
   stream_smooth: "流式输出平滑",
   prefer_expiring_credits: "临期积分优先",
-  refresh_device_info: "续期走设备签名",
 };
 
 const BOOLEAN_HINTS: Record<string, string> = {
-  reasoning_as_content: "仅返回推理时回退为正文",
-  strict_tool_args: "按 schema 校验和修复工具参数",
-  global_ide: "开启后仅走 IDE / SOLO，remote / work 不可用；关闭后才启用 web 通道",
+  reasoning_as_content: "整轮无正文且无工具调用时，把推理内容作为正文输出",
   models_list_ide: "关闭后 /v1/models 不返回 ide- 前缀的模型；手写 ide- 仍可调用",
   models_list_solo: "开启后 /v1/models 追加 solo- 前缀的 SOLO 模型（含独占的 auto 档）",
-  models_list_remote: "开启后 /v1/models 追加 remote- 前缀的模型；关闭 web 通道时该项不可用",
-  models_list_work: "开启后 /v1/models 追加 work- 前缀的模型；关闭 web 通道时该项不可用",
-  native_tools: "工具走 /api/agent/v3 原生调用，失败自动退回文本通道",
-  native_v5: "独立开关，默认关闭；开启后工具走 V5 增量通道，失败或大上下文自动回退 V3",
-  native_v5_followup_continue: "同一会话追问时复用已有 V5 上下文，减少重复建态",
-  prewarm_catalogs: "启动时预加载模型目录，首次打开更快（下次启动生效）",
-  stream_heartbeat_failover: "仅在流式请求发生换号时生效：换号等待期间按流式心跳间隔发送 SSE 心跳保活，避免客户端长时间无数据而报错；默认开启",
-  stream_smooth: "把密集连续吐出的小分片聚簇后按实测节奏匀速下发，均匀细流直通；首字立即发出，结束或工具调用前立即排空；仅作用于流式响应；默认开启",
+  models_list_agent: "关闭后 /v1/models 不返回 agent- 前缀的模型；手写 agent- 仍可调用",
+  models_merge_channels: "共有模型合并为 trae- 前缀（固定走 IDE），独有保留 ide- / solo-；手写前缀仍可调用",
+  native_v5: "默认关闭（V5 通道不稳定）；开启后优先走 V5，建流失败回退 V3，超长直接报错；agent- 固定走 V3",
+  native_continuation: "V3/V5 续用上一轮服务端历史，只发本轮新消息；匹配不上或缺失历史时回退全量重放。关闭后同一会话改按「会话空闲换号时长」换号（旧规则）",
+  prewarm_catalogs: "启动时若模型目录缺失或过期，后台自动拉取一次（重启生效）",
+  stream_heartbeat_failover: "换号等待时发送心跳，避免客户端超时",
+  stream_smooth: "流式分片匀速下发，首字即发、结束前排空",
   prefer_expiring_credits: "新对话优先选用 7 天内有过期积分的账号",
-  refresh_device_info: "开启后续期走带设备签名的原生接口；反复失败可关闭改走旧接口",
 };
 
 const NumberField = memo(function NumberField({
@@ -2437,11 +2391,13 @@ const NumberField = memo(function NumberField({
   hint,
   value,
   onChange,
+  disabled = false,
 }: {
   label: string;
   hint?: string;
   value: unknown;
   onChange: (value: number | undefined) => void;
+  disabled?: boolean;
 }) {
   // 输入框保留原始文本：受控回填成 Number 会把「0.」变成「0」，小数点打不进去
   const [text, setText] = useState(
@@ -2481,6 +2437,7 @@ const NumberField = memo(function NumberField({
       <Input
         inputMode="decimal"
         value={text}
+        disabled={disabled}
         onChange={(event) => handle(event.target.value)}
       />
     </FormField>
@@ -2496,6 +2453,7 @@ const DurationField = memo(function DurationField({
   integerBase = true,
   value,
   onChange,
+  disabled = false,
 }: {
   label: string;
   hint?: string;
@@ -2504,6 +2462,7 @@ const DurationField = memo(function DurationField({
   integerBase?: boolean;
   value: unknown;
   onChange: (value: number | undefined) => void;
+  disabled?: boolean;
 }) {
   const displayValue =
     typeof value === "number" && Number.isFinite(value)
@@ -2513,6 +2472,7 @@ const DurationField = memo(function DurationField({
     <NumberField
       label={`${label}（${unit}）`}
       hint={hint}
+      disabled={disabled}
       value={displayValue}
       onChange={(next) => {
         if (next === undefined) {
@@ -2731,22 +2691,24 @@ const ToggleRow = memo(function ToggleRow({
   checked,
   onChange,
   disabled = false,
+  locked = false,
 }: {
   label: string;
   hint: string;
   checked: boolean;
   onChange: (checked: boolean) => void;
   disabled?: boolean;
+  locked?: boolean;
 }) {
   return (
     <div
       className={cn(
         "flex items-center justify-between gap-3 rounded-tile border border-border bg-canvas px-3 py-2.5",
-        disabled && "opacity-50",
+        disabled && !locked && "opacity-50",
       )}
     >
       <div>
-        <p className={cn("text-13", disabled ? "text-muted" : "text-ink")}>{label}</p>
+        <p className={cn("text-13", disabled && !locked ? "text-muted" : "text-ink")}>{label}</p>
         <p className="mt-0.5 text-xs text-muted">{hint}</p>
       </div>
       <Switch
@@ -2767,3 +2729,4 @@ function InfoTile({ label, value, wrap = false }: { label: string; value: React.
     </div>
   );
 }
+

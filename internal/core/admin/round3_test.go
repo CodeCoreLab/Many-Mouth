@@ -162,7 +162,7 @@ func TestAccountRefreshChecksDisabledBeforeGlobalSwitch(t *testing.T) {
 
 func TestAdminModelsProviderFilter(t *testing.T) {
 	db := adminTestDB(t)
-	cfg := &config.Config{GlobalIDE: true}
+	cfg := &config.Config{}
 	now := time.Now().Unix()
 	payload := map[string]any{
 		"groups": map[string]any{"ide": map[string]any{"models": []any{map[string]any{"config_name": "m1", "display_name": "M1"}}}},
@@ -198,7 +198,7 @@ func TestAdminModelsProviderFilter(t *testing.T) {
 
 func TestAdminModelsAggregateProviders(t *testing.T) {
 	db := adminTestDB(t)
-	cfg := &config.Config{GlobalIDE: true, MasterKey: make([]byte, 32)}
+	cfg := &config.Config{MasterKey: make([]byte, 32)}
 	now := time.Now().Unix()
 	payload := map[string]any{
 		"groups": map[string]any{"ide": map[string]any{"models": []any{map[string]any{"config_name": "trae-m", "display_name": "Trae M"}}}},

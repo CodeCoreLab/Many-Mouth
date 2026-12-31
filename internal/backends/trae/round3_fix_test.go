@@ -102,21 +102,6 @@ func TestNativeBillingWeightUsesCalibratedCoefficients(t *testing.T) {
 	}
 }
 
-func TestMergeTextHistoryBudgetNoCapFloor(t *testing.T) {
-	if got := mergeTextHistoryBudget(0, 10_000_000); got != 10_000_000 {
-		t.Fatalf("large measured budget = %d, must not be capped", got)
-	}
-	if got := mergeTextHistoryBudget(0, 100); got != 100 {
-		t.Fatalf("small measured budget = %d, must not be floored", got)
-	}
-	if got := mergeTextHistoryBudget(500_000, 100); got != 100 {
-		t.Fatalf("merged min budget = %d, want 100", got)
-	}
-	if got := mergeTextHistoryBudget(500_000, 1_000_000); got != 500_000 {
-		t.Fatalf("configured budget = %d, want 500000", got)
-	}
-}
-
 func TestLoadCatalogTopLevelFields(t *testing.T) {
 	db := newTestDB(t)
 	p := newTestProvider(t, &config.Config{}, db)
@@ -133,24 +118,30 @@ func TestLoadCatalogTopLevelFields(t *testing.T) {
 	if err != nil {
 		t.Fatalf("loadCatalog: %v", err)
 	}
-	if catalog["model_count"] != 3 {
-		t.Fatalf("model_count = %#v, want 3", catalog["model_count"])
+	if catalog["model_count"] != 2 {
+		t.Fatalf("model_count = %#v, want 2 (legacy web scope ignored)", catalog["model_count"])
 	}
-	if catalog["fetched_at"] != int64(200) {
-		t.Fatalf("fetched_at = %#v, want 200", catalog["fetched_at"])
+	if catalog["fetched_at"] != int64(100) {
+		t.Fatalf("fetched_at = %#v, want 100 (ide scope only)", catalog["fetched_at"])
+	}
+	groups, _ := catalog["groups"].(map[string]any)
+	if _, hasRemote := groups["remote"]; hasRemote {
+		t.Fatalf("remote group must be excluded: %#v", groups)
 	}
 	errs, _ := catalog["errors"].(map[string]any)
-	if errs["ide"] != "bad" || errs["remote"] != "web-bad" {
+	if errs["ide"] != "bad" || errs["remote"] != nil {
 		t.Fatalf("errors = %#v", catalog["errors"])
 	}
 }
 
 func TestRefreshCatalogRotatesAndReturnsTopLevelFields(t *testing.T) {
+	webModelHits := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body)
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case strings.Contains(r.URL.Path, "/models"):
+			webModelHits++
 			_, _ = w.Write([]byte(`{"data":{"list":[{"function":"solo_agent_remote","models":[{"config_name":"web-m1"}]}]}}`))
 		case strings.Contains(r.URL.Path, "batch_get_detail_param"):
 			_, _ = w.Write([]byte(`{"function_configs":[{"function":"chat_v3","config_info_list":[{"usage":"chat_completion","config_name":"ide-m1"}]},{"function":"solo_agent","config_info_list":[]},{"function":"builder_v3","config_info_list":[]}]}`))
@@ -161,9 +152,8 @@ func TestRefreshCatalogRotatesAndReturnsTopLevelFields(t *testing.T) {
 	defer server.Close()
 	db := newTestDB(t)
 	cfg := &config.Config{
-		ModelGateway: server.URL, WebAPIBase: server.URL, UsageAPIHost: server.URL,
-		IDEVersionCode: "20261216", SoloVersionCode: "20261216", RemoteVersionCode: "0", WorkVersionCode: "0",
-	}
+		ModelGateway: server.URL, UsageAPIHost: server.URL,
+		IDEVersionCode: "20261216"}
 	p := newTestProvider(t, cfg, db)
 	ctx := context.Background()
 	rec1 := addTestAccount(t, p, "user-1", time.Now().Unix()+3600)
@@ -179,8 +169,15 @@ func TestRefreshCatalogRotatesAndReturnsTopLevelFields(t *testing.T) {
 	if result["account_id"] != rec2.ID {
 		t.Fatalf("account_id = %v, want rotated %s", result["account_id"], rec2.ID)
 	}
-	if result["model_count"] != 3 {
-		t.Fatalf("model_count = %#v, want 3", result["model_count"])
+	if result["model_count"] != 1 {
+		t.Fatalf("model_count = %#v, want 1 (ide only)", result["model_count"])
+	}
+	if webModelHits != 0 {
+		t.Fatalf("refresh called legacy web /models endpoint %d times", webModelHits)
+	}
+	rgroups, _ := result["groups"].(map[string]any)
+	if _, hasRemote := rgroups["remote"]; hasRemote {
+		t.Fatalf("refresh must not include remote group: %#v", rgroups)
 	}
 	if _, ok := result["errors"].(map[string]any); !ok {
 		t.Fatalf("errors missing or wrong type: %#v", result["errors"])
@@ -220,7 +217,7 @@ func TestV3CreateRecordsMeasuredHistoryRatio(t *testing.T) {
 	turn := &upstream.NativeTurn{ConversationID: "conv-v3", SessionID: "conv-v3", RequestSeq: 1, Protocol: "v3"}
 	req := &model.ChatRequest{ConversationID: key, RequestID: "req-v3", Model: "ide-m"}
 	acct := &model.AccountRef{ID: "acct-1", UserID: "user-1"}
-	stream, ok := p.startNativeV3Stream(ctx, req, acct, "tok", account.DeviceProfile{DeviceID: "dev"}, key, "ide-m", turn, body, upstream.NativeCreatePath, false, nil, nil, 0, nil)
+	stream, ok := p.startNativeV3Stream(ctx, req, acct, "tok", account.DeviceProfile{DeviceID: "dev"}, key, "ide-m", turn, body, upstream.NativeCreatePath, false, nil, nil, 0, false, nil, nil)
 	if !ok || stream == nil {
 		t.Fatalf("startNativeV3Stream ok=%v stream=%v", ok, stream)
 	}
@@ -246,46 +243,41 @@ func TestV3CommitRequestRejectionFallsBack(t *testing.T) {
 	req := &model.ChatRequest{ConversationID: "conv-commit", RequestID: "req-commit", Model: "ide-m"}
 	acct := &model.AccountRef{ID: "acct-1", UserID: "user-1"}
 	fallback := &fakeEventStream{events: []model.ChatEvent{{Type: model.EventTextDelta, Text: "fallback"}}}
-	stream, ok := p.startNativeV3Stream(ctx, req, acct, "tok", account.DeviceProfile{DeviceID: "dev"}, "conv-commit", "ide-m", turn, map[string]any{}, upstream.NativeCommitPath, true, nil, nil, 0, func() (model.ChatStream, error) {
+	stream, ok := p.startNativeV3Stream(ctx, req, acct, "tok", account.DeviceProfile{DeviceID: "dev"}, "conv-commit", "ide-m", turn, map[string]any{}, upstream.NativeCommitPath, true, nil, nil, 0, false, func() (model.ChatStream, error) {
 		return fallback, nil
-	})
+	}, nil)
 	if !ok || stream != fallback {
 		t.Fatalf("commit request rejection should return text fallback: ok=%v stream=%v", ok, stream)
 	}
 }
 
-func TestTextFallbackUsesStableSessionID(t *testing.T) {
-	captured := make(chan map[string]any, 1)
+func TestOpenChatUsesNativeV3WithoutTextBridge(t *testing.T) {
+	var nativeHits, textHits atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !strings.Contains(r.URL.Path, "llm_raw_chat") {
-			w.WriteHeader(http.StatusNotFound)
+		_, _ = io.Copy(io.Discard, r.Body)
+		if strings.Contains(r.URL.Path, "llm_raw_chat") {
+			textHits.Add(1)
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = fmt.Fprint(w, "event: text_delta\ndata: {\"delta\":\"text\"}\n\nevent: done\ndata: {}\n\n")
 			return
 		}
-		var body map[string]any
-		_ = json.NewDecoder(r.Body).Decode(&body)
-		select {
-		case captured <- body:
-		default:
+		if strings.HasPrefix(r.URL.Path, "/api/agent/v3/") {
+			nativeHits.Add(1)
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = fmt.Fprint(w, "event: thought\ndata: {\"thought\":\"ok\"}\n\nevent: turn_completion\ndata: {\"finish_reason\":\"stop\"}\n\nevent: done\ndata: {}\n\n")
+			return
 		}
-		w.Header().Set("Content-Type", "text/event-stream")
-		_, _ = fmt.Fprint(w, "event: text_delta\ndata: {\"delta\":\"ok\"}\n\nevent: done\ndata: {}\n\n")
+		w.WriteHeader(http.StatusNotFound)
 	}))
 	defer server.Close()
 	db := newTestDB(t)
-	cfg := &config.Config{ModelGateway: server.URL}
-	p := newTestProvider(t, cfg, db)
+	p := newTestProvider(t, &config.Config{ModelGateway: server.URL, NativeTools: false, NativeV5: false}, db)
 	p.billing = nil
 	ctx := context.Background()
-	rec := addTestAccount(t, p, "user-text", time.Now().Unix()+3600)
-	payload := `{"groups":{"ide":{"models":[{"config_name":"m1","display_name":"M1","provider_models":["m1"],"functions":["chat_v3"],"max_context":128000}]}}}`
-	if _, err := db.Write().ExecContext(ctx,
-		"INSERT INTO model_catalog_snapshot(scope, payload, fetched_at, account_id) VALUES('ide',?,?,?)",
-		payload, time.Now().Unix(), rec.ID); err != nil {
-		t.Fatalf("insert catalog: %v", err)
-	}
+	rec := addTestAccount(t, p, "user-native-v3", time.Now().Unix()+3600)
+	insertTestCatalog(t, p, "m1")
 	req := &model.ChatRequest{
-		RequestID: "req-text", ConversationID: "conv-text", UpstreamSessionID: "upstream-session-round3",
-		Model: "ide-m1", Stream: true, Provider: "trae",
+		RequestID: "req-native-v3", ConversationID: "conv-native-v3", Model: "ide-m1", Stream: true,
 		Messages: []model.Message{{Role: model.RoleUser, Content: []model.ContentPart{{Type: "text", Text: "hi"}}}},
 	}
 	acct := &model.AccountRef{ID: rec.ID, Provider: "trae", UserID: rec.UserID}
@@ -294,51 +286,32 @@ func TestTextFallbackUsesStableSessionID(t *testing.T) {
 		t.Fatalf("OpenChat: %v", err)
 	}
 	defer stream.Close()
+	gotText := ""
 	for {
-		if _, err := stream.Next(ctx); err != nil {
-			if err == io.EOF {
-				break
-			}
-			t.Fatalf("stream.Next: %v", err)
+		ev, nerr := stream.Next(ctx)
+		if nerr != nil {
+			break
+		}
+		if ev.Type == model.EventTextDelta {
+			gotText += ev.Text
 		}
 	}
-	var body map[string]any
-	select {
-	case body = <-captured:
-	default:
-		t.Fatal("text channel request was not observed")
+	if !strings.Contains(gotText, "ok") {
+		t.Fatalf("native v3 text = %q, want ok", gotText)
 	}
-	wantSession := textSessionUUID(rec.ID, "conv-text")
-	if body["session_id"] != wantSession || body["conversation_id"] != wantSession {
-		t.Fatalf("body session = %v/%v, want stable derived %q", body["session_id"], body["conversation_id"], wantSession)
+	if nativeHits.Load() == 0 {
+		t.Fatal("native v3 endpoint was not called")
 	}
-	if req.UpstreamSessionID != wantSession {
-		t.Fatalf("req.UpstreamSessionID = %q, want %q (billing backfill must match upstream session)", req.UpstreamSessionID, wantSession)
+	if textHits.Load() != 0 {
+		t.Fatalf("llm_raw_chat must not be called: textHits=%d", textHits.Load())
 	}
 }
 
-func TestForceNativeBypassesNativeToolsGates(t *testing.T) {
-	tool := model.Tool{Type: "function", Function: model.ToolFunctionDefinition{Name: "get_current_time"}}
-	cfg := &config.Config{NativeTools: false}
-	resolved := &upstream.ResolvedModel{Channel: "ide"}
-	req := &model.ChatRequest{Model: "ide-m", Tools: []model.Tool{tool}}
-	if nativeChannelAllowed(cfg, req, resolved) {
-		t.Fatal("native channel must stay disabled when native_tools=false")
-	}
-	req.ForceNative = true
-	if !nativeChannelAllowed(cfg, req, resolved) {
-		t.Fatal("ForceNative should allow native channel even when native_tools=false")
-	}
-	req.ToolChoice = &model.ToolChoice{Mode: "none"}
-	if nativeChannelAllowed(cfg, req, resolved) {
-		t.Fatal("tool_choice=none must still disable native channel")
-	}
-
+func TestStartNativeV3AlwaysRunsWithoutNativeToolsToggle(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body)
 		w.Header().Set("Content-Type", "text/event-stream")
-		_, _ = w.Write([]byte("event: token_usage\ndata: {\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2,\"total_tokens\":12}}\n\n"))
-		_, _ = w.Write([]byte("event: done\ndata: {}\n\n"))
+		_, _ = w.Write([]byte("event: thought\ndata: {\"thought\":\"hi\"}\n\nevent: turn_completion\ndata: {\"finish_reason\":\"stop\"}\n\n"))
 	}))
 	defer server.Close()
 	db := newTestDB(t)
@@ -348,16 +321,17 @@ func TestForceNativeBypassesNativeToolsGates(t *testing.T) {
 	body := upstream.NativeCreateBody(&upstream.ResolvedModel{ConfigName: "cfg"}, p.cfg, account.DeviceProfile{DeviceID: "dev"}, "conv-force", "hi", nil, "", nil, "conv-force")
 	turn := &upstream.NativeTurn{ConversationID: "conv-force", SessionID: "conv-force", RequestSeq: 1, Protocol: "v3"}
 	acct := &model.AccountRef{ID: "acct-1", UserID: "user-1"}
-	forceReq := &model.ChatRequest{ConversationID: "conv-force", RequestID: "req-force", Model: "ide-m", ForceNative: true}
-	stream, ok := p.startNativeV3Stream(ctx, forceReq, acct, "tok", account.DeviceProfile{DeviceID: "dev"}, "conv-force", "ide-m", turn, body, upstream.NativeCreatePath, false, nil, nil, 0, nil)
+	plainReq := &model.ChatRequest{ConversationID: "conv-force", RequestID: "req-plain", Model: "ide-m"}
+	stream, ok := p.startNativeV3Stream(ctx, plainReq, acct, "tok", account.DeviceProfile{DeviceID: "dev"}, "conv-force", "ide-m", turn, body, upstream.NativeCreatePath, false, nil, nil, 0, false, nil, nil)
 	if !ok || stream == nil {
-		t.Fatalf("ForceNative should bypass NativeTools guard: ok=%v stream=%v", ok, stream)
+		t.Fatalf("V3 must run even when cfg.NativeTools=false and ForceNative=false: ok=%v", ok)
+	}
+	for {
+		if _, err := stream.Next(ctx); err != nil {
+			break
+		}
 	}
 	_ = stream.Close()
-	disabledReq := &model.ChatRequest{ConversationID: "conv-disabled", RequestID: "req-disabled", Model: "ide-m"}
-	if stream, ok := p.startNativeV3Stream(ctx, disabledReq, acct, "tok", account.DeviceProfile{DeviceID: "dev"}, "conv-disabled", "ide-m", turn, body, upstream.NativeCreatePath, false, nil, nil, 0, nil); ok || stream != nil {
-		t.Fatalf("NativeTools guard should still reject when ForceNative=false: ok=%v stream=%v", ok, stream)
-	}
 }
 
 func TestRefreshAccountTokenHonorsDisabledSwitch(t *testing.T) {

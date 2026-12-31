@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"regexp"
 	"strconv"
@@ -28,6 +29,13 @@ func normalizeToolArguments(name string, arguments any, schema any, strict bool)
 		dec := json.NewDecoder(strings.NewReader(v))
 		dec.UseNumber()
 		if err := dec.Decode(&parsed); err != nil {
+			if strict {
+				return nil, fmt.Errorf("tool %q arguments are not valid JSON", name)
+			}
+			return map[string]any{"value": v}, nil
+		}
+		var extra any
+		if err := dec.Decode(&extra); err != io.EOF {
 			if strict {
 				return nil, fmt.Errorf("tool %q arguments are not valid JSON", name)
 			}

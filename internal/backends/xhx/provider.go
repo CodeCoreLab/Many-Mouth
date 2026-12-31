@@ -74,6 +74,9 @@ type Provider struct {
 
 	billMu   sync.Mutex
 	billJobs map[string]*billJob
+
+	acctCatalogMu sync.Mutex
+	acctCatalogs  map[string]acctCatalogCacheEntry
 }
 
 // New 根据全局配置与数据库构造 xhx Provider。
@@ -91,6 +94,7 @@ func New(cfg *config.Config, db *store.DB) provider.Provider {
 		conf:  conf, id: providerID, displayName: displayName,
 		stats: map[string]*accountStat{}, renewLocks: map[string]*sync.Mutex{},
 		stopCh: make(chan struct{}), billJobs: map[string]*billJob{}, schedDone: map[string]string{},
+		acctCatalogs: map[string]acctCatalogCacheEntry{},
 	}
 	// New 与 updateConfig 共用统一构造，确保重建 client 时始终重新包装 egress transport。
 	p.api = p.buildAPIClient(conf)
@@ -230,6 +234,8 @@ func (p *Provider) updateConfig(ctx context.Context, patch map[string]any) (Conf
 			cfg.RuntimeHeartbeat = raw == true || strings.EqualFold(asStringValue(raw), "true")
 		case "forward_sampling_params":
 			cfg.ForwardSamplingParams = raw == true || strings.EqualFold(asStringValue(raw), "true")
+		case "v1_fallback_on_200114":
+			cfg.V1FallbackOn200114 = raw == true || strings.EqualFold(asStringValue(raw), "true")
 		case "renderer_platform":
 			cfg.RendererPlatform = strings.TrimSpace(asStringValue(raw))
 		case "renderer_client_version":
@@ -289,6 +295,9 @@ func (p *Provider) updateConfig(ctx context.Context, patch map[string]any) (Conf
 	p.conf = cfg
 	p.api = p.buildAPIClient(cfg)
 	p.mu.Unlock()
+	p.acctCatalogMu.Lock()
+	p.acctCatalogs = map[string]acctCatalogCacheEntry{}
+	p.acctCatalogMu.Unlock()
 	return cfg, []string{}, nil
 }
 
@@ -437,6 +446,93 @@ func (p *Provider) loadCatalogCache() {
 	p.catalog = items
 	p.catalogFetched = fetched
 	p.catalogMu.Unlock()
+}
+
+type acctCatalogCacheEntry struct {
+	models  []catalogModel
+	at      time.Time
+	retryAt time.Time
+}
+
+const (
+	accountCatalogTTL           = 10 * time.Minute
+	accountCatalogRetryInterval = time.Minute
+)
+
+// accountCatalogForChat 读取服务账号自己的模型目录（10 分钟缓存，失败 60 秒内不重试）。
+// 拉取失败或空目录时返回 nil（或该账号上次成功的目录），不拿其他账号的目录顶替。
+func (p *Provider) accountCatalogForChat(ctx context.Context, acc *Account) []catalogModel {
+	if p == nil || p.api == nil || acc == nil || strings.TrimSpace(acc.AccountID) == "" || !isOfficialHost(p.api.origin) {
+		return nil
+	}
+	key := acc.AccountID
+	now := time.Now()
+	p.acctCatalogMu.Lock()
+	if p.acctCatalogs == nil {
+		p.acctCatalogs = map[string]acctCatalogCacheEntry{}
+	}
+	ent := p.acctCatalogs[key]
+	if len(ent.models) > 0 && now.Sub(ent.at) < accountCatalogTTL {
+		models := append([]catalogModel(nil), ent.models...)
+		p.acctCatalogMu.Unlock()
+		return models
+	}
+	if now.Before(ent.retryAt) {
+		models := append([]catalogModel(nil), ent.models...)
+		p.acctCatalogMu.Unlock()
+		return models
+	}
+	p.acctCatalogMu.Unlock()
+
+	fctx := ctx
+	if fctx == nil {
+		fctx = context.Background()
+	}
+	fctx, cancel := context.WithTimeout(egress.WithAccount(fctx, providerID, acc.AccountID), 4*time.Second)
+	items, err := p.api.modelCatalog(fctx, acc.AccessToken, orgCodeHeaderValue(acc.OfficeIdentity))
+	cancel()
+
+	p.acctCatalogMu.Lock()
+	defer p.acctCatalogMu.Unlock()
+	if err != nil || len(items) == 0 {
+		ent.retryAt = now.Add(accountCatalogRetryInterval)
+		p.acctCatalogs[key] = ent
+		return append([]catalogModel(nil), ent.models...)
+	}
+	ent.models = append([]catalogModel(nil), items...)
+	ent.at = time.Now()
+	ent.retryAt = time.Time{}
+	if len(p.acctCatalogs) > 256 {
+		for k, v := range p.acctCatalogs {
+			if k != key && now.Sub(v.at) >= accountCatalogTTL {
+				delete(p.acctCatalogs, k)
+			}
+		}
+	}
+	return append([]catalogModel(nil), ent.models...)
+}
+
+// modelForAccountCatalog 按当前服务账号目录的拼写返回模型：付费号 <id>-p 与免费号 <id> 自动互换。
+func modelForAccountCatalog(requested string, models []catalogModel) (catalogModel, bool) {
+	bare := strings.TrimSpace(requested)
+	if idx := strings.LastIndex(bare, "/"); idx >= 0 {
+		bare = bare[idx+1:]
+	}
+	other := bare + "-p"
+	if strings.HasSuffix(bare, "-p") {
+		other = strings.TrimSuffix(bare, "-p")
+	}
+	for _, m := range models {
+		if m.Name == bare {
+			return m, true
+		}
+	}
+	for _, m := range models {
+		if m.Name == other {
+			return m, true
+		}
+	}
+	return catalogModel{}, false
 }
 
 func (p *Provider) cachedCatalog() ([]catalogModel, int64) {
@@ -657,18 +753,16 @@ func xhxNativeThinking(level string) string {
 	return ""
 }
 
-func (p *Provider) effectiveThinking(modelName, level string) string {
+func effectiveThinkingInCatalog(catalog []catalogModel, modelName, level string) string {
 	if level == "" {
 		return ""
 	}
-	p.catalogMu.RLock()
-	catalog := append([]catalogModel(nil), p.catalog...)
-	p.catalogMu.RUnlock()
 	if len(catalog) == 0 {
 		return level
 	}
+	bare := strings.TrimSuffix(modelName, "-p")
 	for _, item := range catalog {
-		if item.Name != modelName {
+		if item.Name != modelName && strings.TrimSuffix(item.Name, "-p") != bare {
 			continue
 		}
 		if item.Thinking == nil {
@@ -683,6 +777,16 @@ func (p *Provider) effectiveThinking(modelName, level string) string {
 		return level
 	}
 	return ""
+}
+
+func (p *Provider) effectiveThinking(modelName, level string) string {
+	if level == "" {
+		return ""
+	}
+	p.catalogMu.RLock()
+	catalog := append([]catalogModel(nil), p.catalog...)
+	p.catalogMu.RUnlock()
+	return effectiveThinkingInCatalog(catalog, modelName, level)
 }
 
 // ---- 选号 / 释放 / 失败上报 ----
@@ -1380,9 +1484,7 @@ func (p *Provider) renewAccountInner(ctx context.Context, accountID string, allo
 	if fresh.CanRefresh() {
 		tokens, err := p.api.refreshAccount(ctx, fresh.AccessToken, fresh.RefreshToken)
 		if err != nil {
-			if isAuthError(err) {
-				p.disableUnrenewableAccount(ctx, accountID, "令牌续期被拒，已自动停用")
-			}
+			// 单次 refresh 401/鉴权拒绝不直接永停账号：交给上层做短时冷却/换号，续期成功或重登后自动恢复。
 			return nil, err
 		}
 		fresh.AccessToken = tokens.AccessToken
@@ -1457,15 +1559,12 @@ func (p *Provider) renewAccountInner(ctx context.Context, accountID string, allo
 	return nil, errors.New("没有 refresh_token，只能重新登录")
 }
 
-// recheckIAMAccount 对 IAM 账号用 user_info 探针确认登录态；只有明确鉴权失败才停用，网络类错误不误停。
+// recheckIAMAccount 对 IAM 账号用 user_info 探针确认登录态；探针失败只表示本次不可用，不直接永停账号。
 func (p *Provider) recheckIAMAccount(ctx context.Context, acc *Account) bool {
 	if acc == nil || !acc.IsIAM() || strings.TrimSpace(acc.AccessToken) == "" {
 		return false
 	}
 	if _, err := p.api.userInfo(ctx, acc.AccessToken); err != nil {
-		if isAuthError(err) {
-			p.disableUnrenewableAccount(ctx, acc.AccountID, "IAM 登录态复检被拒，已自动停用")
-		}
 		return false
 	}
 	return true
@@ -2242,13 +2341,8 @@ func (p *Provider) scheduleNewAccount(accountID string) {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cancel()
+		// 只领一次桌面登录奖励；不再模拟 app-android 头自动领 mobile_login 新人奖励。
 		_, _ = p.claimMissingRewards(ctx, accountID, false)
-		select {
-		case <-time.After(time.Duration(45+rand.Intn(31)) * time.Second):
-		case <-p.stopCh:
-			return
-		}
-		_, _ = p.claimMissingRewards(ctx, accountID, true)
 		// 新增账号抖动后确保刷新一次积分并写入统一快照（即使奖励为空也建立基线）。
 		if acc, err := p.store.getAccount(ctx, accountID); err == nil && acc != nil {
 			_, _ = p.refreshPointsFor(ctx, acc)

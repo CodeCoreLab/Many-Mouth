@@ -319,45 +319,20 @@ func insertUsageEventRow(t *testing.T, db *store.DB, requestID string, prompt in
 }
 
 func TestCloseStopsBackgroundBillingAndKeyUsage(t *testing.T) {
-	oldSleep := billingSleep
 	oldTimeout := attachBillingRetryTimeout
 	oldInterval := attachBillingRetryInterval
 	t.Cleanup(func() {
-		billingSleep = oldSleep
 		attachBillingRetryTimeout = oldTimeout
 		attachBillingRetryInterval = oldInterval
 	})
 
 	cfg := testConfig()
-	cfg.BillingWindowSeconds = 60
-	cfg.BillingScanSeconds = 1
 	db := newTestDB(t)
 	insertUsageTestKey(t, db, "k_close", "sk-close", 0, 0)
 	g := New(cfg, db, nil, nil)
 	attachBillingRetryTimeout = 5 * time.Second
 	attachBillingRetryInterval = 50 * time.Millisecond
 
-	var mu sync.Mutex
-	sleepCalls := 0
-	entered := make(chan struct{}, 4)
-	billingSleep = func(ctx context.Context, _ time.Duration) bool {
-		mu.Lock()
-		sleepCalls++
-		mu.Unlock()
-		select {
-		case entered <- struct{}{}:
-		default:
-		}
-		<-ctx.Done()
-		return false
-	}
-
-	g.scheduleBilling(nil, "token", "sess", "req_sched_close", 10, 0, "a1", "ide-x")
-	select {
-	case <-entered:
-	case <-time.After(2 * time.Second):
-		t.Fatal("scheduleBilling did not start")
-	}
 	g.attachBilling(context.Background(), "req_retry_close", 1, 2.0, false)
 	g.attachRetryMu.Lock()
 	_, retryPending := g.attachRetrying["req_retry_close"]
@@ -394,17 +369,9 @@ func TestCloseStopsBackgroundBillingAndKeyUsage(t *testing.T) {
 		t.Fatalf("retry map not cleaned after Close: %d", remainingRetries)
 	}
 
-	// Close 后的调用不应再启动后台任务或访问 DB。
-	g.scheduleBilling(nil, "token", "sess", "req_sched_after", 10, 0, "a1", "ide-x")
 	g.attachBilling(context.Background(), "req_retry_after", 1, 2.0, false)
 	g.recordKeyUsage("k_close")
 	time.Sleep(120 * time.Millisecond)
-	mu.Lock()
-	callsAfter := sleepCalls
-	mu.Unlock()
-	if callsAfter != 1 {
-		t.Fatalf("scheduleBilling ran after Close: sleep calls=%d", callsAfter)
-	}
 	g.attachRetryMu.Lock()
 	afterRetries := len(g.attachRetrying)
 	g.attachRetryMu.Unlock()
@@ -433,7 +400,6 @@ func TestAttachBillingAfterCloseDoesNotTouchDB(t *testing.T) {
 	g.attachBilling(context.Background(), "req_attach_closed", 4, 2.5, false)
 	g.attachBilling(context.Background(), "req_attach_missing", 4, 2.5, false)
 	g.recordKeyUsage("k_attach_closed")
-	g.scheduleBilling(nil, "token", "sess", "req_attach_sched", 10, 0, "a1", "ide-x")
 	time.Sleep(100 * time.Millisecond)
 
 	row, err := queryRowMap(db.Read(), "SELECT cached_tokens, credits FROM usage_events WHERE request_id = 'req_attach_closed'")

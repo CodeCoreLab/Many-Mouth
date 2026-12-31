@@ -468,6 +468,23 @@ func (a *AutoCheckin) poolEnabledMap(ctx context.Context) map[string]bool {
 	return out
 }
 
+// autoCheckinEligible 判断账号是否参与自动签到。
+//
+// 积分用尽的账号由 MarkCreditsExhaustedIfZero / MarkFailure 标为 status=disabled 且带
+// cooldown_until（到期自动恢复，默认 7 天；余额刷新大于 500 时也会提前解除），面板上显示为「用尽·仅签到」，因此仍要自动签到；
+// 手动停用（disabled 且无 cooldown_until）、待重登、已失效的账号不签到。
+func autoCheckinEligible(status string, cooldownUntil int64) bool {
+	switch status {
+	case account.StatusActive, account.StatusCooldown:
+		return true
+	case account.StatusDisabled:
+		return cooldownUntil > 0
+	default:
+		// relogin_required / invalid / 未知状态一律跳过。
+		return false
+	}
+}
+
 func (a *AutoCheckin) splitAccounts(ctx context.Context) (included, excluded []account.AccountRecord) {
 	poolMap := a.poolEnabledMap(ctx)
 	ungrouped := true
@@ -476,7 +493,7 @@ func (a *AutoCheckin) splitAccounts(ctx context.Context) (included, excluded []a
 	}
 	records, _ := a.Service.Accounts.List(ctx)
 	for _, rec := range records {
-		if rec.Status != account.StatusActive {
+		if !autoCheckinEligible(rec.Status, rec.CooldownUntil) {
 			continue
 		}
 		allowed := ungrouped

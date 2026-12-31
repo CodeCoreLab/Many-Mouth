@@ -36,16 +36,6 @@ type TokenRefresher interface {
 	ForceRefreshToken(ctx context.Context, accountID string, force bool) (ok bool, err error)
 }
 
-// NativeFallback 是可选能力：声明支持“原生通道失败后回退文本桥”。
-type NativeFallback interface {
-	NativeTextFallback() bool
-}
-
-// HistoryRenderer 是可选能力：按后端消息渲染口径估算历史字符数（文本通道预算）。
-type HistoryRenderer interface {
-	RenderHistoryChars(messages []model.Message, toolChoice string, parallel *bool, maxToolResultChars int) int
-}
-
 // MediaProvider 是可选能力：图片/视频生成与媒体任务管理。
 type MediaProvider interface {
 	ValidateImage(size string, watermark bool, refCount int) (normalizedSize string, apiErr *model.APIError)
@@ -75,12 +65,4 @@ type SessionProvider interface {
 	StopSession(ctx context.Context, conversationKey, branchID, action string) ([]map[string]any, error)
 	// CompactSession 压缩指定会话的历史，返回含 branch_id/context_id/history_ids/updated/after_compaction 的结果。
 	CompactSession(ctx context.Context, conversationKey, branchID, prompt string) (map[string]any, error)
-}
-
-// TextBillingProvider 是可选能力：文本通道会话账单回查。
-type TextBillingProvider interface {
-	// SessionUsage 查询上游会话用量与积分；ok=false 表示暂未取到。
-	SessionUsage(ctx context.Context, token, sessionID string) (model.SessionUsage, bool)
-	// AccountToken 取出账号访问令牌（账单查询用）。
-	AccountToken(ctx context.Context, accountID string) (string, error)
 }

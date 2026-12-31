@@ -115,7 +115,7 @@ func TestV5AdaptEncryptedHistoryPassthrough(t *testing.T) {
 	if _, ok := stored["messages"]; ok {
 		t.Fatalf("plaintext messages mixed into encrypted history: %#v", stored)
 	}
-	next := V5BuildResumeBody(turn, "hi", nil, V5BodyOptions{Histories: turn.Histories})
+	next := V5BuildNewBody(&ResolvedModel{ConfigName: "cfg", ModelName: "m"}, nil, "hi", turn, V5BodyOptions{Histories: turn.Histories})
 	histories, ok := next["histories"].([]map[string]any)
 	if !ok || len(histories) != 1 || histories[0]["encrypted_content"] != "ENC" {
 		t.Fatalf("next histories = %#v", next["histories"])

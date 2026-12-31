@@ -3,7 +3,6 @@ package gateway
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -228,34 +227,5 @@ func TestAnthropicUsageMetadataDoesNotSetFirstToken(t *testing.T) {
 	sentElapsed := sentAt.Sub(t0).Milliseconds()
 	if sentElapsed > 0 && got < sentElapsed-100 {
 		t.Fatalf("first_token_ms=%d polluted by usage metadata (sentElapsed=%d)", got, sentElapsed)
-	}
-}
-
-func TestHistoryRatiosCachePrunedAndCapped(t *testing.T) {
-	historyRatios.Lock()
-	historyRatios.items = map[string]historyRatioEntry{}
-	historyRatios.Unlock()
-
-	historyRatios.Lock()
-	historyRatios.items["expired"] = historyRatioEntry{ratio: 2, updated: time.Now().Add(-2 * historyRatioTTL)}
-	historyRatios.Unlock()
-	if ratio, source := historyRatioFor("expired"); ratio != historyRatioDefault || source != "default" {
-		t.Fatalf("expired ratio = %v/%s, want default", ratio, source)
-	}
-	historyRatios.Lock()
-	_, exists := historyRatios.items["expired"]
-	historyRatios.Unlock()
-	if exists {
-		t.Fatal("expired ratio entry should be deleted on read")
-	}
-
-	for i := 0; i < maxHistoryRatios+20; i++ {
-		rememberHistoryRatio(fmt.Sprintf("key-%d", i), 100, 10)
-	}
-	historyRatios.Lock()
-	count := len(historyRatios.items)
-	historyRatios.Unlock()
-	if count > maxHistoryRatios {
-		t.Fatalf("history ratio cache size = %d, want <= %d", count, maxHistoryRatios)
 	}
 }

@@ -294,14 +294,6 @@ func TestResolveModelPrefersMaxAcrossMatchingEntries(t *testing.T) {
 	}
 }
 
-func TestWebHeadersUsesConfiguredWebOrigin(t *testing.T) {
-	cfg := &config.Config{TraeWebOrigin: "https://custom.example"}
-	headers := WebHeaders(cfg, Endpoints{}, "tok", "user", "remote")
-	if headers["Origin"] != "https://custom.example" || headers["Referer"] != "https://custom.example/" {
-		t.Fatalf("origin headers = %q/%q", headers["Origin"], headers["Referer"])
-	}
-}
-
 func TestNormalizeToolArgumentsPreservesBigIntegerText(t *testing.T) {
 	schema := map[string]any{
 		"type": "object",

@@ -595,6 +595,11 @@ func (p *Provider) RefreshAccountCredits(ctx context.Context, accountID string) 
 	if err != nil {
 		return nil, err
 	}
+	// 积分刷新后按余额同步账号状态：0 积分立刻进入「用尽·仅签到」停用（与 4008 同一冷却，默认 7 天），
+	// 停用模型请求但继续自动签到；只有刷新余额大于 500 才自动解除。
+	if balance != nil {
+		_ = p.accounts.MarkCreditsExhaustedIfZero(ctx, accountID, *balance, int64(p.cfg.CreditExhaustedCooldownFor(providerID)))
+	}
 	plan := account.ExtractPlan(res.Raw, rec.Plan)
 	if plan != "" && plan != rec.Plan {
 		_ = p.accounts.UpdateProfile(ctx, accountID, "", "", plan)
@@ -610,7 +615,7 @@ func (p *Provider) RefreshAccountCredits(ctx context.Context, accountID string) 
 	return result, nil
 }
 
-// TestAccount 测试账号可用性（Web 模型列表 + IDE 配置）。
+// TestAccount 测试账号可用性（原生 IDE/SOLO 配置）。
 func (p *Provider) TestAccount(ctx context.Context, accountID string) (map[string]any, error) {
 	rec, err := p.accounts.Get(ctx, accountID)
 	if err != nil || rec == nil {
@@ -625,19 +630,14 @@ func (p *Provider) TestAccount(ctx context.Context, accountID string) (map[strin
 		d := p.buildDevice(rec.UserID)
 		device = &d
 	}
-	webNames, webErr := upstream.WebModelNames(ctx, p.client, p.cfg, p.endpoints, secrets.Token, rec.UserID)
 	detail, ideErr := upstream.IDEDetailParam(ctx, p.client, p.endpoints, secrets.Token, rec.UserID, *device, "chat_v3")
-	web := map[string]any{"ok": webErr == nil, "models": webNames}
-	if webErr != nil {
-		web["error"] = webErr.Error()
-	}
 	ide := map[string]any{"ok": ideErr == nil}
 	if ideErr != nil {
 		ide["error"] = ideErr.Error()
 	} else {
 		ide["configs"] = parseIDEDetailConfigs(detail)
 	}
-	return map[string]any{"ok": webErr == nil || ideErr == nil, "web": web, "ide": ide}, nil
+	return map[string]any{"ok": ideErr == nil, "ide": ide}, nil
 }
 
 func parseIDEDetailConfigs(raw json.RawMessage) []map[string]any {
@@ -762,26 +762,24 @@ func (p *Provider) catalogRefreshForAccount(ctx context.Context, rec *account.Ac
 		device = &d
 	}
 	payload := upstream.FetchCatalog(ctx, p.endpoints, secrets.Token, rec.UserID, *device, upstream.CatalogFetchOptions{
-		IncludeWeb: true, IncludeIDE: true, Client: p.client, Config: p.cfg,
+		IncludeIDE: true, Client: p.client, Config: p.cfg,
 	})
 	if p.catalogCache != nil {
-		groups, _ := payload["groups"].(map[string]any)
-		idePayload := map[string]any{"groups": map[string]any{}, "fetched_at": payload["fetched_at"], "model_count": 0}
-		webPayload := map[string]any{"groups": map[string]any{}, "fetched_at": payload["fetched_at"], "model_count": 0}
-		ideGroups := idePayload["groups"].(map[string]any)
-		webGroups := webPayload["groups"].(map[string]any)
-		for key, group := range groups {
-			if key == "remote" || key == "work" {
-				webGroups[key] = group
-			} else {
+		ideGroups := map[string]any{}
+		modelCount := 0
+		for key, group := range payload["groups"].(map[string]any) {
+			if key != "remote" && key != "work" {
 				ideGroups[key] = group
+				if gm, ok := group.(map[string]any); ok {
+					modelCount += intValue(gm["model_count"])
+				}
 			}
 		}
 		if len(ideGroups) > 0 {
-			p.catalogCache.Put(ctx, upstream.IDEScope, idePayload, rec.ID)
-		}
-		if len(webGroups) > 0 {
-			p.catalogCache.Put(ctx, upstream.WebScope, webPayload, rec.ID)
+			p.catalogCache.Put(ctx, upstream.IDEScope, map[string]any{
+				"groups": ideGroups, "fetched_at": payload["fetched_at"], "model_count": modelCount,
+				"version_codes": p.catalogVersionCodes(), "errors": normalizeCatalogErrors(payload["errors"]),
+			}, rec.ID)
 		}
 	}
 	return payload, nil
@@ -818,8 +816,7 @@ func (p *Provider) RefreshCatalogForAccount(ctx context.Context, accountID strin
 		return nil, errors.New("account store unavailable")
 	}
 	needIDE := force || p.catalogCache == nil || !p.catalogCache.Fresh(upstream.IDEScope) || !p.catalogVersionMatches(upstream.IDEScope)
-	needWeb := force || p.catalogCache == nil || !p.catalogCache.Fresh(upstream.WebScope) || !p.catalogVersionMatches(upstream.WebScope)
-	if !needIDE && !needWeb {
+	if !needIDE {
 		merged, err := p.loadCatalog(ctx)
 		if err != nil {
 			return nil, err
@@ -865,21 +862,12 @@ func (p *Provider) RefreshCatalogForAccount(ctx context.Context, accountID strin
 		device = &d
 	}
 	payload := upstream.FetchCatalog(ctx, p.endpoints, secrets.Token, rec.UserID, *device, upstream.CatalogFetchOptions{
-		IncludeWeb: needWeb, IncludeIDE: needIDE, Client: p.client, Config: p.cfg,
+		IncludeIDE: needIDE, Client: p.client, Config: p.cfg,
 	})
-	if needIDE {
-		// get_mode_info 是官方模型/目录侧的实际调用；失败不影响目录刷新。
-		modeCtx, modeCancel := context.WithTimeout(ctx, 15*time.Second)
-		_ = upstream.GetModeInfo(modeCtx, p.client, p.activityOptions(), secrets.Token, device, map[string]any{"function": "chat_v3"})
-		modeCancel()
-	}
 	groups, _ := payload["groups"].(map[string]any)
 	ideGroups := map[string]any{}
-	webGroups := map[string]any{}
 	for key, group := range groups {
-		if key == "remote" || key == "work" {
-			webGroups[key] = group
-		} else {
+		if key != "remote" && key != "work" {
 			ideGroups[key] = group
 		}
 	}
@@ -894,21 +882,11 @@ func (p *Provider) RefreshCatalogForAccount(ctx context.Context, accountID strin
 	}
 	errorsMap := normalizeCatalogErrors(payload["errors"])
 	fetchedAt := payload["fetched_at"]
-	if p.catalogCache != nil {
-		if needIDE && len(ideGroups) > 0 {
-			p.catalogCache.Put(ctx, upstream.IDEScope, map[string]any{
-				"groups": ideGroups, "errors": errorsMap, "fetched_at": fetchedAt,
-				"version_codes": p.catalogVersionCodes(),
-				"model_count":   countModels(ideGroups),
-			}, rec.ID)
-		}
-		if needWeb && len(webGroups) > 0 {
-			p.catalogCache.Put(ctx, upstream.WebScope, map[string]any{
-				"groups": webGroups, "errors": errorsMap, "fetched_at": fetchedAt,
-				"version_codes": p.catalogVersionCodes(),
-				"model_count":   countModels(webGroups),
-			}, rec.ID)
-		}
+	if p.catalogCache != nil && needIDE && len(ideGroups) > 0 {
+		p.catalogCache.Put(ctx, upstream.IDEScope, map[string]any{
+			"groups": ideGroups, "errors": errorsMap, "fetched_at": fetchedAt,
+			"version_codes": p.catalogVersionCodes(), "model_count": countModels(ideGroups),
+		}, rec.ID)
 	}
 	merged, err := p.loadCatalog(ctx)
 	if err != nil {
@@ -935,12 +913,7 @@ func (p *Provider) catalogVersionCodes() map[string]any {
 	if cfg == nil {
 		return map[string]any{}
 	}
-	return map[string]any{
-		"ide_version_code":    cfg.IDEVersionCode,
-		"solo_version_code":   cfg.SoloVersionCode,
-		"remote_version_code": cfg.RemoteVersionCode,
-		"work_version_code":   cfg.WorkVersionCode,
-	}
+	return map[string]any{"ide_version_code": cfg.IDEVersionCode, "visibility_filter": "v1"}
 }
 
 func (p *Provider) catalogVersionMatches(scope string) bool {

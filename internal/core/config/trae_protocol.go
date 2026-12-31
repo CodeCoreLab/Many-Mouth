@@ -1,6 +1,8 @@
 package config
 
 import (
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -11,15 +13,12 @@ import (
 // Trae 客户端协议默认值（版本、请求头与设备字段对齐官方客户端）。
 // 升级 Trae 客户端或上游协议时，优先只改这一份 profile。
 const (
-	// 2026-12-26 动态观测（Trae CN 3.4.44）：模型/对话通道版本码 20261222，补全/RTC 等 20260212。
-	TraeDefaultAppVersion            = "3.4.44"
-	TraeDefaultIDEVersion            = "3.4.44"
-	TraeDefaultIDEVersionCode        = "20261222"
-	TraeDefaultSoloVersionCode       = "20261222"
+	// 2026-12-29 动态观测（Trae CN 3.4.46）：模型/对话通道版本码 20261224，补全/RTC/get_detail_param 等 20260212。
+	TraeDefaultAppVersion            = "3.4.46"
+	TraeDefaultIDEVersion            = "3.4.46"
+	TraeDefaultIDEVersionCode        = "20261224"
 	TraeDefaultCompletionVersionCode = "20260212"
-	TraeDefaultTronBuildVersion      = "2.3.124243"
-	TraeDefaultRemoteVersionCode     = "0"
-	TraeDefaultWorkVersionCode       = "0"
+	TraeDefaultTronBuildVersion      = "2.3.127174"
 	TraeDefaultClientID              = "ono9krqynydwx5"
 	TraeDefaultAppID                 = "6eefa01c-1036-4c7e-9ca5-d891f63bfcd8"
 	TraeDefaultDesktopUA             = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) TraeCN/1.107.1 Chrome/142.0.7444.235 Electron/39.2.7 Safari/537.36"
@@ -28,12 +27,13 @@ const (
 	TraeDefaultCheckinDeviceBrand    = "LENOVO 82WM"
 	TraeDefaultAuthHost              = "https://api.trae.cn"
 	TraeDefaultModelGateway          = "https://trae-api-cn.mchost.guru"
-	TraeDefaultWebAPIBase            = "https://trae-api-cn.mchost.guru/api/remote/v1"
 	// 官方统一使用 bootConfig.agent.domain；本机日志观测为 trae-api-cn.mchost.guru。
 	// api5-normal.mchost.guru 只是 TTNet final_domain，保留为旧域名回退。
 	TraeDefaultUsageAPIHost = "https://trae-api-cn.mchost.guru"
 	TraeLegacyUsageAPIHost  = "https://api5-normal.mchost.guru"
 	TraeDefaultWebOrigin    = "https://solo.trae.cn"
+	// TraeNeptuneValue 是官方客户端固定风控头 x-neptune 的值（3.4.46 抓包恒为该常量）。
+	TraeNeptuneValue = "-11|50:51:59:00:09"
 	// TraeBootConfigMasticateKey 是官方 boot-config 中 masticate 主密钥的键名。
 	TraeBootConfigMasticateKey = "mics_sj3gy"
 	// TraeNativeMasterKeyHex 是原生通道 masticate 请求体加密主密钥兜底值。
@@ -270,6 +270,45 @@ func TraeBootConfigValue(key string) string {
 	return ""
 }
 
+// DecodeNativeMasterKey 解析 32 字节原生主密钥：支持 64 位 hex（可带 hex: 前缀）、base64（可带 base64: 前缀）或原始 32 字节字符串。
+func DecodeNativeMasterKey(raw string) ([]byte, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, false
+	}
+	lower := strings.ToLower(raw)
+	if strings.HasPrefix(lower, "hex:") {
+		raw = strings.TrimSpace(raw[4:])
+		if key, err := hex.DecodeString(raw); err == nil && len(key) == 32 {
+			return key, true
+		}
+		return nil, false
+	}
+	if strings.HasPrefix(lower, "base64:") {
+		raw = strings.TrimSpace(raw[7:])
+	}
+	if len(raw) == 64 {
+		if key, err := hex.DecodeString(raw); err == nil && len(key) == 32 {
+			return key, true
+		}
+	}
+	for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding} {
+		if key, err := enc.DecodeString(raw); err == nil && len(key) == 32 {
+			return key, true
+		}
+	}
+	if len(raw) == 32 {
+		return []byte(raw), true
+	}
+	return nil, false
+}
+
+// ValidNativeMasterKey 判断字符串是否能解析为合法的 32 字节主密钥。
+func ValidNativeMasterKey(raw string) bool {
+	_, ok := DecodeNativeMasterKey(raw)
+	return ok
+}
+
 // TraeCloudUserAgent 返回官方云端通道 User-Agent（TraeClient/TTNet），支持环境变量覆盖。
 func TraeCloudUserAgent() string {
 	if v := strings.TrimSpace(os.Getenv("TRAE_CLOUD_USER_AGENT")); v != "" {
@@ -326,17 +365,13 @@ type TraeProfile struct {
 	NativeAppVersion      string
 	IDEVersion            string
 	IDEVersionCode        string
-	SoloVersionCode       string
 	CompletionVersionCode string
-	RemoteVersionCode     string
-	WorkVersionCode       string
 	ClientID              string
 	AppID                 string
 	DesktopUA             string
 	CheckinDeviceBrand    string
 	AuthHost              string
 	ModelGateway          string
-	WebAPIBase            string
 	UsageAPIHost          string
 	WebOrigin             string
 }
@@ -348,17 +383,13 @@ func DefaultTraeProfile() TraeProfile {
 		NativeAppVersion:      TraeDefaultAppVersion,
 		IDEVersion:            TraeDefaultIDEVersion,
 		IDEVersionCode:        TraeDefaultIDEVersionCode,
-		SoloVersionCode:       TraeDefaultSoloVersionCode,
 		CompletionVersionCode: TraeDefaultCompletionVersionCode,
-		RemoteVersionCode:     TraeDefaultRemoteVersionCode,
-		WorkVersionCode:       TraeDefaultWorkVersionCode,
 		ClientID:              TraeDefaultClientID,
 		AppID:                 TraeDefaultAppID,
 		DesktopUA:             TraeDefaultDesktopUA,
 		CheckinDeviceBrand:    TraeDefaultCheckinDeviceBrand,
 		AuthHost:              TraeDefaultAuthHost,
 		ModelGateway:          TraeDefaultModelGateway,
-		WebAPIBase:            TraeDefaultWebAPIBase,
 		UsageAPIHost:          TraeDefaultUsageAPIHost,
 		WebOrigin:             TraeDefaultWebOrigin,
 	}
@@ -381,14 +412,10 @@ func (c *Config) TraeProfile() TraeProfile {
 	p.NativeAppVersion = pickProfileValue(c.NativeAppVersion, p.NativeAppVersion)
 	p.IDEVersion = pickProfileValue(c.IDEVersion, p.IDEVersion)
 	p.IDEVersionCode = pickProfileValue(c.IDEVersionCode, p.IDEVersionCode)
-	p.SoloVersionCode = pickProfileValue(c.SoloVersionCode, p.SoloVersionCode)
 	p.CompletionVersionCode = pickProfileValue(c.CompletionVersionCode, p.CompletionVersionCode)
-	p.RemoteVersionCode = pickProfileValue(c.RemoteVersionCode, p.RemoteVersionCode)
-	p.WorkVersionCode = pickProfileValue(c.WorkVersionCode, p.WorkVersionCode)
 	p.ClientID = pickProfileValue(c.TraeClientID, p.ClientID)
 	p.AuthHost = pickProfileValue(c.TraeAuthHost, p.AuthHost)
 	p.ModelGateway = pickProfileValue(c.ModelGateway, p.ModelGateway)
-	p.WebAPIBase = pickProfileValue(c.WebAPIBase, p.WebAPIBase)
 	p.UsageAPIHost = pickProfileValue(c.UsageAPIHost, p.UsageAPIHost)
 	p.WebOrigin = pickProfileValue(c.TraeWebOrigin, p.WebOrigin)
 	return p
@@ -396,28 +423,9 @@ func (c *Config) TraeProfile() TraeProfile {
 
 // ChannelVersionCode 返回通道应发的 VersionCode；空串表示不发该头。
 // 上游把 VersionCode 当作模型配置分区键，按通道分别取值。
+// ChannelVersionCode 返回通道版本码：IDE / SOLO / AGENT 统一共用 IDEVersionCode。
 func (p TraeProfile) ChannelVersionCode(function, channel string) string {
-	key := strings.TrimSpace(channel)
-	if key == "" {
-		key = strings.TrimSpace(function)
-	}
-	if key == "" {
-		key = "chat_v3"
-	}
-	var value string
-	switch key {
-	case "ide", "chat_v3":
-		value = p.IDEVersionCode
-	case "solo", "solo_agent":
-		value = p.SoloVersionCode
-	case "remote", "solo_agent_remote":
-		value = p.RemoteVersionCode
-	case "work", "solo_work_remote":
-		value = p.WorkVersionCode
-	default:
-		value = p.IDEVersionCode
-	}
-	value = strings.TrimSpace(value)
+	value := strings.TrimSpace(p.IDEVersionCode)
 	if value == "" || value == "0" {
 		return ""
 	}
@@ -439,7 +447,7 @@ func (p TraeProfile) completionVersionCode() string {
 // EndpointVersionCode 返回指定模型端点应发的 X-App-Version-Code / X-Ide-Version-Code。
 // 动态观测（2026-12-26）：get_detail_param、补全/RTC 等用 20260212；
 // get_mode_info、batch_get_detail_param、get_skill_detail、super_completion_query、
-// solo_hub 与 agent v3 对话用 20261222。未知端点回退通道版本码。
+// solo_hub 与 agent v3 对话用 20261224。未知端点回退通道版本码。
 func (p TraeProfile) EndpointVersionCode(endpoint, function, channel string) string {
 	switch strings.ToLower(strings.TrimSpace(endpoint)) {
 	case "get_detail_param", "code_completion/model_configs", "get_client_config", "startvoicechat", "rtc":
@@ -447,7 +455,6 @@ func (p TraeProfile) EndpointVersionCode(endpoint, function, channel string) str
 	case "get_mode_info", "batch_get_detail_param", "get_skill_detail", "super_completion_query", "solo_hub":
 		value := strings.TrimSpace(p.IDEVersionCode)
 		if value == "" || value == "0" {
-			value = strings.TrimSpace(p.SoloVersionCode)
 		}
 		if value == "" || value == "0" {
 			return TraeDefaultIDEVersionCode

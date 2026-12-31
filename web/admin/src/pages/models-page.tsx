@@ -20,7 +20,6 @@ import {
   DialogTitle,
 } from "../components/ui/dialog";
 import { EmptyState, PageHeader, StatCard } from "../components/patterns";
-import { RollingNumber } from "../components/ui/rolling-number";
 import { Switch } from "../components/ui/switch";
 import { Hint } from "../components/ui/hint";
 import { Input } from "../components/ui/input";
@@ -43,7 +42,7 @@ import {
 } from "../components/ui/table";
 
 // 系列就是通道：同一模型会在 ide / solo 各出现一条，ID 带通道前缀
-const SERIES_ORDER = ["ide", "solo", "remote", "work"];
+const SERIES_ORDER = ["ide", "solo"];
 
 // 目录里的 series 字段实际是通道名（ide/web），厂商按模型 ID 前缀归类。
 const VENDOR_RULES: [RegExp, string][] = [
@@ -364,33 +363,29 @@ function GenericModelsPage() {
       <div className="mb-4 grid grid-cols-2 gap-3 md:grid-cols-3 lg:grid-cols-5">
         <StatCard
           label="模型数"
-          value={<RollingNumber value={models.length} format={formatNumber} />}
+          value={formatNumber(models.length)}
           loading={modelsQuery.isLoading}
           icon={<Boxes className="h-4 w-4" />}
         />
         <StatCard
           label="支持推理"
-          value={<RollingNumber value={stats.reasoning} format={formatNumber} />}
+          value={formatNumber(stats.reasoning)}
           loading={modelsQuery.isLoading}
         />
         <StatCard
           label="多模态"
-          value={<RollingNumber value={stats.multimodal} format={formatNumber} />}
+          value={formatNumber(stats.multimodal)}
           loading={modelsQuery.isLoading}
         />
         <StatCard
           label="1M 上下文"
-          value={<RollingNumber value={stats.maxMode} format={formatNumber} />}
+          value={formatNumber(stats.maxMode)}
           loading={modelsQuery.isLoading}
         />
         <StatCard
           label="最大上下文"
           value={
-            stats.maxContext ? (
-              <RollingNumber value={stats.maxContext} format={formatContext} />
-            ) : (
-              "—"
-            )
+            stats.maxContext ? formatContext(stats.maxContext) : "—"
           }
           loading={modelsQuery.isLoading}
         />

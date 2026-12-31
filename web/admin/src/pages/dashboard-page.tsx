@@ -57,7 +57,6 @@ import {
 import { Button } from "../components/ui/button";
 import { EmptyState, PageHeader, SectionCard, StatCard } from "../components/patterns";
 import { Hint } from "../components/ui/hint";
-import { RollingNumber } from "../components/ui/rolling-number";
 import { Skeleton } from "../components/ui/skeleton";
 import { SegmentedControl } from "../components/ui/segmented";
 
@@ -185,6 +184,8 @@ function morphXAxisProps(labels: string[], xMorph: XMorph | null, axisWidth: num
 const TREND_KEYS = ["requests", "errors"] as const;
 const USAGE_TREND_KEYS = ["tokens", "credits"] as const;
 const CREDIT_KEYS = ["income", "expense"] as const;
+const TREND_AXIS_GROUPS = [TREND_KEYS] as const;
+const CREDIT_AXIS_GROUPS = [CREDIT_KEYS] as const;
 
 // 稳定的空数组引用，避免无数据时每次渲染都创建新数组触发图表重绘
 const EMPTY_ACCOUNTS: Account[] = [];
@@ -374,6 +375,22 @@ function niceTicks(max: number): number[] {
 	return [0, 1, 2, 3, 4].map((i) => Number((step * i).toPrecision(12)));
 }
 
+function axisUpperBound(max: number): number {
+	return max > 0 ? max : 4;
+}
+
+function fixedYAxisProps(max: number): {
+	domain: [number, number];
+	ticks: number[];
+	allowDataOverflow: true;
+} {
+	return {
+		domain: [0, axisUpperBound(max)],
+		ticks: max > 0 ? niceTicks(max) : [0, 1, 2, 3, 4],
+		allowDataOverflow: true,
+	};
+}
+
 /** 取若干数值字段在数据里的最大值（已对齐到刻度上限），用作纵轴上限。 */
 function seriesLimits<T extends object>(items: T[], keys: readonly string[]): Record<string, number> {
 	const out: Record<string, number> = {};
@@ -430,13 +447,50 @@ function buildMorphGrid(oldCount: number, newCount: number, labelKey: string, ke
 
 type MorphFrame<T> = { data: T[]; limits: Record<string, number>; xMorph: XMorph | null };
 
+function resolveAxisGroups(
+	keys: readonly string[],
+	axisGroups?: readonly (readonly string[])[],
+): string[][] {
+	if (!axisGroups) return keys.map((key) => [key]);
+	const groups: string[][] = [];
+	for (const group of axisGroups) {
+		const present = group.filter((key) => keys.includes(key));
+		if (present.length > 0) groups.push(present);
+	}
+	return groups;
+}
+
+function rescaleFromForAxes<T extends object>(
+	from: T[],
+	fromLimits: Record<string, number>,
+	toLimits: Record<string, number>,
+	groups: string[][],
+): T[] {
+	const ratioOf = new Map<string, number>();
+	for (const group of groups) {
+		let fromMax = 0;
+		let toMax = 0;
+		for (const key of group) {
+			fromMax = Math.max(fromMax, fromLimits[key] ?? 0);
+			toMax = Math.max(toMax, toLimits[key] ?? 0);
+		}
+		const ratio = axisUpperBound(toMax) / axisUpperBound(fromMax);
+		for (const key of group) ratioOf.set(key, ratio);
+	}
+	return from.map((row) => {
+		const item: Record<string, unknown> = { ...(row as Record<string, unknown>) };
+		for (const [key, ratio] of ratioOf) {
+			const value = item[key];
+			if (typeof value === "number") item[key] = value * ratio;
+		}
+		return item as T;
+	});
+}
+
 /**
  * 区间切换后的曲线过渡：用 rAF 逐帧插值驱动曲线变形（不依赖 Recharts 动画、不重挂载），
  * 因此动画中途再次切换也能从当前画面无缝接续，不会闪断。
- * - 缩小范围（点数变少）：网格取旧曲线（保留旧日期轴），把新曲线采样到旧网格上变形，结束后换成新网格；
- * - 扩大范围（点数变多）：网格取新曲线（新日期轴），把旧曲线采样到新网格上作为起点。
- * 同时返回纵轴上限 limits（变形期间在旧/新上限之间插值，避免峰值位置变化时纵轴逐帧缩放抽搐）
- * 与横轴标签过渡 xMorph（让底部日期刻度跟着动画渐进变化）。
+ * 纵轴 limits 直接取目标区间上限（刻度数字不做动画），起点曲线先等比换算到目标轴坐标系再插值，避免变小时顶穿固定轴。
  */
 function useRangeMorphData<T extends object>(
 	target: T[],
@@ -445,6 +499,7 @@ function useRangeMorphData<T extends object>(
 	keys: readonly string[],
 	labelKey: string,
 	duration = 800,
+	axisGroups?: readonly (readonly string[])[],
 ): MorphFrame<T> {
 	const [frame, setFrame] = useState<MorphFrame<T>>(() => ({
 		data: target,
@@ -484,10 +539,10 @@ function useRangeMorphData<T extends object>(
 		}
 		// 公共网格包含旧点与新点：起点是旧曲线、终点是新曲线，两端都不跳变
 		const grid = buildMorphGrid(fromCurve.length, target.length, labelKey, keys) as unknown as T[];
-		const from = sampleSeriesOnGrid(fromCurve, grid);
+		const fromRaw = sampleSeriesOnGrid(fromCurve, grid);
 		const to = sampleSeriesOnGrid(target, grid);
-		const fromLimits = seriesLimits(fromCurve, keys);
 		const toLimits = seriesLimits(target, keys);
+		const from = rescaleFromForAxes(fromRaw, frameRef.current.limits, toLimits, resolveAxisGroups(keys, axisGroups));
 		const labelsOf = (items: T[]) =>
 			items.map((item) => String((item as Record<string, unknown>)[labelKey] ?? ""));
 		const newLabels = labelsOf(target);
@@ -507,15 +562,9 @@ function useRangeMorphData<T extends object>(
 				return;
 			}
 			const eased = 1 - Math.pow(1 - elapsed, 3);
-			const limits: Record<string, number> = {};
-			for (const key of keys) {
-				const a = fromLimits[key] ?? 0;
-				const b = toLimits[key] ?? 0;
-				limits[key] = a + (b - a) * eased;
-			}
 			setFrame({
 				data: lerpSeries(from, to, grid, eased),
-				limits,
+				limits: toLimits,
 				xMorph: { progress: eased, newLabels, newValues },
 			});
 			st.raf = requestAnimationFrame(step);
@@ -680,8 +729,6 @@ const TrendAreaChart = memo(function TrendAreaChart({
   xMorph: XMorph | null;
 }) {
   const [wrapRef, width] = useMeasuredWidth<HTMLDivElement>();
-  const domain: [number, number] | undefined = yMax > 0 ? [0, yMax] : undefined;
-  const ticks = yMax > 0 ? niceTicks(yMax) : undefined;
   const labels = data.map((item) => item.day);
   const axisWidth = Math.max(0, width - 74);
   return (
@@ -705,8 +752,7 @@ const TrendAreaChart = memo(function TrendAreaChart({
             tickLine={false}
             axisLine={false}
             allowDecimals={false}
-            domain={domain}
-            ticks={ticks}
+            {...fixedYAxisProps(yMax)}
           />
           <ChartTooltip
             contentStyle={CHART_TOOLTIP_CONTENT_STYLE}
@@ -758,10 +804,6 @@ const UsageTrendLineChart = memo(function UsageTrendLineChart({
   xMorph: XMorph | null;
 }) {
   const [wrapRef, width] = useMeasuredWidth<HTMLDivElement>();
-  const tokensDomain: [number, number] | undefined = tokensMax > 0 ? [0, tokensMax] : undefined;
-  const creditsDomain: [number, number] | undefined = creditsMax > 0 ? [0, creditsMax] : undefined;
-  const tokensTicks = tokensMax > 0 ? niceTicks(tokensMax) : undefined;
-  const creditsTicks = creditsMax > 0 ? niceTicks(creditsMax) : undefined;
   const labels = data.map((item) => item.date);
   const axisWidth = Math.max(0, width - 144);
   return (
@@ -777,8 +819,7 @@ const UsageTrendLineChart = memo(function UsageTrendLineChart({
             axisLine={false}
             width={56}
             tickFormatter={(value) => formatTokenCount(value)}
-            domain={tokensDomain}
-            ticks={tokensTicks}
+            {...fixedYAxisProps(tokensMax)}
           />
           <YAxis
             yAxisId="credits"
@@ -787,8 +828,7 @@ const UsageTrendLineChart = memo(function UsageTrendLineChart({
             tickLine={false}
             axisLine={false}
             width={44}
-            domain={creditsDomain}
-            ticks={creditsTicks}
+            {...fixedYAxisProps(creditsMax)}
           />
           <ChartTooltip
             contentStyle={CHART_TOOLTIP_CONTENT_STYLE}
@@ -840,8 +880,6 @@ const CreditLineChart = memo(function CreditLineChart({
   xMorph: XMorph | null;
 }) {
   const [wrapRef, width] = useMeasuredWidth<HTMLDivElement>();
-  const domain: [number, number] | undefined = yMax > 0 ? [0, yMax] : undefined;
-  const ticks = yMax > 0 ? niceTicks(yMax) : undefined;
   const labels = data.map((item) => item.date);
   const axisWidth = Math.max(0, width - 74);
   return (
@@ -850,7 +888,7 @@ const CreditLineChart = memo(function CreditLineChart({
         <LineChart key={chartKey} data={data} margin={{ top: 8, right: 22, left: -16, bottom: 0 }}>
           <CartesianGrid strokeDasharray="3 3" stroke="rgb(var(--color-border))" vertical={false} />
           <XAxis dataKey="date" tickLine={false} axisLine={false} interval={0} {...morphXAxisProps(labels, xMorph, axisWidth)} />
-          <YAxis tick={CHART_TICK_STYLE} tickLine={false} axisLine={false} domain={domain} ticks={ticks} />
+          <YAxis tick={CHART_TICK_STYLE} tickLine={false} axisLine={false} {...fixedYAxisProps(yMax)} />
           <ChartTooltip
             contentStyle={CHART_TOOLTIP_CONTENT_STYLE}
             labelStyle={CHART_TOOLTIP_LABEL_STYLE}
@@ -1036,6 +1074,8 @@ function TraeDashboardPage() {
     metrics.isPlaceholderData,
     TREND_KEYS,
     "day",
+    800,
+    TREND_AXIS_GROUPS,
   );
   const creditMorph = useRangeMorphData(
     creditData?.series ?? EMPTY_CREDIT_SERIES,
@@ -1043,6 +1083,8 @@ function TraeDashboardPage() {
     creditHistory.isPlaceholderData,
     CREDIT_KEYS,
     "date",
+    800,
+    CREDIT_AXIS_GROUPS,
   );
   const usageMorph = useRangeMorphData(
     usageHistory.data?.series ?? EMPTY_USAGE_SERIES,
@@ -1117,7 +1159,7 @@ function TraeDashboardPage() {
             credits.data?.available === null || credits.data?.available === undefined ? (
               "—"
             ) : (
-              <RollingNumber value={credits.data.available} format={formatNumber} />
+              formatNumber(credits.data.available)
             )
           }
           hint={
@@ -1136,21 +1178,21 @@ function TraeDashboardPage() {
         <StatCard
           label="今日已用"
           loading={metrics.isLoading}
-          value={<RollingNumber value={today?.credits ?? 0} format={formatNumber} />}
+          value={formatNumber(today?.credits ?? 0)}
           hint="按账单逐请求累计的真实扣费"
           icon={<Activity className="h-4 w-4" />}
         />
         <StatCard
           label="今日 Token"
           loading={metrics.isLoading}
-          value={<RollingNumber value={today?.tokens ?? 0} format={formatTokenCount} />}
+          value={formatTokenCount(today?.tokens ?? 0)}
           hint="prompt + completion"
           icon={<Cpu className="h-4 w-4" />}
         />
         <StatCard
           label="正常账号"
           loading={accounts.isLoading}
-          value={<RollingNumber value={normal} format={formatNumber} />}
+          value={formatNumber(normal)}
           hint="状态正常"
           tone="success"
           icon={<Users className="h-4 w-4" />}
@@ -1158,7 +1200,7 @@ function TraeDashboardPage() {
         <StatCard
           label="异常账号"
           loading={accounts.isLoading}
-          value={<RollingNumber value={abnormal} format={formatNumber} />}
+          value={formatNumber(abnormal)}
           hint="上游错误 / 风控冷却中"
           tone="warning"
           icon={<Clock3 className="h-4 w-4" />}
@@ -1166,7 +1208,7 @@ function TraeDashboardPage() {
         <StatCard
           label="失效账号"
           loading={accounts.isLoading}
-          value={<RollingNumber value={invalid} format={formatNumber} />}
+          value={formatNumber(invalid)}
           hint="需要重新登录"
           tone="danger"
           icon={<TriangleAlert className="h-4 w-4" />}
@@ -1241,8 +1283,8 @@ function TraeDashboardPage() {
         <SectionCard
           className="flex h-full flex-col"
           contentClassName="flex flex-1 flex-col"
-          title="上游状态"
-          description="服务运行信息（GET /healthz）"
+          title="运行状态"
+          description="转发链路状态与账号池概况"
         >
           <FlowDiagram />
           <dl className="mt-4 flex flex-1 flex-col divide-y divide-border/70 text-13">

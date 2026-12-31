@@ -137,7 +137,7 @@ const LogRow = memo(function LogRow({
         })()}
       </TableCell>
       <TableCell className="text-center text-xs">
-        <Hint label={log.context_compacted ? "上游已压缩上下文（用量已透传）" : undefined}>
+        <Hint label={log.context_compacted ? "已压缩上下文（用量已透传）" : undefined}>
           <span
             className={cn(log.context_compacted && "font-medium text-success")}
           >
@@ -497,7 +497,7 @@ function TraeLogsPage() {
                     <Hint
                       label={
                         selectedLog.context_compacted
-                          ? "上游已压缩上下文（用量已透传）"
+                          ? "已压缩上下文（用量已透传）"
                           : undefined
                       }
                     >

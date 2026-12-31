@@ -15,6 +15,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -280,13 +281,33 @@ type UploadOptions struct {
 }
 
 type uploadResourceOptions struct {
-	Target     string
-	BizType    string
-	Kind       string
-	AccountID  string
-	ScaleParam map[string]int
-	Client     *http.Client
-	Ep         Endpoints
+	Target    string
+	BizType   string
+	Kind      string
+	AccountID string
+	Client    *http.Client
+	Ep        Endpoints
+}
+
+// resourceUploadHeaders 对齐官方图片上传两个 JSON 接口的请求头（Electron UA、aha、req_+UUID）。
+func resourceUploadHeaders(ep Endpoints, token, userID string, device account.DeviceProfile, path string) map[string]string {
+	h := IDEHeaders(ep, token, userID, device, "chat_v3", "req_"+randomUUID(), "")
+	h["Accept"] = "*/*"
+	h["Content-Type"] = "application/json"
+	h["x-bridge-transport"] = "aha"
+	h["x-harness"] = "1"
+	h["x-ss-dp"] = "787976"
+	h["x-user-region"] = "CN"
+	h["sec-fetch-dest"] = "empty"
+	h["sec-fetch-mode"] = "no-cors"
+	h["sec-fetch-site"] = "none"
+	h["x-tt-trace-id"] = "00-" + randomHex(16) + "-" + randomHex(8) + "-01"
+	h["Referer"] = refererForGateway(ep.ModelGateway, path)
+	delete(h, "X-Ide-Function")
+	delete(h, "X-Plugin-Channel")
+	delete(h, "request-traffic-type")
+	delete(h, "X-Ide-Token")
+	return h
 }
 
 func uploadResource(ctx context.Context, token, userID string, device account.DeviceProfile, mime string, raw []byte, opts uploadResourceOptions) string {
@@ -303,12 +324,8 @@ func uploadResource(ctx context.Context, token, userID string, device account.De
 	if client == nil {
 		client = egress.NewHTTPClient(120 * time.Second)
 	}
-	headers := IDEHeaders(opts.Ep, token, userID, device, "chat_v3", "", "")
-	headers["Content-Type"] = "application/json"
+	headers := resourceUploadHeaders(opts.Ep, token, userID, device, "/api/ide/v1/get_resource_upload_url")
 	payload := map[string]any{"targets": []string{opts.Target}, "biz_type": opts.BizType}
-	if len(opts.ScaleParam) > 0 {
-		payload["scale_param"] = opts.ScaleParam
-	}
 	body, _ := json.Marshal(payload)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/api/ide/v1/get_resource_upload_url", bytes.NewReader(body))
 	if err != nil {
@@ -363,13 +380,13 @@ func uploadResource(ctx context.Context, token, userID string, device account.De
 	}
 	if sessionKey := stringField(parsed, "session_key"); sessionKey != "" {
 		commit := map[string]any{
-			"oids": []string{storeURI}, "success_oids": []string{storeURI},
-			"session_key": sessionKey, "biz_type": opts.BizType,
+			"success_oids": []string{storeURI},
+			"session_key":  sessionKey, "biz_type": opts.BizType,
 		}
 		cbody, _ := json.Marshal(commit)
 		creq, _ := http.NewRequestWithContext(ctx, http.MethodPost, base+"/api/ide/v1/commit_resource_upload_result", bytes.NewReader(cbody))
 		if creq != nil {
-			for k, v := range headers {
+			for k, v := range resourceUploadHeaders(opts.Ep, token, userID, device, "/api/ide/v1/commit_resource_upload_result") {
 				creq.Header.Set(k, v)
 			}
 			if cresp, err := client.Do(creq); err == nil {
@@ -404,14 +421,59 @@ func UploadImage(ctx context.Context, ep Endpoints, token, userID string, device
 	if width > 0 && height > 0 {
 		suffix = fmt.Sprintf("_%dx%d", width, height)
 	}
-	var scale map[string]int
-	if width > 0 && height > 0 {
-		scale = map[string]int{"width": width, "height": height}
+	ext := "jpg"
+	switch strings.ToLower(mime) {
+	case "image/png":
+		ext = "png"
+	case "image/webp":
+		ext = "webp"
+	case "image/gif":
+		ext = "gif"
 	}
+	target := strconv.FormatInt(time.Now().UnixMilli(), 10) + "_" + randomHex(6)[:11] + "_" + ext + suffix
 	return uploadResource(ctx, token, userID, device, mime, raw, uploadResourceOptions{
-		Target: randomUUID() + suffix + ".trae", BizType: "image", Kind: "image",
-		AccountID: opts.AccountID, ScaleParam: scale, Client: opts.Client, Ep: ep,
+		Target: target, BizType: "image", Kind: "image",
+		AccountID: opts.AccountID, Client: opts.Client, Ep: ep,
 	})
+}
+
+// CheckImageContent 调用官方 /api/ide/v1/check_content 对 TOS 图片做内容安检。
+// 只有 HTTP 200 且返回 {"pass":true} 才视为通过（文件名需为无点号格式，UploadImage 已按此命名）。
+func CheckImageContent(ctx context.Context, ep Endpoints, token, userID string, device account.DeviceProfile, storeURI string, client *http.Client) bool {
+	storeURI = strings.TrimSpace(storeURI)
+	if storeURI == "" {
+		return false
+	}
+	base := strings.TrimRight(ep.ModelGateway, "/")
+	if base == "" {
+		base = strings.TrimRight(DefaultModelGateway, "/")
+	}
+	body, _ := json.Marshal(map[string]any{"uri": storeURI})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/api/ide/v1/check_content", bytes.NewReader(body))
+	if err != nil {
+		return false
+	}
+	for k, v := range resourceUploadHeaders(ep, token, userID, device, "/api/ide/v1/check_content") {
+		req.Header.Set(k, v)
+	}
+	if client == nil {
+		client = egress.NewHTTPClient(30 * time.Second)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode >= http.StatusBadRequest {
+		return false
+	}
+	var parsed map[string]any
+	if json.Unmarshal(data, &parsed) != nil {
+		return false
+	}
+	pass, ok := parsed["pass"].(bool)
+	return ok && pass
 }
 
 // UploadVideo 上传参考视频并返回上游引用编号。

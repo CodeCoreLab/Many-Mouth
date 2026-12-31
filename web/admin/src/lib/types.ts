@@ -185,7 +185,6 @@ export type AdminSettings = {
   relay: string;
   auth_host: string;
   model_gateway: string;
-  web_api_base: string;
   refresh_window: number;
   refresh_interval: number;
   default_concurrency: number;
@@ -291,10 +290,14 @@ export type CreditSummary = {
   week_net: number | null;
   month_net: number | null;
   entries: CreditEntry[];
+  /** 是否有一轮积分刷新正在进行 */
+  refreshing?: boolean;
   accounts?: {
     account_id: string;
     balance: number;
     plan?: string;
+    /** 该账号当前是否正在刷新积分 */
+    refreshing?: boolean;
     expiring?: { name: string; remaining: number; expire_at: number }[];
   }[];
 };

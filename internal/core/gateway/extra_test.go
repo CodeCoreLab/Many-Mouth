@@ -86,14 +86,10 @@ func TestStrictToolArgs(t *testing.T) {
 	req.Header.Set("Authorization", "Bearer sk-static")
 	rec := httptest.NewRecorder()
 	mux.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
-	}
-	if !strings.Contains(rec.Body.String(), `{\"count\":3}`) {
-		t.Fatalf("schema coercion failed: %s", rec.Body.String())
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `{\"count\":3}`) {
+		t.Fatalf("schema coercion failed: %d %s", rec.Code, rec.Body.String())
 	}
 
-	// 非法 JSON：strict=true 报错
 	mp.open = func(req *model.ChatRequest, acct *model.AccountRef) (model.ChatStream, error) {
 		return &mockStream{events: []model.ChatEvent{
 			{Type: model.EventToolCallDelta, ToolCall: &model.ToolCallDelta{Index: 0, ID: "c1", Name: "f", Arguments: `{bad`, Done: true}},
@@ -108,7 +104,6 @@ func TestStrictToolArgs(t *testing.T) {
 		t.Fatalf("strict invalid args: %d %s", rec2.Code, rec2.Body.String())
 	}
 
-	// strict=false 修复为 {"value": raw}
 	cfg.StrictToolArgs = false
 	g2 := New(cfg, db, reg, nil)
 	mux2 := http.NewServeMux()
@@ -117,8 +112,8 @@ func TestStrictToolArgs(t *testing.T) {
 	req3 := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(body))
 	req3.Header.Set("Authorization", "Bearer sk-static")
 	mux2.ServeHTTP(rec3, req3)
-	if rec3.Code != http.StatusOK || !strings.Contains(rec3.Body.String(), `value`) {
-		t.Fatalf("non-strict repair: %d %s", rec3.Code, rec3.Body.String())
+	if rec3.Code != http.StatusBadGateway {
+		t.Fatalf("strict tool args must stay enabled: %d %s", rec3.Code, rec3.Body.String())
 	}
 }
 
@@ -192,29 +187,6 @@ func TestTruncateStrKeepsUTF8(t *testing.T) {
 	}
 	if got := truncateStr("短", 5); got != "短" {
 		t.Fatalf("truncateStr short = %q", got)
-	}
-}
-
-func TestTextHistoryBudgetAppliesMaxCharsWhenUnmeasured(t *testing.T) {
-	cfg := testConfig()
-	cfg.TextHistoryRatio = 0.875
-	cfg.HistoryMaxChars = 1000
-	g := &Gateway{cfg: cfg}
-	messages := make([]model.Message, 0, 5)
-	for i := 0; i < 5; i++ {
-		messages = append(messages, model.Message{
-			Role:    model.RoleUser,
-			Content: []model.ContentPart{{Type: "text", Text: strings.Repeat("x", 400)}},
-		})
-	}
-	req := &model.ChatRequest{Messages: messages}
-	opts := chatOptions{
-		resolved:           &model.ResolvedModel{Entry: map[string]any{"context_window": 1_000_000}},
-		conversationFamily: "budget-unmeasured-hard-cap",
-	}
-	g.applyTextHistoryBudget(req, nil, &opts)
-	if len(req.Messages) >= 5 || len(req.Messages) == 0 {
-		t.Fatalf("history_max_chars should trim unmeasured history, kept=%d", len(req.Messages))
 	}
 }
 

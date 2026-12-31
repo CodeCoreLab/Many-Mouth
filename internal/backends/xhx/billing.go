@@ -118,11 +118,14 @@ func (p *Provider) billingWindowSettings() (time.Duration, time.Duration) {
 
 // scheduleRequestSettlement 为一次成功请求登记结算窗口：
 // 窗口内每 scan 秒轮询上游账单；命中账单写入真实积分，超过窗口仍未出账单则按估算落账。
-func (p *Provider) scheduleRequestSettlement(requestID, accountID, modelName string) {
+func (p *Provider) scheduleRequestSettlement(requestID, accountID, modelName, turnID string) {
 	requestID = strings.TrimSpace(requestID)
 	accountID = strings.TrimSpace(accountID)
 	if p == nil || p.db == nil || p.store == nil || requestID == "" || accountID == "" {
 		return
+	}
+	if strings.TrimSpace(turnID) == "" {
+		turnID = xhxTurnIDFor(accountID, requestID)
 	}
 	window, scan := p.billingWindowSettings()
 	now := time.Now()
@@ -130,7 +133,7 @@ func (p *Provider) scheduleRequestSettlement(requestID, accountID, modelName str
 		requestID: requestID,
 		accountID: accountID,
 		model:     strings.TrimSpace(modelName),
-		turnID:    xhxTurnIDFor(accountID, requestID),
+		turnID:    turnID,
 		deadline:  now.Add(window),
 		nextPoll:  now.Add(scan),
 	}
@@ -204,16 +207,20 @@ func (p *Provider) processBillSettlement() {
 	now = time.Now()
 	p.billMu.Lock()
 	jobs := make([]*billJob, 0, len(p.billJobs))
+	turnRefs := map[string]int{}
 	for _, job := range p.billJobs {
+		key := job.accountID + "|" + job.turnID
+		turnRefs[key]++
 		if !job.nextPoll.After(now) || !job.deadline.After(now) {
 			jobs = append(jobs, job)
 		}
 	}
 	p.billMu.Unlock()
 
+	// 同一用户轮的多个工具步骤请求共用 turn_id；这类请求超时按估算兜底，避免重复记同一张账单。
 	for _, job := range jobs {
-		if index := indexes[job.accountID]; index != nil {
-			if bill, ok := index[job.turnID]; ok && isConsumeBill(bill) {
+		if turnRefs[job.accountID+"|"+job.turnID] <= 1 && indexes[job.accountID] != nil {
+			if bill, ok := indexes[job.accountID][job.turnID]; ok && isConsumeBill(bill) {
 				credits := xhxRound(-floatValue(bill["points"]), 4)
 				if p.applyUsageBilling(ctx, job.requestID, credits, false) {
 					p.removeBillJob(job.requestID)

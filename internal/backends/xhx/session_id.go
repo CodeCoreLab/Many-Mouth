@@ -3,6 +3,7 @@ package xhx
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"strings"
 )
 
@@ -25,6 +26,36 @@ func stableUUIDv7(seed string) string {
 	b := sum[:16]
 	b[6] = (b[6] & 0x0f) | 0x70
 	b[8] = (b[8] & 0x3f) | 0x80
+	hexStr := hex.EncodeToString(b)
+	return hexStr[0:8] + "-" + hexStr[8:12] + "-" + hexStr[12:16] + "-" + hexStr[16:20] + "-" + hexStr[20:32]
+}
+
+// xhxFallbackSessionIDFor 在网关未给会话键时按账号 + 首条用户消息派生稳定 UUIDv4 形态 ID
+// （与插件 conversationStamp / uuidish 一致），后续轮次重复首条消息即可复用同一会话。
+func xhxFallbackSessionIDFor(accountID, firstUserText string) string {
+	accountID = strings.TrimSpace(accountID)
+	firstUserText = strings.TrimSpace(firstUserText)
+	if accountID == "" || firstUserText == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte("raccoon-session|" + accountID + "\x00" + firstUserText))
+	b := sum[:16]
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return formatUUIDBytes(b)
+}
+
+// xhxTurnIDForUserCount 对齐桌面端 box-agent / 插件：<session>-turn-<用户消息数>，
+// 同一用户消息下的多步工具调用复用同一个 Turn-ID，下一条用户消息递增。
+func xhxTurnIDForUserCount(sessionID string, userCount int) string {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" || userCount <= 0 {
+		return ""
+	}
+	return fmt.Sprintf("%s-turn-%d", sessionID, userCount)
+}
+
+func formatUUIDBytes(b []byte) string {
 	hexStr := hex.EncodeToString(b)
 	return hexStr[0:8] + "-" + hexStr[8:12] + "-" + hexStr[12:16] + "-" + hexStr[16:20] + "-" + hexStr[20:32]
 }

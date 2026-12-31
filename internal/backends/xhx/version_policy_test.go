@@ -61,8 +61,10 @@ func TestVersionPolicyUpdatesClientVersion(t *testing.T) {
 	if got := deviceHeaders("dev-1")["X-Client-Version"]; got != "1.4.0" {
 		t.Fatalf("deviceHeaders X-Client-Version = %q, want 1.4.0", got)
 	}
-	if got := clientHeaders("https://xiaohuanxiong.com", "personal", "10.0.0.26100")["x-client-version"]; got != "v1.4.0" {
-		t.Fatalf("clientHeaders x-client-version = %q, want v1.4.0", got)
+	// 对话身份头（box-agent / chatHeaders）固定对齐插件实测的 1.3.0，不跟随版本策略；
+	// 跟随策略的只有渲染层与设备/心跳头（上层已断言）。
+	if got := clientHeaders("https://xiaohuanxiong.com", "personal", "10.0.0.26100")["x-client-version"]; got != chatClientVersionV {
+		t.Fatalf("clientHeaders x-client-version = %q, want %q", got, chatClientVersionV)
 	}
 }
 

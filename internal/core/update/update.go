@@ -390,17 +390,20 @@ func newestInScope(ctx context.Context, client *http.Client, current, scope stri
 	return chosen
 }
 
+type updateCacheEntry struct {
+	at   time.Time
+	data CheckResult
+}
+
 var (
-	cacheMu   sync.Mutex
-	cacheAt   time.Time
-	cacheData *CheckResult
+	cacheMu      sync.Mutex
+	cacheByScope = map[string]updateCacheEntry{}
 )
 
 // ResetCache 清空检查更新缓存（测试用）。
 func ResetCache() {
 	cacheMu.Lock()
-	cacheAt = time.Time{}
-	cacheData = nil
+	cacheByScope = map[string]updateCacheEntry{}
 	cacheMu.Unlock()
 }
 
@@ -421,8 +424,8 @@ func CheckUpdate(ctx context.Context, current string, opts ...CheckOptions) Chec
 	}
 	ttl := time.Duration(ttlSeconds * float64(time.Second))
 	cacheMu.Lock()
-	if !option.Force && cacheData != nil && cacheData.Scope == level && now.Sub(cacheAt) < ttl {
-		cached := *cacheData
+	if entry, ok := cacheByScope[level]; !option.Force && ok && now.Sub(entry.at) < ttl {
+		cached := entry.data
 		cacheMu.Unlock()
 		return cached
 	}
@@ -439,8 +442,7 @@ func CheckUpdate(ctx context.Context, current string, opts ...CheckOptions) Chec
 		result.Disabled = true
 		saved := result
 		cacheMu.Lock()
-		cacheData = &saved
-		cacheAt = now
+		cacheByScope[level] = updateCacheEntry{at: time.Now(), data: saved}
 		cacheMu.Unlock()
 		return result
 	}
@@ -494,8 +496,7 @@ func CheckUpdate(ctx context.Context, current string, opts ...CheckOptions) Chec
 	}
 	saved := result
 	cacheMu.Lock()
-	cacheAt = time.Now()
-	cacheData = &saved
+	cacheByScope[level] = updateCacheEntry{at: time.Now(), data: saved}
 	cacheMu.Unlock()
 	return result
 }
@@ -565,8 +566,7 @@ func AutoUpdateOnce(ctx context.Context, cfg *config.Config, db *store.DB, curre
 	if scope != UpdateScopePatch && scope != UpdateScopeMinor {
 		scope = UpdateScopePatch
 	}
-	maxAge := 300.0
-	info := CheckUpdate(ctx, current, CheckOptions{MaxAge: &maxAge, Scope: scope})
+	info := CheckUpdate(ctx, current, CheckOptions{Scope: scope})
 	if !info.Available {
 		return "none", 0, info.Latest
 	}

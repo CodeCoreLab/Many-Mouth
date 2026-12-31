@@ -28,48 +28,47 @@ var (
 
 // Python PERSISTED_SETTING_KEYS 对应的持久化键。
 var persistedSettingKeys = []string{
-	"global_ide", "models_list_ide", "models_list_solo", "models_list_remote", "models_list_work",
-	"native_tools", "native_v5", "auto_update", "auto_update_scope", "default_concurrency",
+	"models_list_ide", "models_list_solo", "models_list_agent", "models_merge_channels", "native_v5", "native_continuation", "auto_update", "auto_update_scope", "default_concurrency",
 	"account_cooldown", "credit_exhausted_cooldown_trae", "credit_exhausted_cooldown_xhx", "credit_exhausted_cooldown_buddy", "account_failover_limit", "min_account_credits", "prefer_expiring_credits",
-	"refresh_device_info", "token_refresh_enabled", "native_interval", "native_retries",
+	"token_refresh_enabled", "native_interval", "native_retries",
 	"account_rotation_credit_share", "first_token_timeout", "billing_window_seconds",
 	"billing_scan_seconds", "model_catalog_ttl", "refresh_interval", "reasoning_as_content",
-	"reasoning_mapping", "strict_tool_args", "prewarm_catalogs",
+	"reasoning_mapping", "prewarm_catalogs",
 	"max_request_bytes", "tool_result_max_chars", "history_max_chars", "history_max_messages",
-	"native_history_ratio", "text_history_ratio", "model_gateway", "web_api_base",
+	"model_gateway", "auth_host",
 	"checkin_auto", "checkin_auto_time", "checkin_ungrouped", "account_stagger_seconds",
 	"account_jitter_seconds", "schedule_jitter_minutes", "token_refresh_margin_hours", "keepalive_time",
 	"credit_refresh_times", "catalog_refresh_time", "ide_version", "ide_version_code",
-	"solo_version_code", "remote_version_code", "work_version_code",
-	"native_v5_followup_continue",
-	"native_history_chars", "native_history_ttl", "account_rotation_idle_seconds", "conversation_affinity_ttl",
-	"stream_heartbeat", "stream_heartbeat_failover", "stream_smooth", "image_history_ttl",
+	"account_rotation_idle_seconds", "conversation_affinity_ttl", "native_history_ttl",
+	"stream_heartbeat", "stream_heartbeat_failover", "stream_smooth", "native_available_tools",
+	"login_app_version", "native_app_version", "completion_version_code", "native_master_key",
 }
 
 var settingsAllowed = map[string]bool{
 	"default_concurrency": true, "account_max_concurrency": true,
 	"account_cooldown": true, "account_cooldown_seconds": true, "account_failover_limit": true,
 	"credit_exhausted_cooldown_trae": true, "credit_exhausted_cooldown_xhx": true, "credit_exhausted_cooldown_buddy": true,
-	"min_account_credits": true, "prefer_expiring_credits": true, "refresh_device_info": true,
+	"min_account_credits": true, "prefer_expiring_credits": true,
 	"token_refresh_enabled": true, "session_credit_share": true, "native_interval": true,
 	"native_retries": true, "first_token_timeout": true, "billing_window_seconds": true,
 	"billing_scan_seconds": true, "model_catalog_ttl": true, "refresh_interval": true,
-	"reasoning_as_content": true, "reasoning_mapping": true, "strict_tool_args": true,
-	"global_ide": true, "models_list_ide": true, "models_list_solo": true,
-	"models_list_remote": true, "models_list_work": true, "native_tools": true, "native_v5": true,
-	"native_v5_followup_continue": true,
-	"auto_update":                 true, "auto_update_scope": true, "prewarm_catalogs": true,
+	"reasoning_as_content": true, "reasoning_mapping": true,
+	"models_list_ide": true, "models_list_solo": true, "models_list_agent": true, "models_merge_channels": true,
+	"native_v5":              true,
+	"native_continuation":    true,
+	"native_available_tools": true,
+	"auto_update":            true, "auto_update_scope": true, "prewarm_catalogs": true,
 	"max_request_bytes": true, "tool_result_max_chars": true,
-	"history_max_chars": true, "history_max_messages": true, "native_history_ratio": true,
-	"text_history_ratio": true, "model_gateway": true, "web_api_base": true,
+	"history_max_chars": true, "history_max_messages": true,
+	"model_gateway": true, "auth_host": true,
 	"checkin_auto": true, "checkin_auto_time": true, "checkin_ungrouped": true,
 	"account_stagger_seconds": true, "account_jitter_seconds": true, "schedule_jitter_minutes": true,
 	"token_refresh_margin_hours": true, "keepalive_time": true, "credit_refresh_times": true,
 	"catalog_refresh_time": true, "ide_version": true, "ide_version_code": true,
-	"solo_version_code": true, "remote_version_code": true, "work_version_code": true,
-	"native_history_chars": true, "native_history_ttl": true,
-	"account_rotation_idle_seconds": true, "conversation_affinity_ttl": true,
-	"stream_heartbeat": true, "stream_heartbeat_failover": true, "stream_smooth": true, "image_history_ttl": true,
+	"account_rotation_idle_seconds": true, "conversation_affinity_ttl": true, "native_history_ttl": true,
+	"stream_heartbeat": true, "stream_heartbeat_failover": true, "stream_smooth": true,
+	"login_app_version": true, "native_app_version": true, "completion_version_code": true,
+	"native_master_key": true,
 }
 
 var settingsIntKeys = map[string]bool{
@@ -80,39 +79,38 @@ var settingsIntKeys = map[string]bool{
 	"refresh_interval": true, "max_request_bytes": true, "tool_result_max_chars": true,
 	"history_max_chars": true, "history_max_messages": true, "account_stagger_seconds": true,
 	"account_jitter_seconds": true, "schedule_jitter_minutes": true, "token_refresh_margin_hours": true, "native_retries": true,
-	"native_history_chars": true, "native_history_ttl": true, "account_rotation_idle_seconds": true,
-	"conversation_affinity_ttl": true, "stream_heartbeat": true, "image_history_ttl": true,
+	"account_rotation_idle_seconds": true,
+	"conversation_affinity_ttl":     true, "native_history_ttl": true, "stream_heartbeat": true,
 }
 
 var settingsFloatKeys = map[string]bool{
 	"min_account_credits": true, "session_credit_share": true, "native_interval": true,
-	"native_history_ratio": true, "text_history_ratio": true,
 }
 
 var settingsPersistKeys = map[string]bool{
-	"global_ide": true, "models_list_ide": true, "models_list_solo": true,
-	"models_list_remote": true, "models_list_work": true, "ide_version": true,
-	"ide_version_code": true, "solo_version_code": true, "remote_version_code": true,
-	"work_version_code": true, "native_tools": true, "native_v5": true, "auto_update": true,
+	"models_list_ide": true, "models_list_solo": true, "models_list_agent": true, "models_merge_channels": true,
+	"ide_version":      true,
+	"ide_version_code": true, "native_v5": true, "native_continuation": true, "auto_update": true,
 	"auto_update_scope": true, "default_concurrency": true, "account_cooldown": true,
 	"credit_exhausted_cooldown_trae": true, "credit_exhausted_cooldown_xhx": true, "credit_exhausted_cooldown_buddy": true,
 	"account_failover_limit": true, "min_account_credits": true, "prefer_expiring_credits": true,
-	"refresh_device_info": true, "token_refresh_enabled": true, "native_interval": true,
+	"token_refresh_enabled": true, "native_interval": true,
 	"native_retries": true, "account_rotation_credit_share": true, "first_token_timeout": true,
+	"native_available_tools": true,
 	"billing_window_seconds": true, "billing_scan_seconds": true, "model_catalog_ttl": true,
-	"refresh_interval": true, "reasoning_as_content": true, "reasoning_mapping": true, "strict_tool_args": true,
+	"refresh_interval": true, "reasoning_as_content": true, "reasoning_mapping": true,
 	"prewarm_catalogs":  true,
 	"max_request_bytes": true, "tool_result_max_chars": true, "history_max_chars": true,
-	"history_max_messages": true, "native_history_ratio": true, "text_history_ratio": true,
-	"model_gateway": true, "web_api_base": true, "checkin_auto": true, "checkin_auto_time": true,
+	"history_max_messages": true,
+	"model_gateway":        true, "auth_host": true, "checkin_auto": true, "checkin_auto_time": true,
 	"checkin_ungrouped": true, "account_stagger_seconds": true, "account_jitter_seconds": true,
 	"schedule_jitter_minutes":    true,
 	"token_refresh_margin_hours": true, "keepalive_time": true, "credit_refresh_times": true,
-	"catalog_refresh_time":        true,
-	"native_v5_followup_continue": true,
-	"native_history_chars":        true, "native_history_ttl": true,
-	"account_rotation_idle_seconds": true, "conversation_affinity_ttl": true,
-	"stream_heartbeat": true, "stream_heartbeat_failover": true, "stream_smooth": true, "image_history_ttl": true,
+	"catalog_refresh_time":          true,
+	"account_rotation_idle_seconds": true, "conversation_affinity_ttl": true, "native_history_ttl": true,
+	"stream_heartbeat": true, "stream_heartbeat_failover": true, "stream_smooth": true,
+	"login_app_version": true, "native_app_version": true, "completion_version_code": true,
+	"native_master_key": true,
 }
 
 var settingsPersistMap = map[string]string{
@@ -150,16 +148,12 @@ var settingsRangeRules = map[string]settingRangeRule{
 	"native_retries":                  {0, 10, "原生通道重试次数", ""},
 	"stream_heartbeat":                {0, 3600, "流式心跳间隔", "秒"},
 	"conversation_affinity_ttl":       {0, 30 * config.SecondsPerDay, "会话粘性时长", "秒"},
+	"native_history_ttl":              {3600, 30 * config.SecondsPerDay, "会话续聊时长", "秒"},
 	"account_rotation_idle_seconds":   {0, 30 * config.SecondsPerDay, "账号轮换空闲时长", "秒"},
 	"account_stagger_seconds":         {0, 600, "账号间隔", "秒"},
 	"account_jitter_seconds":          {0, 3600, "随机抖动上限", "秒"},
 	"schedule_jitter_minutes":         {0, 180, "定时抖动", "分钟"},
 	"token_refresh_margin_hours":      {1, 336, "令牌刷新提前量", "小时"},
-	"native_history_chars":            {0, 10000000, "原生通道历史字符上限", ""},
-	"native_history_ttl":              {0, 30 * config.SecondsPerDay, "原生历史缓存时长", "秒"},
-	"image_history_ttl":               {0, 30 * config.SecondsPerDay, "图片历史保留时长", "秒"},
-	"native_history_ratio":            {0, 1, "原生通道历史占比", ""},
-	"text_history_ratio":              {0, 1, "文本通道历史占比", ""},
 }
 
 func formatRangeNumber(v float64) string {
@@ -191,14 +185,14 @@ func (a *Admin) settingsPayload() map[string]any {
 		cfg = &config.Config{}
 	}
 	return map[string]any{
-		"upstream_mode": "ide", "upstream_base_url": cfg.ModelGateway, "web_api_base": cfg.WebAPIBase,
-		"upstream_timeout": 600, "upstream_connect_timeout": 30,
+		"upstream_mode": "ide", "upstream_base_url": cfg.ModelGateway, "upstream_timeout": 600, "upstream_connect_timeout": 30,
 		"ide_version": cfg.IDEVersion, "ide_version_code": cfg.IDEVersionCode,
-		"solo_version_code": cfg.SoloVersionCode, "remote_version_code": cfg.RemoteVersionCode,
-		"work_version_code": cfg.WorkVersionCode, "catalog_function": "chat_v3",
-		"allow_unknown_models": false, "native_tools": cfg.NativeTools, "native_v5": cfg.NativeV5,
-		"native_v5_followup_continue": cfg.NativeV5FollowupContinue,
-		"auto_update":                 cfg.AutoUpdate, "auto_update_scope": cfg.AutoUpdateScope,
+		"completion_version_code": cfg.CompletionVersionCode, "login_app_version": cfg.LoginAppVersion,
+		"native_app_version": cfg.NativeAppVersion, "native_master_key": masked(cfg.NativeMasterKey),
+		"catalog_function":     "chat_v3",
+		"allow_unknown_models": false, "native_tools": true, "native_v5": cfg.NativeV5,
+		"native_continuation": cfg.NativeContinuation, "native_available_tools": cfg.NativeAvailableTools,
+		"auto_update": cfg.AutoUpdate, "auto_update_scope": cfg.AutoUpdateScope,
 		"send_max_tokens": false, "send_reasoning_effort": true, "sse_heartbeat": 0,
 		"model_cache_ttl": cfg.ModelCatalogTTL, "default_concurrency": cfg.DefaultConcurrency,
 		"account_max_concurrency": cfg.DefaultConcurrency, "account_cooldown_seconds": cfg.AccountCooldown,
@@ -206,28 +200,24 @@ func (a *Admin) settingsPayload() map[string]any {
 		"credit_exhausted_cooldown_xhx":   cfg.CreditExhaustedCooldownXhx,
 		"credit_exhausted_cooldown_buddy": cfg.CreditExhaustedCooldownBuddy,
 		"account_failover_limit":          a.effectiveFailoverLimit(), "min_account_credits": cfg.MinAccountCredits,
-		"prefer_expiring_credits": cfg.PreferExpiringCredits, "refresh_device_info": cfg.RefreshDeviceInfo,
+		"prefer_expiring_credits": cfg.PreferExpiringCredits, "refresh_device_info": true,
 		"session_credit_share": round1(cfg.AccountRotationCreditShare * 100),
 		"native_interval":      cfg.NativeInterval, "native_retries": cfg.NativeRetries,
 		"first_token_timeout": cfg.FirstTokenTimeout, "billing_window_seconds": cfg.BillingWindowSeconds,
 		"billing_scan_seconds": cfg.BillingScanSeconds, "session_sticky_ttl": cfg.ConversationAffinityTTL,
 		"conversation_affinity_ttl":     cfg.ConversationAffinityTTL,
+		"native_history_ttl":            cfg.NativeHistoryTTL,
 		"account_rotation_idle_seconds": cfg.AccountRotationIdleSeconds,
-		"native_history_chars":          cfg.NativeHistoryChars, "native_history_ttl": cfg.NativeHistoryTTL,
-		"stream_heartbeat": cfg.StreamHeartbeat, "stream_heartbeat_failover": cfg.StreamHeartbeatFailover,
+		"stream_heartbeat":              cfg.StreamHeartbeat, "stream_heartbeat_failover": cfg.StreamHeartbeatFailover,
 		"stream_smooth":         cfg.StreamSmooth,
-		"image_history_ttl":     cfg.ImageHistoryTTL,
 		"token_refresh_enabled": cfg.TokenRefreshEnabled, "token_refresh_margin": cfg.RefreshWindow,
 		"telemetry_retention_days": 30, "refresh_interval": cfg.RefreshInterval,
 		"reasoning_as_content": cfg.ReasoningAsContent, "reasoning_mapping": cfg.ReasoningMapping,
-		"strict_tool_args": cfg.StrictToolArgs,
-		"global_ide":       cfg.GlobalIDE,
-		"models_list_ide":  cfg.ModelsListIDE, "models_list_solo": cfg.ModelsListSolo,
-		"models_list_remote": cfg.ModelsListRemote, "models_list_work": cfg.ModelsListWork,
+		"strict_tool_args": true,
+		"models_list_ide":  cfg.ModelsListIDE, "models_list_solo": cfg.ModelsListSolo, "models_list_agent": cfg.ModelsListAgent, "models_merge_channels": cfg.ModelsMergeChannels,
 		"prewarm_catalogs":  cfg.PrewarmCatalogs,
 		"max_request_bytes": cfg.MaxRequestBytes, "tool_result_max_chars": cfg.ToolResultMaxChars,
 		"history_max_chars": cfg.HistoryMaxChars, "history_max_messages": cfg.HistoryMaxMessages,
-		"native_history_ratio": cfg.NativeHistoryRatio, "text_history_ratio": cfg.TextHistoryRatio,
 		"model_gateway": cfg.ModelGateway, "auth_host": cfg.TraeAuthHost, "client_id": cfg.TraeClientID,
 		"allow_local_import": cfg.AllowLocalImport, "checkin_auto": cfg.CheckinAuto,
 		"checkin_auto_time": cfg.CheckinAutoTime, "checkin_ungrouped": cfg.CheckinUngrouped,
@@ -257,8 +247,8 @@ func (a *Admin) settingsResponse(r *http.Request) map[string]any {
 			maxSchema = n
 		}
 	}
-	nativeMaster := ""
-	if strings.TrimSpace(os.Getenv("TRAE_MOUTH_NATIVE_MASTER_KEY")) != "" {
+	nativeMaster := masked(cfg.NativeMasterKey)
+	if nativeMaster == "" && strings.TrimSpace(os.Getenv("TRAE_MOUTH_NATIVE_MASTER_KEY")) != "" {
 		nativeMaster = "***"
 	}
 	bridgeTransport := strings.TrimSpace(os.Getenv("TRAE_BRIDGE_TRANSPORT"))
@@ -288,34 +278,30 @@ func (a *Admin) settingsResponse(r *http.Request) map[string]any {
 	}
 	payload := map[string]any{
 		"upstream_mode": "ide", "upstream_base_url": cfg.ModelGateway,
-		"model_gateway": cfg.ModelGateway, "web_api_base": cfg.WebAPIBase, "auth_host": cfg.TraeAuthHost,
+		"model_gateway": cfg.ModelGateway, "auth_host": cfg.TraeAuthHost,
 		"refresh_window": cfg.RefreshWindow, "refresh_interval": cfg.RefreshInterval,
 		"default_concurrency": cfg.DefaultConcurrency, "account_cooldown": cfg.AccountCooldown,
 		"credit_exhausted_cooldown_trae":  cfg.CreditExhaustedCooldownTrae,
 		"credit_exhausted_cooldown_xhx":   cfg.CreditExhaustedCooldownXhx,
 		"credit_exhausted_cooldown_buddy": cfg.CreditExhaustedCooldownBuddy,
 		"account_failover_limit":          a.effectiveFailoverLimit(), "min_account_credits": cfg.MinAccountCredits,
-		"prefer_expiring_credits": cfg.PreferExpiringCredits, "refresh_device_info": cfg.RefreshDeviceInfo,
+		"prefer_expiring_credits": cfg.PreferExpiringCredits, "refresh_device_info": true,
 		"token_refresh_enabled": cfg.TokenRefreshEnabled,
 		"session_credit_share":  round1(cfg.AccountRotationCreditShare * 100),
 		"native_interval":       cfg.NativeInterval, "native_retries": cfg.NativeRetries,
 		"first_token_timeout": cfg.FirstTokenTimeout, "billing_window_seconds": cfg.BillingWindowSeconds,
 		"billing_scan_seconds": cfg.BillingScanSeconds, "model_catalog_ttl": cfg.ModelCatalogTTL,
 		"reasoning_as_content": cfg.ReasoningAsContent, "reasoning_mapping": cfg.ReasoningMapping,
-		"strict_tool_args": cfg.StrictToolArgs,
-		"global_ide":       cfg.GlobalIDE,
-		"native_tools":     cfg.NativeTools, "native_v5": cfg.NativeV5, "auto_update": cfg.AutoUpdate,
-		"native_v5_followup_continue": cfg.NativeV5FollowupContinue,
-		"auto_update_scope":           cfg.AutoUpdateScope, "prewarm_catalogs": cfg.PrewarmCatalogs,
+		"strict_tool_args": true,
+		"native_tools":     true, "native_v5": cfg.NativeV5, "native_continuation": cfg.NativeContinuation,
+		"native_available_tools": cfg.NativeAvailableTools,
+		"auto_update_scope":      cfg.AutoUpdateScope, "prewarm_catalogs": cfg.PrewarmCatalogs,
 		"max_request_bytes":     cfg.MaxRequestBytes,
 		"tool_result_max_chars": cfg.ToolResultMaxChars, "history_max_chars": cfg.HistoryMaxChars,
-		"history_max_messages": cfg.HistoryMaxMessages, "native_history_ratio": cfg.NativeHistoryRatio,
-		"text_history_ratio": cfg.TextHistoryRatio, "models_list_ide": cfg.ModelsListIDE,
-		"models_list_solo": cfg.ModelsListSolo, "models_list_remote": cfg.ModelsListRemote,
-		"models_list_work": cfg.ModelsListWork, "ide_version": cfg.IDEVersion,
-		"ide_version_code": cfg.IDEVersionCode, "solo_version_code": cfg.SoloVersionCode,
-		"remote_version_code": cfg.RemoteVersionCode, "work_version_code": cfg.WorkVersionCode,
-		"allow_local_import": cfg.AllowLocalImport, "client_id": cfg.TraeClientID,
+		"history_max_messages": cfg.HistoryMaxMessages,
+		"models_list_ide":      cfg.ModelsListIDE,
+		"models_list_solo":     cfg.ModelsListSolo, "models_list_agent": cfg.ModelsListAgent, "models_merge_channels": cfg.ModelsMergeChannels, "ide_version": cfg.IDEVersion,
+		"ide_version_code": cfg.IDEVersionCode, "allow_local_import": cfg.AllowLocalImport, "client_id": cfg.TraeClientID,
 		"checkin_auto": cfg.CheckinAuto, "checkin_auto_time": cfg.CheckinAutoTime,
 		"checkin_ungrouped": cfg.CheckinUngrouped, "account_stagger_seconds": cfg.AccountStaggerSeconds,
 		"account_jitter_seconds":     cfg.AccountJitterSeconds,
@@ -327,13 +313,13 @@ func (a *Admin) settingsResponse(r *http.Request) map[string]any {
 		"stream_heartbeat_failover":     cfg.StreamHeartbeatFailover,
 		"stream_smooth":                 cfg.StreamSmooth,
 		"conversation_affinity_ttl":     cfg.ConversationAffinityTTL,
+		"native_history_ttl":            cfg.NativeHistoryTTL,
 		"account_rotation_idle_seconds": cfg.AccountRotationIdleSeconds,
 		"account_rotation_credit_share": cfg.AccountRotationCreditShare,
-		"native_history_chars":          cfg.NativeHistoryChars, "native_history_ttl": cfg.NativeHistoryTTL,
-		"image_history_ttl": cfg.ImageHistoryTTL,
-		"trae_web_origin":   cfg.TraeWebOrigin,
-		"usage_api_host":    cfg.UsageAPIHost, "login_app_version": cfg.LoginAppVersion,
-		"native_app_version": cfg.NativeAppVersion, "public_base_url": cfg.PublicBaseURL,
+		"trae_web_origin":               cfg.TraeWebOrigin,
+		"usage_api_host":                cfg.UsageAPIHost, "login_app_version": cfg.LoginAppVersion,
+		"completion_version_code": cfg.CompletionVersionCode,
+		"native_app_version":      cfg.NativeAppVersion, "public_base_url": cfg.PublicBaseURL,
 		"cookie_secure": cfg.CookieSecure, "trust_proxy": cfg.TrustProxy,
 		"disable_self_update": cfg.DisableSelfUpdate, "log_level": cfg.LogLevel,
 		"admin_username": cfg.AdminUsername, "admin_password": masked(cfg.AdminPassword),
@@ -347,7 +333,7 @@ func (a *Admin) settingsResponse(r *http.Request) map[string]any {
 	resp := map[string]any{
 		"ok": true, "version": a.version(), "relay": a.relayBase(r),
 		"auth_host": cfg.TraeAuthHost, "model_gateway": cfg.ModelGateway,
-		"web_api_base": cfg.WebAPIBase, "refresh_window": cfg.RefreshWindow,
+		"refresh_window":   cfg.RefreshWindow,
 		"refresh_interval": cfg.RefreshInterval, "default_concurrency": cfg.DefaultConcurrency,
 		"allow_local_import": cfg.AllowLocalImport, "client_id": cfg.TraeClientID,
 		"settings": payload, "raw": payload,
@@ -606,9 +592,6 @@ func (a *Admin) applySettingValue(key string, value any, sideEffects bool) (any,
 	case "prefer_expiring_credits":
 		cfg.PreferExpiringCredits = asBool(value)
 		return cfg.PreferExpiringCredits, nil
-	case "refresh_device_info":
-		cfg.RefreshDeviceInfo = asBool(value)
-		return cfg.RefreshDeviceInfo, nil
 	case "token_refresh_enabled":
 		cfg.TokenRefreshEnabled = asBool(value)
 		return cfg.TokenRefreshEnabled, nil
@@ -709,21 +692,8 @@ func (a *Admin) applySettingValue(key string, value any, sideEffects bool) (any,
 		}
 		cfg.HistoryMaxMessages = clampInt(n, 0, 1000)
 		return cfg.HistoryMaxMessages, nil
-	case "native_history_chars":
-		n, err := intOf()
-		if err != nil {
-			return value, err
-		}
-		cfg.NativeHistoryChars = clampInt(n, 0, 10000000)
-		return cfg.NativeHistoryChars, nil
-	case "native_history_ttl":
-		n, err := intOf()
-		if err != nil {
-			return value, err
-		}
-		cfg.NativeHistoryTTL = clampInt(n, 0, 30*config.SecondsPerDay)
-		return cfg.NativeHistoryTTL, nil
 	case "account_rotation_idle_seconds":
+		// Buddy / Xhx 始终按空闲换号；Trae 仅在「服务端续聊」关闭时读取此值（旧规则）。
 		n, err := intOf()
 		if err != nil {
 			return value, err
@@ -737,6 +707,14 @@ func (a *Admin) applySettingValue(key string, value any, sideEffects bool) (any,
 		}
 		cfg.ConversationAffinityTTL = clampInt(n, 0, 30*config.SecondsPerDay)
 		return cfg.ConversationAffinityTTL, nil
+	case "native_history_ttl":
+		// 「服务端续聊」开启时路由粘性 TTL 取此值；关闭时仅作为原生会话历史保留时长。
+		n, err := intOf()
+		if err != nil {
+			return value, err
+		}
+		cfg.NativeHistoryTTL = clampInt(n, 3600, 30*config.SecondsPerDay)
+		return cfg.NativeHistoryTTL, nil
 	case "stream_heartbeat":
 		n, err := intOf()
 		if err != nil {
@@ -750,67 +728,67 @@ func (a *Admin) applySettingValue(key string, value any, sideEffects bool) (any,
 	case "stream_smooth":
 		cfg.StreamSmooth = asBool(value)
 		return cfg.StreamSmooth, nil
-	case "image_history_ttl":
-		n, err := intOf()
-		if err != nil {
-			return value, err
-		}
-		cfg.ImageHistoryTTL = clampInt(n, 0, 30*config.SecondsPerDay)
-		return cfg.ImageHistoryTTL, nil
-	case "native_history_ratio", "text_history_ratio":
-		f, err := floatOf()
-		if err != nil {
-			return value, err
-		}
-		f = round4(clampFloat(f, 0, 1))
-		if key == "native_history_ratio" {
-			cfg.NativeHistoryRatio = f
-		} else {
-			cfg.TextHistoryRatio = f
-		}
-		return f, nil
-	case "global_ide":
-		cfg.GlobalIDE = asBool(value)
-		return cfg.GlobalIDE, nil
-	case "native_tools":
-		cfg.NativeTools = asBool(value)
-		return cfg.NativeTools, nil
 	case "native_v5":
 		cfg.NativeV5 = asBool(value)
 		return cfg.NativeV5, nil
-	case "native_v5_followup_continue":
-		cfg.NativeV5FollowupContinue = asBool(value)
-		return cfg.NativeV5FollowupContinue, nil
+	case "native_continuation":
+		cfg.NativeContinuation = asBool(value)
+		return cfg.NativeContinuation, nil
 	case "reasoning_as_content":
 		cfg.ReasoningAsContent = asBool(value)
 		return cfg.ReasoningAsContent, nil
 	case "reasoning_mapping":
 		cfg.ReasoningMapping = asBool(value)
 		return cfg.ReasoningMapping, nil
-	case "strict_tool_args":
-		cfg.StrictToolArgs = asBool(value)
-		return cfg.StrictToolArgs, nil
 	case "models_list_ide":
 		cfg.ModelsListIDE = asBool(value)
 		return cfg.ModelsListIDE, nil
 	case "models_list_solo":
 		cfg.ModelsListSolo = asBool(value)
 		return cfg.ModelsListSolo, nil
-	case "models_list_remote":
-		cfg.ModelsListRemote = asBool(value)
-		return cfg.ModelsListRemote, nil
-	case "models_list_work":
-		cfg.ModelsListWork = asBool(value)
-		return cfg.ModelsListWork, nil
+	case "models_list_agent":
+		cfg.ModelsListAgent = asBool(value)
+		return cfg.ModelsListAgent, nil
+	case "models_merge_channels":
+		cfg.ModelsMergeChannels = asBool(value)
+		return cfg.ModelsMergeChannels, nil
 	case "prewarm_catalogs":
 		cfg.PrewarmCatalogs = asBool(value)
 		return cfg.PrewarmCatalogs, nil
+	case "native_available_tools":
+		var raw string
+		switch v := value.(type) {
+		case nil:
+			raw = ""
+		case string:
+			raw = v
+		case []string:
+			raw = strings.Join(v, ",")
+		case []any:
+			parts := make([]string, 0, len(v))
+			for _, item := range v {
+				s, ok := item.(string)
+				if !ok {
+					return value, errors.New("native_available_tools 数组元素需为字符串")
+				}
+				parts = append(parts, s)
+			}
+			raw = strings.Join(parts, ",")
+		default:
+			return value, errors.New("native_available_tools 需为字符串或字符串数组")
+		}
+		cfg.NativeAvailableTools = config.FormatToolNameList(config.ParseToolNameList(raw))
+		return cfg.NativeAvailableTools, nil
 	case "model_gateway":
 		cfg.ModelGateway = strings.TrimRight(asString(value), "/")
 		return cfg.ModelGateway, nil
-	case "web_api_base":
-		cfg.WebAPIBase = strings.TrimRight(asString(value), "/")
-		return cfg.WebAPIBase, nil
+	case "auth_host":
+		text := strings.TrimRight(strings.TrimSpace(asString(value)), "/")
+		if text != "" && !strings.HasPrefix(text, "http://") && !strings.HasPrefix(text, "https://") {
+			return value, errors.New("认证服务地址需以 http:// 或 https:// 开头")
+		}
+		cfg.TraeAuthHost = text
+		return cfg.TraeAuthHost, nil
 	case "checkin_auto":
 		cfg.CheckinAuto = asBool(value)
 		return cfg.CheckinAuto, nil
@@ -821,6 +799,10 @@ func (a *Admin) applySettingValue(key string, value any, sideEffects bool) (any,
 		cfg.CheckinUngrouped = asBool(value)
 		return cfg.CheckinUngrouped, nil
 	case "auto_update":
+		if cfg.InstallerManaged {
+			cfg.AutoUpdate = false
+			return false, nil
+		}
 		cfg.AutoUpdate = asBool(value)
 		return cfg.AutoUpdate, nil
 	case "auto_update_scope":
@@ -898,25 +880,43 @@ func (a *Admin) applySettingValue(key string, value any, sideEffects bool) (any,
 		}
 		cfg.IDEVersion = text
 		return text, nil
-	case "ide_version_code", "solo_version_code", "remote_version_code", "work_version_code":
+	case "login_app_version", "native_app_version":
+		text := strings.TrimSpace(asString(value))
+		if text != "" && !versionRe.MatchString(text) {
+			return value, errors.New(key + " 版本号需写成 3.4.46 这种格式")
+		}
+		if key == "login_app_version" {
+			cfg.LoginAppVersion = text
+		} else {
+			cfg.NativeAppVersion = text
+		}
+		return text, nil
+	case "completion_version_code":
+		text := strings.TrimSpace(asString(value))
+		for _, ch := range text {
+			if ch < '0' || ch > '9' {
+				return value, errors.New("completion_version_code 版本码只能填数字；留空回退默认版本码")
+			}
+		}
+		cfg.CompletionVersionCode = text
+		return text, nil
+	case "native_master_key":
+		text := strings.TrimSpace(asString(value))
+		if text != "" && !config.ValidNativeMasterKey(text) {
+			return value, errors.New("native_master_key 需为 64 位 hex 或 32 字节 base64 密钥")
+		}
+		cfg.NativeMasterKey = text
+		return cfg.NativeMasterKey, nil
+	case "ide_version_code":
 		text := strings.TrimSpace(asString(value))
 		if text != "" {
 			for _, ch := range text {
 				if ch < '0' || ch > '9' {
-					return value, errors.New("版本码只能填数字；0 或留空表示该通道不发版本码头")
+					return value, errors.New("版本码只能填数字；留空表示不发版本码头（IDE/SOLO/AGENT 共用）")
 				}
 			}
 		}
-		switch key {
-		case "ide_version_code":
-			cfg.IDEVersionCode = text
-		case "solo_version_code":
-			cfg.SoloVersionCode = text
-		case "remote_version_code":
-			cfg.RemoteVersionCode = text
-		case "work_version_code":
-			cfg.WorkVersionCode = text
-		}
+		cfg.IDEVersionCode = text
 		if sideEffects {
 			if a.db != nil && a.db.Write() != nil {
 				_, _ = a.db.Write().ExecContext(context.Background(), "DELETE FROM model_catalog_snapshot")

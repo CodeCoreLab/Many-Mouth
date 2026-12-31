@@ -930,6 +930,52 @@ func (s *Store) ApplyCreditUsage(ctx context.Context, accountID string, data map
 	return nil, usedToday, nil
 }
 
+// CreditRestoreBalanceThreshold 是积分用尽停用态自动解除的余额门槛：
+// 只有当积分刷新看到余额大于 500 时才自动恢复，避免刚够一点积分就放行又立刻耗尽。
+const CreditRestoreBalanceThreshold = 500.0
+
+// MarkCreditsExhaustedIfZero 在积分刷新后按余额同步账号状态，让 0 积分账号立刻在面板上
+// 显示为「用尽·仅签到」，而不是等到某次请求撞上 4008 才被 MarkFailure 停用。
+//
+//   - balance <= 0：账号当前是 active 或 cooldown（即未被手动停用，也不是待重登/已失效）时，
+//     按积分耗尽停用：status=disabled、reason=积分用尽、cooldown_until=now+cooldownSeconds，
+//     与 MarkFailure 的 creditsExhausted 分支保持同一状态形态（停用模型请求，但签到仍照常进行）。
+//   - balance > CreditRestoreBalanceThreshold（500）：账号正处于积分耗尽停用态
+//     （disabled 且带 cooldown_until）时恢复为 active；余额在 (0, 500] 之间保持停用，
+//     等停用到期（默认 7 天）或后续刷新余额超过 500 再恢复。
+//     手动停用（cooldown_until<=0）、待重登、已失效的账号不受影响。
+//
+// 未命中任何分支时不写库、不记事件，避免每次刷新都产生状态噪音。
+func (s *Store) MarkCreditsExhaustedIfZero(ctx context.Context, accountID string, balance float64, cooldownSeconds int64) error {
+	if s == nil || accountID == "" {
+		return nil
+	}
+	rec, err := s.Get(ctx, accountID)
+	if err != nil || rec == nil {
+		return err
+	}
+	if balance <= 0 {
+		switch rec.Status {
+		case StatusActive, StatusCooldown:
+			if cooldownSeconds <= 0 {
+				cooldownSeconds = int64(config.DefaultCreditExhaustedCooldownSeconds)
+			}
+			if err := s.SetStatus(ctx, accountID, StatusDisabled, "积分用尽", time.Now().Unix()+cooldownSeconds); err != nil {
+				return err
+			}
+			return s.LogEvent(ctx, accountID, "credit_exhausted", "balance=0")
+		}
+		return nil
+	}
+	if balance > CreditRestoreBalanceThreshold && rec.Status == StatusDisabled && rec.CooldownUntil > 0 {
+		if err := s.SetStatus(ctx, accountID, StatusActive, "", 0); err != nil {
+			return err
+		}
+		return s.LogEvent(ctx, accountID, "credit_restored", fmt.Sprintf("balance=%.2f", balance))
+	}
+	return nil
+}
+
 // ReadBalance 从权益接口返回里读取总余额。
 func ReadBalance(data map[string]any) (float64, bool) {
 	if data == nil {

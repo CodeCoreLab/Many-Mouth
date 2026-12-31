@@ -477,6 +477,60 @@ func (s *Store) UnbindConversationAccount(ctx context.Context, conversationKey s
 	return affErr
 }
 
+// RecordConversationAccount 把账号记入对话“曾绑定账号”集合（按 conversation_key + account_id 去重），
+// 供 Router 判断单个对话是否已绑定过太多不同账号。purgeBefore>0 时顺带清理过期行。
+func (s *Store) RecordConversationAccount(ctx context.Context, conversationKey, accountID string, purgeBefore int64) error {
+	if conversationKey == "" || accountID == "" {
+		return nil
+	}
+	db, err := s.writer()
+	if err != nil {
+		return err
+	}
+	now := time.Now().Unix()
+	if _, err := db.ExecContext(ctx, `
+INSERT INTO conversation_account_history(conversation_key, account_id, updated_at)
+VALUES(?,?,?) ON CONFLICT(conversation_key, account_id) DO UPDATE SET
+updated_at=excluded.updated_at`, conversationKey, accountID, now); err != nil {
+		return err
+	}
+	if purgeBefore > 0 {
+		_, _ = db.ExecContext(ctx, "DELETE FROM conversation_account_history WHERE updated_at < ?", purgeBefore)
+	}
+	return nil
+}
+
+// ConversationBoundAccounts 返回对话曾绑定过的不同账号数量。
+func (s *Store) ConversationBoundAccounts(ctx context.Context, conversationKey string) int {
+	if conversationKey == "" {
+		return 0
+	}
+	db, err := s.reader()
+	if err != nil {
+		return 0
+	}
+	var n int
+	_ = db.QueryRowContext(ctx,
+		"SELECT COUNT(DISTINCT account_id) FROM conversation_account_history WHERE conversation_key = ?",
+		conversationKey).Scan(&n)
+	return n
+}
+
+// ConversationHasBoundAccount 判断账号是否已在对话的“曾绑定账号”集合中。
+func (s *Store) ConversationHasBoundAccount(ctx context.Context, conversationKey, accountID string) bool {
+	if conversationKey == "" || accountID == "" {
+		return false
+	}
+	db, err := s.reader()
+	if err != nil {
+		return false
+	}
+	var one int
+	return db.QueryRowContext(ctx,
+		"SELECT 1 FROM conversation_account_history WHERE conversation_key = ? AND account_id = ? LIMIT 1",
+		conversationKey, accountID).Scan(&one) == nil
+}
+
 // SetStatus 更新账号状态并记录一条事件日志。
 func (s *Store) SetStatus(ctx context.Context, accountID, status, reason string, cooldownUntil int64) error {
 	db, err := s.writer()

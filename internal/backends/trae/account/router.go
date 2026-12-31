@@ -22,6 +22,8 @@ var ErrNoAccount = errors.New("trae: no available account")
 const (
 	// 对话粘性默认保留 24 小时。
 	defaultAffinityTTL = config.SecondsPerDay
+	// defaultMaxConversationAccounts 是单个对话生命周期内最多绑定多少个不同账号。
+	defaultMaxConversationAccounts = 5
 )
 
 // RouterOptions 控制选号策略。
@@ -35,9 +37,21 @@ type RouterOptions struct {
 	// PreferExpiring 新对话优先挑有临期积分的账号。
 	PreferExpiring bool
 	ExpiringWindow int64
-	// RotationIdleSeconds / RotationCreditShare 控制粘性会话何时轮转。
+	// MaxConversationAccounts 限制单个对话生命周期内最多绑定多少个不同账号；
+	// 达到上限后不再对新的账号建立粘性（请求仍可正常选号，只是走全量重放）。
+	MaxConversationAccounts int
+	// RotationIdleSeconds 是旧版“空闲换号”阈值：绑定账号超过此时长没有新请求就断开粘性。
+	// 仅在 ContinuationMode=false（旧规则）时生效；服务端续聊开启时忽略。
 	RotationIdleSeconds int64
+	// RotationCreditShare 是旧版“消耗占比换号”阈值（0–1）：同一会话在绑定账号上累计消耗
+	// 达到其余额此比例后断开粘性；0 表示不按比例换号。
+	// 同样仅在 ContinuationMode=false（旧规则）时生效；服务端续聊开启时忽略。
 	RotationCreditShare float64
+	// ContinuationMode 选择粘性规则集：true（续聊开启）只在 AffinityTTL 到期或余额耗尽时断开；
+	// false（旧规则）额外按 RotationIdleSeconds 空闲换号。
+	// bool 零值是 false，所以 Provider 必须始终显式传入 cfg.NativeContinuation；
+	// 直接构造 RouterOptions 的调用方（测试）未设置时按旧规则处理。
+	ContinuationMode bool
 	// Shared=true 时在途计数写 SQLite（多 worker 共享容量），否则只放内存。
 	Shared bool
 	Now    func() int64
@@ -70,6 +84,9 @@ func NewRouter(store *Store, opts RouterOptions) *Router {
 	}
 	if opts.DefaultConcurrency <= 0 {
 		opts.DefaultConcurrency = 3
+	}
+	if opts.MaxConversationAccounts <= 0 {
+		opts.MaxConversationAccounts = defaultMaxConversationAccounts
 	}
 	if opts.Now == nil {
 		opts.Now = func() int64 { return time.Now().Unix() }
@@ -152,6 +169,16 @@ func (r *Router) touchLeases() {
 	_ = r.store.TouchLeases(ctx, ids)
 }
 
+// AffinityTTL 返回当前生效的会话粘性 TTL（秒），供管理端/测试核对续聊开关联动结果。
+func (r *Router) AffinityTTL() int64 {
+	if r == nil {
+		return 0
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.opts.AffinityTTL
+}
+
 // Configure 热更新选号参数（对齐 admin PATCH 后无需重启）。
 func (r *Router) Configure(opts RouterOptions) {
 	if r == nil {
@@ -168,6 +195,9 @@ func (r *Router) Configure(opts RouterOptions) {
 	}
 	if opts.DefaultConcurrency <= 0 {
 		opts.DefaultConcurrency = 3
+	}
+	if opts.MaxConversationAccounts <= 0 {
+		opts.MaxConversationAccounts = defaultMaxConversationAccounts
 	}
 	r.mu.Lock()
 	if opts.Now == nil {
@@ -372,6 +402,7 @@ func (r *Router) Pick(ctx context.Context, policy model.PickPolicy) (*AccountRec
 }
 
 // BindConversation 记录会话粘性绑定；调用方应在上游请求成功后再调用。
+// 绑定同时会把该账号记入对话的“曾绑定账号”集合，用于 MaxConversationAccounts 上限判断。
 func (r *Router) BindConversation(ctx context.Context, conversationKey, accountID string) {
 	if r == nil || conversationKey == "" || accountID == "" {
 		return
@@ -381,6 +412,23 @@ func (r *Router) BindConversation(ctx context.Context, conversationKey, accountI
 		purge = r.now() - r.opts.AffinityTTL
 	}
 	_ = r.store.BindConversationAccount(ctx, conversationKey, accountID, purge)
+	// 只在“未超上限”或“该账号本就在集合内”时把它记入曾绑定集合：
+	// 达到上限后新账号不再进入集合，也就不会形成新的粘性。
+	if max := r.opts.MaxConversationAccounts; max > 0 {
+		if r.store.ConversationBoundAccounts(ctx, conversationKey) >= max &&
+			!r.store.ConversationHasBoundAccount(ctx, conversationKey, accountID) {
+			return
+		}
+	}
+	_ = r.store.RecordConversationAccount(ctx, conversationKey, accountID, purge)
+}
+
+// ConversationBoundAccounts 返回对话生命周期内曾绑定过的不同账号数量。
+func (r *Router) ConversationBoundAccounts(ctx context.Context, conversationKey string) int {
+	if r == nil || r.store == nil || conversationKey == "" {
+		return 0
+	}
+	return r.store.ConversationBoundAccounts(ctx, conversationKey)
 }
 
 func concurrencyOf(rec AccountRecord, def int) int {
@@ -399,24 +447,66 @@ func (r *Router) affinityOrRotate(ctx context.Context, conversationKey string) s
 		return ""
 	}
 	now := r.now()
+	// 续聊开启时粘性只在两种情况下断开：超过 AffinityTTL 没有新请求，或绑定账号余额已耗尽。
+	// 不按“空闲 / 消耗占比”轮转：服务端续聊（history_id_list）绑定在账号上，
+	// 换号就会丢掉上游上下文，所以只要有可续聊会话就尽量保持同一账号。
 	if r.opts.AffinityTTL > 0 && now-updatedAt > r.opts.AffinityTTL {
 		_ = r.store.UnbindConversationAccount(ctx, conversationKey)
 		return ""
 	}
-	if r.opts.RotationIdleSeconds > 0 && now-updatedAt > r.opts.RotationIdleSeconds {
+	// 旧规则（服务端续聊关闭）：空闲超过 RotationIdleSeconds 就断开粘性，下次请求重新选号。
+	// 这是续聊开启前的行为，保留为一个开关以便上游放宽限制时切回。
+	if !r.opts.ContinuationMode && r.opts.RotationIdleSeconds > 0 && now-updatedAt > r.opts.RotationIdleSeconds {
+		_ = r.store.UnbindConversationAccount(ctx, conversationKey)
 		return ""
 	}
 	balance := r.store.AccountCreditBalance(ctx, bound)
 	if balance != nil && *balance <= 0 {
 		return ""
 	}
-	if r.opts.RotationCreditShare > 0 {
+	// 旧规则（服务端续聊关闭）：同一会话在该账号上累计消耗达到其余额的 RotationCreditShare
+	// 比例就断开粘性，下次请求重新选号。续聊开启时忽略——history_id_list 绑定在账号上，
+	// 换号会丢掉上游上下文，所以只要有可续聊会话就尽量保持同一账号。
+	if !r.opts.ContinuationMode && r.opts.RotationCreditShare > 0 {
 		used := r.store.ConversationCredits(ctx, conversationKey, bound)
 		if used > 0 && balance != nil && used >= *balance*r.opts.RotationCreditShare {
 			return ""
 		}
 	}
+	// 对话已绑定过太多不同账号时，不再让“新账号”形成粘性，避免上下文在账号间来回丢；
+	// 绑定账号本身已在集合内（即仍是它）则照常返回，保证已建立的粘性不被自己踢掉。
+	if max := r.opts.MaxConversationAccounts; max > 0 {
+		if !r.store.ConversationHasBoundAccount(ctx, conversationKey, bound) &&
+			r.store.ConversationBoundAccounts(ctx, conversationKey) >= max {
+			return ""
+		}
+	}
 	return bound
+}
+
+// ShouldCompressSwitch 判断本次全量重放是否属于「闸值换号」：对话原本粘在另一个账号上，
+// 而那个账号余额已低于最低积分闸值（或已耗尽），说明换号是积分原因触发的主动换号，
+// 新账号拿不到服务端上下文，重放应走网关侧压缩而不是单纯裁切。
+func (r *Router) ShouldCompressSwitch(ctx context.Context, conversationKey, currentAccountID string) bool {
+	if r == nil || r.store == nil || conversationKey == "" || currentAccountID == "" {
+		return false
+	}
+	r.mu.Lock()
+	minCredits := r.opts.MinCredits
+	ttl := r.opts.AffinityTTL
+	r.mu.Unlock()
+	prev := r.store.ConversationAccount(ctx, conversationKey, ttl)
+	if prev == "" || prev == currentAccountID {
+		return false
+	}
+	balance := r.store.AccountCreditBalance(ctx, prev)
+	if balance == nil {
+		return false
+	}
+	if *balance <= 0 {
+		return true
+	}
+	return minCredits > 0 && *balance < minCredits
 }
 
 // selectIndex 选出最空闲且未满容量的账号；全满时退回最空闲的账号。
@@ -584,6 +674,9 @@ func (r *Router) MarkFailure(ctx context.Context, accountID string, err error) {
 		return
 	}
 	switch {
+	case code == "4011" || strings.Contains(reason, "access_rejected"):
+		// 4011 / U002 风控拒绝或设备限流不是登录失效，进冷却而不是要求重新登录。
+		_ = r.store.SetStatus(ctx, accountID, StatusCooldown, detail, r.now()+r.opts.CooldownSeconds)
 	case status == http.StatusUnauthorized || status == http.StatusForbidden || LoginInvalidCodes[code]:
 		_ = r.store.SetStatus(ctx, accountID, StatusRelogin, detail, 0)
 	case status == http.StatusTooManyRequests || status >= http.StatusInternalServerError || status == 0:

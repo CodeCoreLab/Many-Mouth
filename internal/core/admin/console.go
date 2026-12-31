@@ -294,7 +294,6 @@ func (a *Admin) handleModels(w http.ResponseWriter, r *http.Request) {
 		if catalog != nil && hasSnapshot {
 			catalogs = append(catalogs, catalog)
 		}
-		globalIDE := a.cfg != nil && a.cfg.GlobalIDE
 		merged := map[string]map[string]any{}
 		for _, cat := range catalogs {
 			groups, _ := cat["groups"].(map[string]any)
@@ -303,11 +302,8 @@ func (a *Admin) handleModels(w http.ResponseWriter, r *http.Request) {
 				if !ok {
 					continue
 				}
-				if globalIDE {
-					if channel != "ide" && channel != "solo" {
-						continue
-					}
-				} else if channel != "remote" && channel != "work" && channel != "ide" && channel != "solo" {
+
+				if channel != "ide" && channel != "solo" {
 					continue
 				}
 				models, _ := group["models"].([]any)
@@ -853,6 +849,24 @@ func (a *Admin) maintenanceRunning(ctx context.Context, job string) bool {
 	return false
 }
 
+// maintenanceCurrent 返回维护任务当前正在处理的账号 ID（没有则返回空串）。
+func (a *Admin) maintenanceCurrent(ctx context.Context, job string) string {
+	if a.trae == nil {
+		return ""
+	}
+	st := a.trae.MaintenanceStatus(ctx)
+	if st == nil {
+		return ""
+	}
+	switch current := st["current"].(type) {
+	case map[string]string:
+		return current[job]
+	case map[string]any:
+		return asString(current[job])
+	}
+	return ""
+}
+
 // todayUsageCreditsByAccount 汇总各账号今天逐请求账单累计的积分消耗，
 // provider 为空时统计全部后端；指定后端时只统计该后端，避免仪表盘串数据。
 func (a *Admin) todayUsageCreditsByAccount(ctx context.Context, now time.Time, provider string) map[string]float64 {
@@ -908,6 +922,7 @@ func (a *Admin) allCredits(ctx context.Context, refresh bool, poolID, accountID 
 	}
 	records, _ := p.ListAccounts(ctx)
 	todayCredits := a.todayUsageCreditsByAccount(ctx, time.Now(), credit.ProviderTrae)
+	currentAccount := a.maintenanceCurrent(ctx, "credits")
 	items := make([]map[string]any, 0)
 	for _, rec := range records {
 		usedToday, hasUsage := todayCredits[rec.ID]
@@ -930,6 +945,7 @@ func (a *Admin) allCredits(ctx context.Context, refresh bool, poolID, accountID 
 			"account_id": rec.ID, "account_label": label, "plan": rec.Plan,
 			"balance": cached["balance"], "used_today": round4(usedToday),
 			"updated_at": asInt64(cached["updated_at"]), "expiring": expiring,
+			"refreshing": currentAccount != "" && currentAccount == rec.ID,
 			"ok": true, "message": "",
 		})
 	}
@@ -958,7 +974,8 @@ func (a *Admin) allCredits(ctx context.Context, refresh bool, poolID, accountID 
 		accountsOut = append(accountsOut, map[string]any{
 			"account_id": item["account_id"], "account_label": item["account_label"],
 			"plan": item["plan"], "balance": item["balance"], "used_today": item["used_today"],
-			"expiring": item["expiring"], "ok": item["ok"], "message": item["message"],
+			"expiring": item["expiring"], "refreshing": item["refreshing"],
+			"ok": item["ok"], "message": item["message"],
 		})
 	}
 	refreshing := started || a.maintenanceRunning(ctx, "credits")

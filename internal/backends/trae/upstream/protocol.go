@@ -18,21 +18,17 @@ import (
 //   - 设备与风控/masticate -> account/models.go、account/aha_register.go、upstream/native_agent.go
 //
 // 有意偏离官方客户端的点（不要误改回）：
-//   - Model/agent VersionCode defaults to 20261222; completion/RTC endpoints use 20260212 (2026-12-26 dynamic capture).
+//   - Model/agent VersionCode defaults to 20261224; completion/RTC endpoints use 20260212 (2026-12-29 dynamic capture).
 //   - 签到 x-device-id 使用 blake2s(identity, generation) 生成，用于限流后换设备号。
 const (
 	// 以下常量统一定义在 config/trae_protocol.go，这里仅保留兼容导出。
 	DefaultModelGateway          = config.TraeDefaultModelGateway
-	DefaultWebAPIBase            = config.TraeDefaultWebAPIBase
 	DefaultAuthHost              = config.TraeDefaultAuthHost
 	DefaultClientID              = config.TraeDefaultClientID
 	DefaultIDEVersion            = config.TraeDefaultIDEVersion
 	DefaultIDEVersionCode        = config.TraeDefaultIDEVersionCode
-	DefaultSoloVersionCode       = config.TraeDefaultSoloVersionCode
 	DefaultCompletionVersionCode = config.TraeDefaultCompletionVersionCode
 	DefaultTronBuildVersion      = config.TraeDefaultTronBuildVersion
-	DefaultRemoteVersionCode     = config.TraeDefaultRemoteVersionCode
-	DefaultWorkVersionCode       = config.TraeDefaultWorkVersionCode
 	DefaultAppID                 = config.TraeDefaultAppID
 	DefaultWebOrigin             = config.TraeDefaultWebOrigin
 	DefaultUsageAPIHost          = config.TraeDefaultUsageAPIHost
@@ -50,13 +46,9 @@ const (
 // Endpoints 保存上游地址与通道版本码。
 type Endpoints struct {
 	ModelGateway          string
-	WebAPIBase            string
 	IDEVersion            string
 	IDEVersionCode        string
-	SoloVersionCode       string
 	CompletionVersionCode string
-	RemoteVersionCode     string
-	WorkVersionCode       string
 	AppID                 string
 }
 
@@ -64,13 +56,9 @@ func DefaultEndpoints() Endpoints {
 	p := config.DefaultTraeProfile()
 	return Endpoints{
 		ModelGateway:          p.ModelGateway,
-		WebAPIBase:            p.WebAPIBase,
 		IDEVersion:            p.IDEVersion,
 		IDEVersionCode:        p.IDEVersionCode,
-		SoloVersionCode:       p.SoloVersionCode,
 		CompletionVersionCode: p.CompletionVersionCode,
-		RemoteVersionCode:     p.RemoteVersionCode,
-		WorkVersionCode:       p.WorkVersionCode,
 		AppID:                 p.AppID,
 	}
 }
@@ -80,13 +68,9 @@ func EndpointsFromConfig(cfg *config.Config) Endpoints {
 	p := cfg.TraeProfile()
 	return Endpoints{
 		ModelGateway:          strings.TrimRight(p.ModelGateway, "/"),
-		WebAPIBase:            strings.TrimRight(p.WebAPIBase, "/"),
 		IDEVersion:            p.IDEVersion,
 		IDEVersionCode:        p.IDEVersionCode,
-		SoloVersionCode:       p.SoloVersionCode,
 		CompletionVersionCode: p.CompletionVersionCode,
-		RemoteVersionCode:     p.RemoteVersionCode,
-		WorkVersionCode:       p.WorkVersionCode,
 		AppID:                 p.AppID,
 	}
 }
@@ -96,10 +80,7 @@ func EndpointsFromConfig(cfg *config.Config) Endpoints {
 func (e Endpoints) profile() config.TraeProfile {
 	return config.TraeProfile{
 		IDEVersionCode:        e.IDEVersionCode,
-		SoloVersionCode:       e.SoloVersionCode,
 		CompletionVersionCode: e.CompletionVersionCode,
-		RemoteVersionCode:     e.RemoteVersionCode,
-		WorkVersionCode:       e.WorkVersionCode,
 	}
 }
 

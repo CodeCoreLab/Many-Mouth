@@ -29,7 +29,7 @@ import (
 )
 
 const (
-	apiOrigin     = "https://xiaohuanxiong.com"
+	apiOrigin     = "https://www.xiaohuanxiong.com"
 	authPrefix    = "/api/web/auth/v1"
 	iamPrefix     = "/api/iam/v1"
 	pointsPrefix  = "/api/web/points/v1"
@@ -43,10 +43,12 @@ const (
 	clientVersionV = "v1.3.7"
 	clientPlatform = "desktop-windows"
 	clientOS       = "windows"
-	// 对话身份头固定对齐官方 Windows 桌面客户端，不跟随网关所在系统。
+	// 对话身份头对齐插件实测可用的桌面端内置 box-agent（客户端 1.3.0 / openai-python 2.8.0），
+	// 与渲染层业务接口的 1.3.7 头分开。
+	chatClientVersionV  = "v1.3.0"
 	agentClientPlatform = "desktop-windows-x64"
 	defaultAgentOS      = "10.0.22631"
-	agentPythonVersion  = "3.12.0"
+	agentPythonVersion  = "3.12.13"
 	defaultNation       = "86"
 	mobilePlatform      = "app-android"
 	mobileVersion       = "v1.1.4"
@@ -202,7 +204,7 @@ func (c *apiClient) clientFor(ctx context.Context, timeout time.Duration) (*http
 const (
 	rendererClientPage  = "local-agent"
 	desktopBrowserUA    = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) 商汤小浣熊/1.3.7 Chrome/146.0.7680.72 Electron/41.0.1 Safari/537.36"
-	sdkReadTimeoutValue = "600.0"
+	sdkReadTimeoutValue = "1200.0"
 )
 
 // nodeHeaders 对齐 1.3.7 Electron 渲染层/主进程实际发送的浏览器形态请求头，不再使用 node UA。
@@ -268,11 +270,8 @@ func clientHeaders(origin, org, osVersion string) map[string]string {
 	h := map[string]string{
 		"x-client-name":     "@raccoon/office-desktop",
 		"x-client-platform": agentClientPlatform,
-		"x-client-version":  currentClientVersionV(),
+		"x-client-version":  chatClientVersionV,
 		"x-client-channel":  "official",
-	}
-	if value := orgCodeHeaderValue(org); value != "" {
-		h["X-Org-Code"] = value
 	}
 	if v := cleanHeaderValue(osVersion); v != "" {
 		h["x-client-os-version"] = v
@@ -300,15 +299,14 @@ func agentHeaderValue(value string) string {
 }
 
 func chatHeaders(origin string, sessionID, turnID, title, org, osVersion string) map[string]string {
-	h := clientHeaders(origin, org, osVersion)
+	h := clientHeaders(origin, "", osVersion)
 	if len(h) == 0 {
 		return nil
 	}
-	h["X-RACCOON-Call-Kind"] = "main_chat"
+	h["X-RACCOON-Call-Kind"] = "session_turn"
 	for k, v := range map[string]string{
 		"X-RACCOON-Session-ID": sessionID,
 		"X-RACCOON-Turn-ID":    turnID,
-		"X-RACCOON-Title":      title,
 	} {
 		if cleaned := agentHeaderValue(v); cleaned != "" {
 			h[k] = cleaned
@@ -317,8 +315,8 @@ func chatHeaders(origin string, sessionID, turnID, title, org, osVersion string)
 	return h
 }
 
-// sdkHeaders 对齐官方 OpenAI Python SDK 请求头；x-stainless-read-timeout 固定为
-// OpenAIClient 默认 read timeout（600.0），与网关传输层超时分离。
+// sdkHeaders 对齐 box-agent 内置 openai-python 2.8.0 的请求头；x-stainless-read-timeout
+// 取 box-agent LLMConfig.timeout（1200.0），与网关传输层超时分离。
 func sdkHeaders() map[string]string {
 	return map[string]string{
 		"X-Stainless-Lang":            "python",
@@ -402,7 +400,9 @@ func isSensenovaModel(model string) bool {
 // shouldReplayReasoningContent 对齐官方 agent 的 reasoning_content 回放规则。
 func shouldReplayReasoningContent(apiBase, model string) bool {
 	normalizedBase := strings.TrimRight(strings.TrimSpace(apiBase), "/")
+	normalizedBase = strings.Replace(normalizedBase, "://www.xiaohuanxiong.com", "://xiaohuanxiong.com", 1)
 	normalizedModel := strings.ToLower(strings.TrimSpace(model))
+	normalizedModel = strings.TrimSuffix(normalizedModel, "-p")
 	if models, ok := reasoningContentReplayModels[normalizedBase]; ok && models[normalizedModel] {
 		return true
 	}
@@ -795,9 +795,43 @@ func (c *apiClient) refreshAccount(ctx context.Context, access, refresh string) 
 	if refresh == "" {
 		return tokenInfo{}, &apiError{Status: http.StatusBadRequest, Code: "no-refresh-token", Message: "账号没有 refresh_token", Endpoint: "refresh"}
 	}
-	data, err := c.requestJSON(ctx, http.MethodPost, authPrefix+"/refresh", map[string]any{"refresh_token": refresh}, access, nil, nil)
+	// 对齐插件 callRefreshApi：只发 Content-Type / Accept，不带 Authorization、Origin 或设备头。
+	_, rctx, cancel := c.clientFor(ctx, c.timeout)
+	defer cancel()
+	raw, err := json.Marshal(map[string]any{"refresh_token": refresh})
 	if err != nil {
 		return tokenInfo{}, err
+	}
+	req, err := http.NewRequestWithContext(rctx, http.MethodPost, c.origin+authPrefix+"/refresh", bytes.NewReader(raw))
+	if err != nil {
+		return tokenInfo{}, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return tokenInfo{}, err
+	}
+	defer resp.Body.Close()
+	bodyBytes, rerr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if rerr != nil {
+		return tokenInfo{}, rerr
+	}
+	var payload map[string]any
+	if json.Unmarshal(bodyBytes, &payload) != nil || payload == nil {
+		return tokenInfo{}, &apiError{Status: resp.StatusCode, Code: fmt.Sprintf("http_%d", resp.StatusCode), Message: fmt.Sprintf("refresh: HTTP %d non-JSON response: %s", resp.StatusCode, truncateString(string(bodyBytes), 200)), Endpoint: authPrefix + "/refresh"}
+	}
+	code, message, details, typ, param := extractErrorFields(payload)
+	okStatus := resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices && !hasErrorField(payload) && (code == "0" || code == "OK" || code == "" || code == "<nil>")
+	if !okStatus {
+		if message == "" {
+			message = resp.Status
+		}
+		return tokenInfo{}, &apiError{Status: resp.StatusCode, Code: code, Type: typ, Param: param, Message: message, Details: details, Endpoint: authPrefix + "/refresh"}
+	}
+	data, ok := payload["data"].(map[string]any)
+	if !ok || data == nil {
+		data = payload
 	}
 	return tokensFromData(data)
 }
@@ -1206,11 +1240,12 @@ func (c *apiClient) modelCatalog(ctx context.Context, token, org string) ([]cata
 				continue
 			}
 			params, _ := item["params"].(map[string]any)
-			rawName := strings.TrimSpace(strValue(item["name"]))
-			name := strings.TrimSpace(strValue(item["model_name"]))
+			// 上游目录以 name 作为模型 ID（付费号带 -p），model_name 仅在 name 缺失时兜底。
+			name := strings.TrimSpace(strValue(item["name"]))
 			if name == "" {
-				name = rawName
+				name = strings.TrimSpace(strValue(item["model_name"]))
 			}
+			rawName := name
 			if name == "" {
 				continue
 			}
@@ -1244,8 +1279,13 @@ func (c *apiClient) modelCatalog(ctx context.Context, token, org string) ([]cata
 			if v, ok := item["visible"].(bool); ok {
 				visible = v
 			}
-			// name 是上游给的展示名，model_name 才是真实模型 ID；两者相同时用本地映射补展示名。
-			displayName := xhxModelDisplayName(name, rawName)
+			displayName := strings.TrimSpace(strValue(item["display_name"]))
+			if displayName == "" && desc != "" && len([]rune(desc)) <= 64 {
+				displayName = desc
+			}
+			if displayName == "" {
+				displayName = xhxModelDisplayName(strings.TrimSuffix(name, "-p"), "")
+			}
 			model := catalogModel{
 				Name: name, DisplayName: displayName, Visible: visible, Description: desc, Category: cat.kind,
 				ContextWindow: contextWindow, MaxTokens: maxTokens, Multiplier: mult,

@@ -12,6 +12,7 @@ import (
 	"github.com/many-mouth/many-mouth/internal/backends/trae/account"
 	"github.com/many-mouth/many-mouth/internal/core/config"
 	"github.com/many-mouth/many-mouth/internal/core/egress"
+	"github.com/many-mouth/many-mouth/internal/core/security"
 )
 
 const (
@@ -73,16 +74,17 @@ func checkinHeaders(opts ActivityOptions, token, deviceID string, device *accoun
 		}
 	}
 	h := map[string]string{
-		"Content-Type":   "application/json",
-		"Accept":         "*/*",
-		"Authorization":  "Cloud-IDE-JWT " + token,
-		"User-Agent":     config.TraeVSCodeUserAgent(),
-		"app-version":    appVersion,
-		"x-app-version":  appVersion,
-		"x-user-region":  "CN",
-		"x-device-id":    deviceID,
-		"x-device-brand": brand,
-		"x-device-type":  devType,
+		"Content-Type":       "application/json",
+		"Accept":             "*/*",
+		"Authorization":      "Cloud-IDE-JWT " + token,
+		"User-Agent":         config.TraeVSCodeUserAgent(),
+		"app-version":        appVersion,
+		"x-app-version":      appVersion,
+		"x-user-region":      "CN",
+		"x-device-id":        deviceID,
+		"x-device-brand":     brand,
+		"x-device-type":      devType,
+		"x-market-client-id": "VSCode 1.107.1",
 	}
 	addTraeSDKBaseHeaders(h)
 	if osVersion != "" {
@@ -127,15 +129,22 @@ func activityHeaders(opts ActivityOptions, token string, device *account.DeviceP
 	return h
 }
 
-// paymentHeaders 构造账号/支付域（ide_user_ent_usage、ide_user_pay_status）最小头集：
-// 动态抓包确认不发设备头、不发旧 Desktop UA，区域头为 x-user-region: CN。
+// paymentHeaders 构造账号/支付域（ide_user_ent_usage、ide_user_pay_status）请求头：
+// 动态抓包确认不发设备头，使用 Electron UA、app-version、x-user-region: CN 与标准 trace/SDK 头。
 func paymentHeaders(opts ActivityOptions, token string) map[string]string {
 	h := map[string]string{
-		"Content-Type":  "application/json",
-		"Accept":        "*/*",
-		"Authorization": "Cloud-IDE-JWT " + token,
-		"User-Agent":    config.TraeDesktopUserAgent(),
-		"x-user-region": "CN",
+		"Content-Type":    "application/json",
+		"Accept":          "*/*",
+		"accept-language": "zh-CN",
+		"Authorization":   "Cloud-IDE-JWT " + token,
+		"User-Agent":      config.TraeDesktopUserAgent(),
+		"app-version":     activityAppVersion(opts, nil),
+		"x-user-region":   "CN",
+		"sec-fetch-dest":  "empty",
+		"sec-fetch-mode":  "no-cors",
+		"sec-fetch-site":  "none",
+		"x-request-id":    security.UUID4(),
+		"x-tt-trace-id":   nativeTTTraceID(),
 	}
 	addTraeSDKBaseHeaders(h)
 	if timeout := config.TraeActivityRustTimeout(); timeout != "" {
@@ -145,7 +154,7 @@ func paymentHeaders(opts ActivityOptions, token string) map[string]string {
 }
 
 // modeInfoHeaders 构造 /api/v1/commercial/get_mode_info 的 Electron 侧请求头。
-// 动态抓包：x-app-id、x-ide-version、x-ide-version-code=20261222、x-ss-dp、
+// 动态抓包：x-app-id、x-ide-version、x-ide-version-code=20261224、x-ss-dp、
 // cache-control: no-store、package-type 与 Electron UA；不默认带 bridge/harness。
 func modeInfoHeaders(opts ActivityOptions, token string, device *account.DeviceProfile) map[string]string {
 	version := activityAppVersion(opts, device)
@@ -343,15 +352,25 @@ func itoa(n int) string {
 	return string(buf[i:])
 }
 
+// checkinDeviceID 优先使用账号绑定的真实 device_id（对齐官方签到头），缺失时才回退派生值。
+func checkinDeviceID(device *account.DeviceProfile, identity string, generation int) string {
+	if device != nil {
+		if id := strings.TrimSpace(device.DeviceID); id != "" {
+			return id
+		}
+	}
+	return account.CheckinDeviceID(identity, generation)
+}
+
 // CheckinStatus 查询今日签到状态。
 func CheckinStatus(ctx context.Context, client *http.Client, opts ActivityOptions, token, identity string, generation int, device *account.DeviceProfile) ActivityResult {
-	headers := checkinHeaders(opts, token, account.CheckinDeviceID(identity, generation), device)
+	headers := checkinHeaders(opts, token, checkinDeviceID(device, identity, generation), device)
 	return ActivityPost(ctx, client, opts, token, nil, "/trae/api/v2/ug/checkin_credits/status", map[string]any{"req_source": 1}, headers)
 }
 
 // CheckinClaim 提交签到。
 func CheckinClaim(ctx context.Context, client *http.Client, opts ActivityOptions, token, identity string, generation int, device *account.DeviceProfile) ActivityResult {
-	headers := checkinHeaders(opts, token, account.CheckinDeviceID(identity, generation), device)
+	headers := checkinHeaders(opts, token, checkinDeviceID(device, identity, generation), device)
 	return ActivityPost(ctx, client, opts, token, nil, "/trae/api/v2/ug/checkin_credits/claim", map[string]any{"req_source": 1}, headers)
 }
 
@@ -359,6 +378,47 @@ func CheckinClaim(ctx context.Context, client *http.Client, opts ActivityOptions
 func CreditUsage(ctx context.Context, client *http.Client, opts ActivityOptions, token string, device *account.DeviceProfile) ActivityResult {
 	return ActivityPost(ctx, client, opts, token, nil, "/trae/api/v2/pay/ide_user_ent_usage",
 		map[string]any{"require_usage": true, "req_source": 1}, paymentHeaders(opts, token))
+}
+
+// sessionUsageHosts 返回 get_session_usage 的候选域名：官方客户端实测固定打 api5-normal.mchost.guru。
+func sessionUsageHosts(configured string) []string {
+	configured = strings.TrimRight(strings.TrimSpace(configured), "/")
+	defaultHost := strings.TrimRight(DefaultUsageAPIHost, "/")
+	legacyHost := strings.TrimRight(LegacyUsageAPIHost, "/")
+	if configured != "" && configured != defaultHost {
+		if legacyHost != "" && legacyHost != configured {
+			return []string{configured, legacyHost}
+		}
+		return []string{configured}
+	}
+	bases := make([]string, 0, 2)
+	if legacyHost != "" {
+		bases = append(bases, legacyHost)
+	}
+	if defaultHost != "" && defaultHost != legacyHost {
+		bases = append(bases, defaultHost)
+	}
+	return bases
+}
+
+func sessionUsageHeaders(opts ActivityOptions, token string) map[string]string {
+	h := map[string]string{
+		"Content-Type":    "application/json",
+		"Accept":          "*/*",
+		"Authorization":   "Cloud-IDE-JWT " + token,
+		"User-Agent":      config.TraeDesktopUserAgent(),
+		"Origin":          "vscode-file://vscode-app",
+		"app-version":     activityAppVersion(opts, nil),
+		"x-ss-dp":         "787976",
+		"accept-language": "zh-CN",
+		"sec-fetch-dest":  "empty",
+		"sec-fetch-mode":  "cors",
+		"sec-fetch-site":  "cross-site",
+		"x-request-id":    security.UUID4(),
+		"x-tt-trace-id":   "00-" + randomHex(16) + "-" + randomHex(8) + "-01",
+	}
+	addTraeSDKBaseHeaders(h)
+	return h
 }
 
 // SessionUsage 回查一次会话的真实账单。
@@ -370,8 +430,9 @@ func SessionUsage(ctx context.Context, client *http.Client, opts ActivityOptions
 	if client == nil {
 		client = egress.NewHTTPClient(20 * time.Second)
 	}
-	bases := usageHosts(opts.UsageAPIHost)
+	bases := sessionUsageHosts(opts.UsageAPIHost)
 	rawBody, _ := json.Marshal(map[string]any{"session_id": sessionID})
+	headers := sessionUsageHeaders(opts, token)
 	var data []byte
 	var last ActivityResult
 	for _, base := range bases {
@@ -380,8 +441,9 @@ func SessionUsage(ctx context.Context, client *http.Client, opts ActivityOptions
 		if err != nil {
 			return ActivityResult{Message: err.Error()}
 		}
-		req.Header.Set("Authorization", "Cloud-IDE-JWT "+token)
-		req.Header.Set("Content-Type", "application/json")
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
 		resp, err := client.Do(req)
 		if err != nil {
 			last = ActivityResult{Message: err.Error()}
@@ -392,10 +454,7 @@ func SessionUsage(ctx context.Context, client *http.Client, opts ActivityOptions
 		_ = resp.Body.Close()
 		if status != http.StatusOK {
 			last = ActivityResult{Status: status, Message: "HTTP " + itoa(status)}
-			if activityHostFallbackStatus(status) {
-				continue
-			}
-			return last
+			continue
 		}
 		data = bodyData
 		last = ActivityResult{Status: status}

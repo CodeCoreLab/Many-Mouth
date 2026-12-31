@@ -65,17 +65,17 @@ func TestTraeProtocolHelpers(t *testing.T) {
 }
 
 func TestTraeProtocolV3Defaults(t *testing.T) {
-	if TraeDefaultAppVersion != "3.4.44" || TraeDefaultIDEVersion != "3.4.44" {
-		t.Fatalf("versions = %q/%q, want 3.4.44", TraeDefaultAppVersion, TraeDefaultIDEVersion)
+	if TraeDefaultAppVersion != "3.4.46" || TraeDefaultIDEVersion != "3.4.46" {
+		t.Fatalf("versions = %q/%q, want 3.4.46", TraeDefaultAppVersion, TraeDefaultIDEVersion)
 	}
-	if TraeDefaultIDEVersionCode != "20261222" || TraeDefaultSoloVersionCode != "20261222" {
-		t.Fatalf("version codes = %q/%q, want 20261222", TraeDefaultIDEVersionCode, TraeDefaultSoloVersionCode)
+	if TraeDefaultIDEVersionCode != "20261224" {
+		t.Fatalf("IDE version code = %q, want 20261224", TraeDefaultIDEVersionCode)
 	}
-	if TraeDefaultCompletionVersionCode != "20260212" || TraeDefaultTronBuildVersion != "2.3.124243" {
+	if TraeDefaultCompletionVersionCode != "20260212" || TraeDefaultTronBuildVersion != "2.3.127174" {
 		t.Fatalf("completion/tron = %q/%q", TraeDefaultCompletionVersionCode, TraeDefaultTronBuildVersion)
 	}
 	p := DefaultTraeProfile()
-	if p.CompletionVersionCode != "20260212" || p.IDEVersionCode != "20261222" {
+	if p.CompletionVersionCode != "20260212" || p.IDEVersionCode != "20261224" {
 		t.Fatalf("profile codes = %+v", p)
 	}
 	if !strings.Contains(p.DesktopUA, "TraeCN/1.107.1") || !strings.Contains(p.DesktopUA, "Electron/39.2.7") {
@@ -99,12 +99,12 @@ func TestTraeEndpointVersionCode(t *testing.T) {
 		"get_client_config":             "20260212",
 		"startvoicechat":                "20260212",
 		"rtc":                           "20260212",
-		"get_mode_info":                 "20261222",
-		"batch_get_detail_param":        "20261222",
-		"get_skill_detail":              "20261222",
-		"super_completion_query":        "20261222",
-		"solo_hub":                      "20261222",
-		"agent_v3":                      "20261222",
+		"get_mode_info":                 "20261224",
+		"batch_get_detail_param":        "20261224",
+		"get_skill_detail":              "20261224",
+		"super_completion_query":        "20261224",
+		"solo_hub":                      "20261224",
+		"agent_v3":                      "20261224",
 	}
 	for endpoint, want := range cases {
 		if got := p.EndpointVersionCode(endpoint, "chat_v3", "solo_agent"); got != want {

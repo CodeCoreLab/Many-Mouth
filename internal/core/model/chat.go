@@ -93,31 +93,31 @@ type ChatRequest struct {
 	ConversationID     string `json:"conversation_id,omitempty"`
 	ConversationFamily string `json:"conversation_family,omitempty"`
 	// ImageScope 是历史图片的作用域键：隐式会话会额外混入客户端 IP 做租户隔离。
-	ImageScope        string            `json:"image_scope,omitempty"`
-	Provider          string            `json:"provider,omitempty"`
-	Model             string            `json:"model"`
-	Stream            bool              `json:"stream"`
-	Messages          []Message         `json:"messages"`
-	Tools             []Tool            `json:"tools,omitempty"`
-	ToolChoice        *ToolChoice       `json:"tool_choice,omitempty"`
-	ParallelToolCalls *bool             `json:"parallel_tool_calls,omitempty"`
-	MaxTokens         int               `json:"max_tokens,omitempty"`
-	Temperature       *float64          `json:"temperature,omitempty"`
-	TopP              *float64          `json:"top_p,omitempty"`
-	Stop              []string          `json:"stop,omitempty"`
-	ReasoningEffort   string            `json:"reasoning_effort,omitempty"`
-	ClientIP          string            `json:"client_ip,omitempty"`
-	APIKeyID          string            `json:"api_key_id,omitempty"`
-	AccountID         string            `json:"account_id,omitempty"`
-	Metadata          map[string]any    `json:"metadata,omitempty"`
-	Headers           map[string]string `json:"-"`
-	RawBody           []byte            `json:"-"`
-	// UpstreamSessionID 是每请求独立的上游会话 ID（文本通道与账单回查共用）。
-	UpstreamSessionID string `json:"-"`
-	// ForceNative 强制工具探针走原生通道（不受 native_tools 开关影响）。
+	ImageScope string `json:"image_scope,omitempty"`
+	// ConversationNamespace / ConversationUser 是网关计算隐式会话键时使用的 namespace 与 user，
+	// 透传给后端以便在第 1 轮拿到助手回复后用同一材料重算「完整键」并补写会话（见 internal/core/convkey）。
+	ConversationNamespace string            `json:"conversation_namespace,omitempty"`
+	ConversationUser      string            `json:"conversation_user,omitempty"`
+	Provider              string            `json:"provider,omitempty"`
+	Model                 string            `json:"model"`
+	Stream                bool              `json:"stream"`
+	Messages              []Message         `json:"messages"`
+	Tools                 []Tool            `json:"tools,omitempty"`
+	ToolChoice            *ToolChoice       `json:"tool_choice,omitempty"`
+	ParallelToolCalls     *bool             `json:"parallel_tool_calls,omitempty"`
+	MaxTokens             int               `json:"max_tokens,omitempty"`
+	Temperature           *float64          `json:"temperature,omitempty"`
+	TopP                  *float64          `json:"top_p,omitempty"`
+	Stop                  []string          `json:"stop,omitempty"`
+	ReasoningEffort       string            `json:"reasoning_effort,omitempty"`
+	ClientIP              string            `json:"client_ip,omitempty"`
+	APIKeyID              string            `json:"api_key_id,omitempty"`
+	AccountID             string            `json:"account_id,omitempty"`
+	Metadata              map[string]any    `json:"metadata,omitempty"`
+	Headers               map[string]string `json:"-"`
+	RawBody               []byte            `json:"-"`
+	// ForceNative 强制工具探针走原生通道。
 	ForceNative bool `json:"-"`
-	// ForceText 跳过原生通道强制走文本桥（用于原生多账号临时失败后的兜底）。
-	ForceText bool `json:"-"`
 }
 
 // EventType 是统一流式事件类型。
@@ -176,6 +176,9 @@ type ChatEvent struct {
 	Synthetic bool `json:"-"`
 	// ContextCompacted 标记本轮上游服务端对上下文做了压缩，网关据此豁免 inputFloor；不写入客户端 JSON。
 	ContextCompacted bool `json:"-"`
+	// ContextPartial 标记本轮发往上游的 prompt 只是客户端请求的一部分（服务端续聊只发尾段，或全量重放被预算裁剪），
+	// 上游上报的 prompt_tokens 才是模型真实上下文，网关据此豁免 inputFloor；不写入客户端 JSON。
+	ContextPartial bool `json:"-"`
 }
 
 // ChatStream 是 Provider 返回的流式事件迭代器；结束返回 io.EOF。

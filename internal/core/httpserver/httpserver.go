@@ -292,10 +292,7 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 		_ = s.db.Read().QueryRow("SELECT COUNT(*) FROM accounts").Scan(&total)
 		_ = s.db.Read().QueryRow("SELECT COUNT(*) FROM accounts WHERE status = 'active'").Scan(&active)
 	}
-	mode := "自适应"
-	if s.cfg != nil && s.cfg.GlobalIDE {
-		mode = "IDE / SOLO"
-	}
+	mode := "IDE / SOLO"
 	version := "1.8.1"
 	if s.info != nil && s.info.Version != "" {
 		version = s.info.Version

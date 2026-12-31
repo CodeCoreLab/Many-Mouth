@@ -41,14 +41,20 @@ type Config struct {
 	PublicBaseURL    string
 	LogLevel         string
 
-	GlobalIDE        bool
-	ModelsListIDE    bool
-	ModelsListSolo   bool
-	ModelsListRemote bool
-	ModelsListWork   bool
+	ModelsListIDE       bool
+	ModelsListSolo      bool
+	ModelsListAgent     bool
+	ModelsMergeChannels bool
 
 	NativeTools bool
 	NativeV5    bool
+	// NativeAvailableTools 自定义写入上游 available_tool_list 的基础名单（逗号分隔或 JSON 数组字符串）；
+	// 留空时依次回退环境变量 TRAE_MOUTH_NATIVE_AVAILABLE_TOOLS 与代码默认冷门名单。
+	NativeAvailableTools string
+	// NativeMasterKey 自定义原生请求体加密主密钥；优先级：设置项 > env > boot-config > 内置默认值。
+	NativeMasterKey string
+	// NativeContinuation 控制系统服务端续聊（V3/V5 跨用户轮复用服务端 history，设置项 native_continuation）。
+	NativeContinuation bool
 
 	FirstTokenTimeout int
 	StreamHeartbeat   int
@@ -66,28 +72,28 @@ type Config struct {
 	MaxRequestBytes              int64
 
 	// 以下补齐参考 Python Config 的其余配置项
-	RefreshWindow              int
-	RefreshDeviceInfo          bool
-	TokenRefreshEnabled        bool
-	RefreshInterval            int
-	ReasoningAsContent         bool
-	ReasoningMapping           bool
-	StrictToolArgs             bool
-	ToolResultMaxChars         int
-	HistoryMaxChars            int
-	HistoryMaxMessages         int
-	NativeV5FollowupContinue   bool
-	NativeInterval             float64
-	NativeRetries              int
-	NativeHistoryRatio         float64
-	TextHistoryRatio           float64
-	NativeHistoryChars         int
-	NativeHistoryTTL           int
-	BillingWindowSeconds       int
-	BillingScanSeconds         int
-	ConversationAffinityTTL    int
-	MinAccountCredits          float64
-	PreferExpiringCredits      bool
+	RefreshWindow           int
+	RefreshDeviceInfo       bool
+	TokenRefreshEnabled     bool
+	RefreshInterval         int
+	ReasoningAsContent      bool
+	ReasoningMapping        bool
+	StrictToolArgs          bool
+	ToolResultMaxChars      int
+	HistoryMaxChars         int
+	HistoryMaxMessages      int
+	NativeInterval          float64
+	NativeRetries           int
+	NativeHistoryRatio      float64
+	NativeHistoryChars      int
+	NativeHistoryTTL        int
+	BillingWindowSeconds    int
+	BillingScanSeconds      int
+	ConversationAffinityTTL int
+	MinAccountCredits       float64
+	PreferExpiringCredits   bool
+	// AccountRotationCreditShare 由 Buddy / Xhx 始终读取；Trae 与 AccountRotationIdleSeconds 一样，
+	// 仅在「服务端续聊」(NativeContinuation) 关闭时读取（旧规则：空闲 / 消耗占比换号）。
 	AccountRotationIdleSeconds int
 	AccountRotationCreditShare float64
 	PrewarmCatalogs            bool
@@ -111,16 +117,12 @@ type Config struct {
 	TraeClientID          string
 	TraeWebOrigin         string
 	ModelGateway          string
-	WebAPIBase            string
 	UsageAPIHost          string
 	LoginAppVersion       string
 	NativeAppVersion      string
 	IDEVersion            string
 	IDEVersionCode        string
-	SoloVersionCode       string
 	CompletionVersionCode string
-	RemoteVersionCode     string
-	WorkVersionCode       string
 }
 
 // SecondsPerDay 是一天的秒数，供各端秒级 TTL/冷却常量复用。
@@ -198,33 +200,34 @@ func Load(root string) (*Config, error) {
 	trae := DefaultTraeProfile()
 
 	return &Config{
-		Root:                         base,
-		DataDir:                      dataDir,
-		DBPath:                       dbPath,
-		MasterKey:                    masterKey,
-		AdminUsername:                env("TRAE_MOUTH_ADMIN_USERNAME", "admin"),
-		AdminPassword:                env("TRAE_MOUTH_ADMIN_PASSWORD", ""),
-		Host:                         env("TRAE_MOUTH_HOST", "127.0.0.1"),
-		Port:                         envInt("TRAE_MOUTH_PORT", 18792),
-		Workers:                      workers,
-		SessionTTL:                   envInt("TRAE_MOUTH_SESSION_TTL", 7*SecondsPerDay),
-		ImportCodeTTL:                envInt("TRAE_MOUTH_IMPORT_CODE_TTL", 600),
-		APIKey:                       env("TRAE_MOUTH_API_KEY", ""),
-		DefaultConcurrency:           envInt("TRAE_MOUTH_DEFAULT_CONCURRENCY", 3),
-		ModelCatalogTTL:              envInt("TRAE_MOUTH_MODEL_CATALOG_TTL", SecondsPerDay),
-		AllowLocalImport:             EnvBool("TRAE_MOUTH_ALLOW_LOCAL_IMPORT", true),
-		AllowLocalNoAuth:             EnvBool("TRAE_MOUTH_ALLOW_LOCAL_NO_AUTH", false),
-		TrustProxy:                   EnvBool("TRAE_MOUTH_TRUST_PROXY", false),
-		CookieSecure:                 envTristate("TRAE_MOUTH_COOKIE_SECURE", "auto"),
-		PublicBaseURL:                strings.TrimRight(env("TRAE_MOUTH_PUBLIC_BASE_URL", ""), "/"),
-		LogLevel:                     strings.ToUpper(env("TRAE_MOUTH_LOG_LEVEL", "INFO")),
-		GlobalIDE:                    EnvBool("TRAE_MOUTH_GLOBAL_IDE", true),
-		ModelsListIDE:                EnvBool("TRAE_MOUTH_MODELS_IDE", true),
-		ModelsListSolo:               EnvBool("TRAE_MOUTH_MODELS_SOLO", true),
-		ModelsListRemote:             EnvBool("TRAE_MOUTH_MODELS_REMOTE", false),
-		ModelsListWork:               EnvBool("TRAE_MOUTH_MODELS_WORK", false),
-		NativeTools:                  EnvBool("TRAE_MOUTH_NATIVE_TOOLS", true),
-		NativeV5:                     EnvBool("TRAE_MOUTH_NATIVE_V5", true),
+		Root:                base,
+		DataDir:             dataDir,
+		DBPath:              dbPath,
+		MasterKey:           masterKey,
+		AdminUsername:       env("TRAE_MOUTH_ADMIN_USERNAME", "admin"),
+		AdminPassword:       env("TRAE_MOUTH_ADMIN_PASSWORD", ""),
+		Host:                env("TRAE_MOUTH_HOST", "127.0.0.1"),
+		Port:                envInt("TRAE_MOUTH_PORT", 18792),
+		Workers:             workers,
+		SessionTTL:          envInt("TRAE_MOUTH_SESSION_TTL", 7*SecondsPerDay),
+		ImportCodeTTL:       envInt("TRAE_MOUTH_IMPORT_CODE_TTL", 600),
+		APIKey:              env("TRAE_MOUTH_API_KEY", ""),
+		DefaultConcurrency:  envInt("TRAE_MOUTH_DEFAULT_CONCURRENCY", 3),
+		ModelCatalogTTL:     envInt("TRAE_MOUTH_MODEL_CATALOG_TTL", SecondsPerDay),
+		AllowLocalImport:    EnvBool("TRAE_MOUTH_ALLOW_LOCAL_IMPORT", true),
+		AllowLocalNoAuth:    EnvBool("TRAE_MOUTH_ALLOW_LOCAL_NO_AUTH", false),
+		TrustProxy:          EnvBool("TRAE_MOUTH_TRUST_PROXY", false),
+		CookieSecure:        envTristate("TRAE_MOUTH_COOKIE_SECURE", "auto"),
+		PublicBaseURL:       strings.TrimRight(env("TRAE_MOUTH_PUBLIC_BASE_URL", ""), "/"),
+		LogLevel:            strings.ToUpper(env("TRAE_MOUTH_LOG_LEVEL", "INFO")),
+		ModelsListIDE:       EnvBool("TRAE_MOUTH_MODELS_IDE", true),
+		ModelsListSolo:      EnvBool("TRAE_MOUTH_MODELS_SOLO", true),
+		ModelsListAgent:     EnvBool("TRAE_MOUTH_MODELS_AGENT", false),
+		ModelsMergeChannels: EnvBool("TRAE_MOUTH_MODELS_MERGE_CHANNELS", false),
+		NativeTools:         true,
+		// V5 上游通道默认关闭（通道不稳定）；需要时用 TRAE_MOUTH_NATIVE_V5=1 或后台开关显式开启
+		NativeV5:                     EnvBool("TRAE_MOUTH_NATIVE_V5", false),
+		NativeContinuation:           EnvBool("TRAE_MOUTH_NATIVE_CONTINUATION", true),
 		FirstTokenTimeout:            envInt("TRAE_MOUTH_FIRST_TOKEN_TIMEOUT", 60),
 		StreamHeartbeat:              envInt("TRAE_MOUTH_STREAM_HEARTBEAT", 15),
 		StreamHeartbeatFailover:      EnvBool("TRAE_MOUTH_STREAM_HEARTBEAT_FAILOVER", true),
@@ -237,59 +240,54 @@ func Load(root string) (*Config, error) {
 		MaxRequestBytes:              int64(envInt("TRAE_MOUTH_MAX_REQUEST_BYTES", 64*1024*1024)),
 
 		RefreshWindow:              envInt("TRAE_MOUTH_REFRESH_WINDOW", SecondsPerDay),
-		RefreshDeviceInfo:          EnvBool("TRAE_REFRESH_DEVICE_INFO", true),
+		RefreshDeviceInfo:          true,
 		TokenRefreshEnabled:        true,
 		RefreshInterval:            envInt("TRAE_MOUTH_REFRESH_INTERVAL", 300),
 		ReasoningAsContent:         EnvBool("TRAE_MOUTH_REASONING_AS_CONTENT", true),
-		StrictToolArgs:             EnvBool("TRAE_MOUTH_STRICT_TOOL_ARGS", true),
+		StrictToolArgs:             true,
 		ToolResultMaxChars:         envInt("TRAE_MOUTH_TOOL_RESULT_MAX_CHARS", 30000),
 		HistoryMaxChars:            envInt("TRAE_MOUTH_HISTORY_MAX_CHARS", 0),
 		HistoryMaxMessages:         envInt("TRAE_MOUTH_HISTORY_MAX_MESSAGES", 0),
-		NativeV5FollowupContinue:   EnvBool("TRAE_MOUTH_NATIVE_V5_FOLLOWUP_CONTINUE", true),
 		NativeInterval:             envFloat("TRAE_MOUTH_NATIVE_INTERVAL", 0.0),
 		NativeRetries:              envInt("TRAE_MOUTH_NATIVE_RETRIES", 3),
-		NativeHistoryRatio:         envFloat("TRAE_MOUTH_NATIVE_HISTORY_RATIO", 1.0),
-		TextHistoryRatio:           envFloat("TRAE_MOUTH_TEXT_HISTORY_RATIO", 0.875),
-		NativeHistoryChars:         envInt("TRAE_MOUTH_NATIVE_HISTORY_CHARS", 0),
-		NativeHistoryTTL:           envInt("TRAE_MOUTH_NATIVE_HISTORY_TTL", SecondsPerDay),
+		NativeHistoryRatio:         1.0,
+		NativeHistoryChars:         0,
+		NativeHistoryTTL:           2 * SecondsPerDay,
 		BillingWindowSeconds:       envInt("TRAE_MOUTH_BILLING_WINDOW", 60),
 		BillingScanSeconds:         envInt("TRAE_MOUTH_BILLING_SCAN", 5),
-		ConversationAffinityTTL:    envInt("TRAE_MOUTH_CONVERSATION_AFFINITY_TTL", SecondsPerDay),
-		MinAccountCredits:          envFloat("TRAE_MOUTH_MIN_ACCOUNT_CREDITS", 0.0),
+		ConversationAffinityTTL:    envInt("TRAE_MOUTH_CONVERSATION_AFFINITY_TTL", 2*SecondsPerDay),
+		MinAccountCredits:          envFloat("TRAE_MOUTH_MIN_ACCOUNT_CREDITS", 25.0),
 		PreferExpiringCredits:      EnvBool("TRAE_MOUTH_PREFER_EXPIRING_CREDITS", true),
 		AccountRotationIdleSeconds: envInt("TRAE_MOUTH_ROTATION_IDLE_SECONDS", 1800),
 		AccountRotationCreditShare: envFloat("TRAE_MOUTH_ROTATION_CREDIT_SHARE", 0.0),
 		PrewarmCatalogs:            EnvBool("TRAE_MOUTH_PREWARM_CATALOGS", true),
 		InstallerManaged:           installerManaged,
 		DisableSelfUpdate:          EnvBool("TRAE_MOUTH_DISABLE_SELF_UPDATE", false) || installerManaged,
-		AutoUpdate:                 EnvBool("TRAE_MOUTH_AUTO_UPDATE", false),
+		AutoUpdate:                 !installerManaged && EnvBool("TRAE_MOUTH_AUTO_UPDATE", false),
 		AutoUpdateScope:            env("TRAE_MOUTH_AUTO_UPDATE_SCOPE", "patch"),
 		CheckinAuto:                false,
 		CheckinAutoTime:            "09:00,21:00",
 		CheckinUngrouped:           true,
-		AccountStaggerSeconds:      30,
-		AccountJitterSeconds:       90,
-		ScheduleJitterMinutes:      60,
+		AccountStaggerSeconds:      5,
+		AccountJitterSeconds:       5,
+		ScheduleJitterMinutes:      10,
 		TokenRefreshMarginHours:    24,
 		KeepaliveTime:              "10:30",
 		CreditRefreshTimes:         "08:30,14:30,20:30",
 		CatalogRefreshTime:         "10:00",
-		ImageHistoryTTL:            envInt("TRAE_MOUTH_IMAGE_HISTORY_TTL", 12*3600),
+		ImageHistoryTTL:            12 * 3600,
 
 		TraeAuthHost:          env("TRAE_AUTH_HOST", trae.AuthHost),
 		TraeClientID:          env("TRAE_CLIENT_ID", trae.ClientID),
 		TraeWebOrigin:         env("TRAE_WEB_ORIGIN", trae.WebOrigin),
 		ModelGateway:          env("TRAE_MODEL_GATEWAY", trae.ModelGateway),
-		WebAPIBase:            env("TRAE_WEB_API_BASE", trae.WebAPIBase),
 		UsageAPIHost:          env("TRAE_USAGE_API_HOST", trae.UsageAPIHost),
 		LoginAppVersion:       env("TRAE_LOGIN_APP_VERSION", trae.LoginAppVersion),
 		NativeAppVersion:      env("TRAE_NATIVE_APP_VERSION", trae.NativeAppVersion),
 		IDEVersion:            env("TRAE_IDE_VERSION", trae.IDEVersion),
 		IDEVersionCode:        env("TRAE_IDE_VERSION_CODE", trae.IDEVersionCode),
-		SoloVersionCode:       env("TRAE_SOLO_VERSION_CODE", trae.SoloVersionCode),
 		CompletionVersionCode: env("TRAE_COMPLETION_VERSION_CODE", trae.CompletionVersionCode),
-		RemoteVersionCode:     env("TRAE_REMOTE_VERSION_CODE", trae.RemoteVersionCode),
-		WorkVersionCode:       env("TRAE_WORK_VERSION_CODE", trae.WorkVersionCode),
+		NativeMasterKey:       env("TRAE_MOUTH_NATIVE_MASTER_KEY", ""),
 	}, nil
 }
 

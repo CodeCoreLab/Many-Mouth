@@ -11,21 +11,25 @@ type anthropicPendingTool struct {
 }
 
 type anthropicStreamEncoder struct {
-	model        string
-	messageID    string
-	started      bool
-	finished     bool
-	failed       bool
-	blockIndex   int
-	openIndex    int
-	openKind     string
-	toolBlocks   map[int]int
-	pendingTools map[int]*anthropicPendingTool
-	finishReason string
-	usage        *model.Usage
-	maxTokens    int
-	outputTokens int
-	truncated    bool
+	model            string
+	messageID        string
+	started          bool
+	finished         bool
+	failed           bool
+	blockIndex       int
+	openIndex        int
+	openKind         string
+	toolBlocks       map[int]int
+	pendingTools     map[int]*anthropicPendingTool
+	toolDone         map[int]bool
+	closedTools      map[int]bool
+	openToolKey      int
+	openToolArgsSent int
+	finishReason     string
+	usage            *model.Usage
+	maxTokens        int
+	outputTokens     int
+	truncated        bool
 }
 
 func newAnthropicStreamEncoder(opts Options) StreamEncoder {
@@ -34,8 +38,11 @@ func newAnthropicStreamEncoder(opts Options) StreamEncoder {
 		messageID:    "msg_" + randomHex(12),
 		blockIndex:   -1,
 		openIndex:    -1,
+		openToolKey:  -1,
 		toolBlocks:   make(map[int]int),
 		pendingTools: make(map[int]*anthropicPendingTool),
+		toolDone:     make(map[int]bool),
+		closedTools:  make(map[int]bool),
 		maxTokens:    opts.MaxTokens,
 	}
 }
@@ -117,10 +124,15 @@ func (e *anthropicStreamEncoder) feedText(text string) ([]byte, error) {
 			e.truncated = true
 		}
 	}
+	flushed, err := e.flushTools(true)
+	if err != nil {
+		return nil, err
+	}
 	out, err := e.ensureText()
 	if err != nil {
 		return nil, err
 	}
+	out = append(flushed, out...)
 	delta, err := sseEventBytes("content_block_delta", map[string]any{
 		"type":  "content_block_delta",
 		"index": e.openIndex,
@@ -132,76 +144,117 @@ func (e *anthropicStreamEncoder) feedText(text string) ([]byte, error) {
 	return append(out, delta...), nil
 }
 
+// Anthropic 协议要求每个 content block 生命周期连续，绝不能对已 content_block_stop 的 index 补 delta。
+// 因此同一时刻最多只打开一个 tool_use block，其他并行 index 的增量先缓存，等当前 block Done 后再依次打开输出。
 func (e *anthropicStreamEncoder) feedTool(tc *model.ToolCallDelta) ([]byte, error) {
-	if tc == nil {
+	if tc == nil || e.closedTools[tc.Index] {
 		return nil, nil
 	}
 	key := tc.Index
-	block, opened := e.toolBlocks[key]
-	if !opened {
-		pending := e.pendingTools[key]
-		if pending == nil {
-			pending = &anthropicPendingTool{}
-			e.pendingTools[key] = pending
+	pending := e.pendingTools[key]
+	if pending == nil {
+		pending = &anthropicPendingTool{}
+		e.pendingTools[key] = pending
+	}
+	if tc.ID != "" {
+		pending.id = tc.ID
+	}
+	if tc.Name != "" {
+		pending.name = tc.Name
+	}
+	if tc.Arguments != "" {
+		pending.arguments += tc.Arguments
+	}
+	if tc.Done {
+		e.toolDone[key] = true
+	}
+	return e.flushTools(false)
+}
+
+func (e *anthropicStreamEncoder) flushTools(force bool) ([]byte, error) {
+	var out []byte
+	for {
+		if e.openKind == "tool" {
+			key := e.openToolKey
+			st := e.pendingTools[key]
+			if st != nil && len(st.arguments) > e.openToolArgsSent {
+				delta, err := sseEventBytes("content_block_delta", map[string]any{
+					"type":  "content_block_delta",
+					"index": e.openIndex,
+					"delta": map[string]any{"type": "input_json_delta", "partial_json": st.arguments[e.openToolArgsSent:]},
+				})
+				if err != nil {
+					return nil, err
+				}
+				out = append(out, delta...)
+				e.openToolArgsSent = len(st.arguments)
+			}
+			if (st == nil || !e.toolDone[key]) && !force {
+				return out, nil
+			}
+			closed, err := e.closeBlock()
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, closed...)
+			e.closedTools[key] = true
+			delete(e.toolBlocks, key)
+			delete(e.pendingTools, key)
+			delete(e.toolDone, key)
+			e.openToolKey = -1
+			e.openToolArgsSent = 0
+			continue
 		}
-		if tc.ID != "" {
-			pending.id = tc.ID
+		nextKey := -1
+		for k := range e.pendingTools {
+			if e.closedTools[k] {
+				continue
+			}
+			if nextKey == -1 || k < nextKey {
+				nextKey = k
+			}
 		}
-		if tc.Name != "" {
-			pending.name = tc.Name
+		if nextKey == -1 {
+			return out, nil
 		}
-		if tc.Arguments != "" {
-			pending.arguments += tc.Arguments
+		st := e.pendingTools[nextKey]
+		if st.name == "" {
+			delete(e.pendingTools, nextKey)
+			e.closedTools[nextKey] = true
+			continue
 		}
-		// 头部两片必须齐（id + name）；缺一片就等下一帧。
-		if pending.id == "" || pending.name == "" {
-			return nil, nil
+		if st.id == "" {
+			if !force {
+				return out, nil
+			}
+			st.id = "call_" + randomHex(12)
 		}
 		closed, err := e.closeBlock()
 		if err != nil {
 			return nil, err
 		}
 		e.blockIndex++
-		block = e.blockIndex
-		e.toolBlocks[key] = block
-		e.openIndex = block
+		e.openIndex = e.blockIndex
 		e.openKind = "tool"
-		delete(e.pendingTools, key)
+		e.openToolKey = nextKey
+		e.openToolArgsSent = 0
+		e.toolBlocks[nextKey] = e.openIndex
 		start, err := sseEventBytes("content_block_start", map[string]any{
 			"type":  "content_block_start",
-			"index": block,
+			"index": e.openIndex,
 			"content_block": map[string]any{
 				"type":  "tool_use",
-				"id":    pending.id,
-				"name":  pending.name,
+				"id":    st.id,
+				"name":  st.name,
 				"input": map[string]any{},
 			},
 		})
 		if err != nil {
 			return nil, err
 		}
-		out := append(closed, start...)
-		if pending.arguments != "" {
-			delta, err := sseEventBytes("content_block_delta", map[string]any{
-				"type":  "content_block_delta",
-				"index": block,
-				"delta": map[string]any{"type": "input_json_delta", "partial_json": pending.arguments},
-			})
-			if err != nil {
-				return nil, err
-			}
-			out = append(out, delta...)
-		}
-		return out, nil
+		out = append(out, closed...)
+		out = append(out, start...)
 	}
-	if tc.Arguments == "" {
-		return nil, nil
-	}
-	return sseEventBytes("content_block_delta", map[string]any{
-		"type":  "content_block_delta",
-		"index": block,
-		"delta": map[string]any{"type": "input_json_delta", "partial_json": tc.Arguments},
-	})
 }
 
 func (e *anthropicStreamEncoder) Encode(ev model.ChatEvent) ([]byte, error) {
@@ -231,19 +284,13 @@ func (e *anthropicStreamEncoder) Encode(ev model.ChatEvent) ([]byte, error) {
 		}
 	case model.EventFinish:
 		e.finishReason = normalizeFinishReason(ev.FinishReason)
+		if ev.Truncated {
+			e.truncated = true
+		}
 	case model.EventTextDelta:
 		body, err = e.feedText(ev.Text)
-	case model.EventToolCallDelta:
+	case model.EventToolCallDelta, model.EventToolCallDone:
 		body, err = e.feedTool(ev.ToolCall)
-	case model.EventToolCallDone:
-		body, err = e.feedTool(ev.ToolCall)
-		if err == nil && ev.ToolCall != nil {
-			if block, ok := e.toolBlocks[ev.ToolCall.Index]; ok && e.openIndex == block {
-				var closed []byte
-				closed, err = e.closeBlock()
-				body = append(body, closed...)
-			}
-		}
 	case model.EventReasoningDelta:
 		// 上游无 thinking 签名，Anthropic 侧不下发 thinking 块。
 	}
@@ -269,6 +316,11 @@ func (e *anthropicStreamEncoder) Finish() ([]byte, error) {
 		return nil, err
 	}
 	out := append([]byte{}, start...)
+	flushed, err := e.flushTools(true)
+	if err != nil {
+		return nil, err
+	}
+	out = append(out, flushed...)
 	closed, err := e.closeBlock()
 	if err != nil {
 		return nil, err
@@ -278,7 +330,7 @@ func (e *anthropicStreamEncoder) Finish() ([]byte, error) {
 	if reason == "" {
 		reason = "stop"
 	}
-	if e.truncated && (reason == "stop" || reason == "") {
+	if e.truncated && (reason == "stop" || reason == "" || reason == "tool_calls") {
 		reason = "length"
 	}
 	delta, err := sseEventBytes("message_delta", map[string]any{

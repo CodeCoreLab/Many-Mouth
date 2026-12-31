@@ -855,6 +855,8 @@ var nativeSessionColumns = []columnDef{
 	{"after_compaction", "INTEGER NOT NULL DEFAULT 0"},
 	{"family", "TEXT NOT NULL DEFAULT ''"},
 	{"model", "TEXT NOT NULL DEFAULT ''"},
+	{"cont_sig", "TEXT NOT NULL DEFAULT ''"},
+	{"chain_sig", "TEXT NOT NULL DEFAULT ''"},
 }
 
 const schemaSQL = `
@@ -1023,6 +1025,15 @@ CREATE TABLE IF NOT EXISTS conversation_accounts (
     updated_at INTEGER NOT NULL
 );
 
+-- 对话曾绑定过的账号集合（按 conversation_key + account_id 去重），
+-- 用于限制单个对话生命周期内最多绑定多少个不同账号。
+CREATE TABLE IF NOT EXISTS conversation_account_history (
+    conversation_key TEXT NOT NULL,
+    account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (conversation_key, account_id)
+);
+
 CREATE TABLE IF NOT EXISTS api_keys (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL DEFAULT '',
@@ -1075,6 +1086,8 @@ CREATE INDEX IF NOT EXISTS idx_sessions_expiry ON admin_sessions(expires_at);
 CREATE INDEX IF NOT EXISTS idx_import_codes_expiry ON import_codes(expires_at);
 CREATE INDEX IF NOT EXISTS idx_conversation_accounts_updated
     ON conversation_accounts(updated_at);
+CREATE INDEX IF NOT EXISTS idx_conversation_account_history_updated
+    ON conversation_account_history(updated_at);
 CREATE INDEX IF NOT EXISTS idx_usage_created ON usage_events(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_usage_key ON usage_events(api_key_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_usage_account ON usage_events(account_id, created_at DESC);
@@ -1178,6 +1191,10 @@ CREATE TABLE IF NOT EXISTS native_sessions (
     family TEXT NOT NULL DEFAULT '',
     -- 这条会话属于哪个模型；模型不同的旧上下文不能续接
     model TEXT NOT NULL DEFAULT '',
+    -- 服务端续聊匹配签名：上一轮助手回复正文的哈希，用来确认客户端历史与本地会话一致
+    cont_sig TEXT NOT NULL DEFAULT '',
+    -- 完整历史链签名（角色+正文+工具调用+图片）：续聊必须整条前缀一致，防止套话回复碰撞串话
+    chain_sig TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (conversation_key, conversation_id)
 );
 

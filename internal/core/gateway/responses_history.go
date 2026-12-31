@@ -14,8 +14,9 @@ import (
 )
 
 const (
-	responseHistoryTTL   = 3600
-	responseHistoryDepth = 64
+	// 编码工具链会话常跨小时/上百轮：按 7 天保留（与定期清理一致），链深超限时保留最近 N 轮而不是整链判不存在。
+	responseHistoryTTL   = 7 * 24 * 3600
+	responseHistoryDepth = 512
 )
 
 type responseHistoryEntry struct {
@@ -305,8 +306,11 @@ func (g *Gateway) loadResponseHistory(ctx context.Context, responseID, apiKeyID 
 	seen := map[string]bool{}
 	current := responseID
 	for current != "" {
-		if seen[current] || len(chain) >= responseHistoryDepth {
+		if seen[current] {
 			return nil
+		}
+		if len(chain) >= responseHistoryDepth {
+			break
 		}
 		seen[current] = true
 		entry, err := g.loadResponseHistoryEntry(ctx, current)
@@ -429,26 +433,43 @@ func assistantMapToMessage(m map[string]any) *model.Message {
 			}
 		}
 	}
-	if calls, ok := m["tool_calls"].([]any); ok {
+	switch calls := m["tool_calls"].(type) {
+	case []map[string]any:
+		for _, call := range calls {
+			out.ToolCalls = append(out.ToolCalls, historyToolCallFromMap(call))
+		}
+	case []any:
 		for _, raw := range calls {
-			call, ok := raw.(map[string]any)
-			if !ok {
-				continue
+			if call, ok := raw.(map[string]any); ok {
+				out.ToolCalls = append(out.ToolCalls, historyToolCallFromMap(call))
 			}
-			fn, _ := call["function"].(map[string]any)
-			name := anyString(fn["name"])
-			args := ""
-			if v, ok := fn["arguments"].(string); ok {
-				args = v
-			}
-			out.ToolCalls = append(out.ToolCalls, model.ToolCall{
-				ID: anyString(call["id"]), Type: "function",
-				Function: model.ToolFunction{Name: name, Arguments: args},
-			})
 		}
 	}
+	out.ToolCalls = nonEmptyToolCalls(out.ToolCalls)
 	if len(out.Content) == 0 && len(out.ToolCalls) == 0 {
 		return nil
+	}
+	return out
+}
+
+func historyToolCallFromMap(call map[string]any) model.ToolCall {
+	fn, _ := call["function"].(map[string]any)
+	args := ""
+	if v, ok := fn["arguments"].(string); ok {
+		args = v
+	}
+	return model.ToolCall{
+		ID: anyString(call["id"]), Type: "function",
+		Function: model.ToolFunction{Name: anyString(fn["name"]), Arguments: args},
+	}
+}
+
+func nonEmptyToolCalls(calls []model.ToolCall) []model.ToolCall {
+	out := calls[:0]
+	for _, call := range calls {
+		if call.Function.Name != "" {
+			out = append(out, call)
+		}
 	}
 	return out
 }

@@ -100,27 +100,3 @@ func TestAttachmentTextPDF(t *testing.T) {
 		t.Fatalf("unexpected pdf text: %q", text)
 	}
 }
-
-func TestConvertMessagesFileAttachment(t *testing.T) {
-	messages := []model.Message{{
-		Role: model.RoleUser,
-		Content: []model.ContentPart{
-			{Type: "text", Text: "see file"},
-			{Type: "file", FileName: "note.txt", MimeType: "text/plain", Data: base64.StdEncoding.EncodeToString([]byte("body"))},
-		},
-	}}
-	converted := ConvertMessages(messages)
-	if len(converted) != 1 || converted[0]["role"] != "user" {
-		t.Fatalf("unexpected converted: %+v", converted)
-	}
-	content, _ := converted[0]["content"].([]map[string]any)
-	joined := ""
-	for _, block := range content {
-		if text, ok := block["text"].(string); ok {
-			joined += text
-		}
-	}
-	if !strings.Contains(joined, "[附件 note.txt 的内容]") {
-		t.Fatalf("attachment not converted: %q", joined)
-	}
-}

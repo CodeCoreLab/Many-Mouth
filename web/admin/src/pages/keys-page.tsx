@@ -1060,7 +1060,7 @@ function AccessDialog({
         <CopyLine label="ANTHROPIC_BASE_URL" value={origin} />
         <CopyLine label="ANTHROPIC_AUTH_TOKEN" value="<业务密钥>" />
       </div>
-      <p className="text-xs text-muted">
+      <p className="mt-2 text-xs text-muted">
         支持流式、工具调用与多轮会话；模型列表以 /v1/models 返回为准，模型名需与列表一致。
       </p>
     </FormDialog>

@@ -170,17 +170,11 @@ func parseAnthropicMessage(raw json.RawMessage) ([]model.Message, error) {
 		return nil, nil
 	}
 	out := make([]model.Message, 0, len(blocks))
+	toolMsgs := make([]model.Message, 0, len(blocks))
 	pending := make([]model.ContentPart, 0, len(blocks))
-	flush := func() {
-		if len(pending) > 0 {
-			out = append(out, model.Message{Role: model.Role(role), Content: pending})
-			pending = nil
-		}
-	}
 	for _, block := range blocks {
 		if strings.EqualFold(strings.TrimSpace(block.Type), "tool_result") {
-			flush()
-			out = append(out, model.Message{
+			toolMsgs = append(toolMsgs, model.Message{
 				Role:       model.RoleTool,
 				ToolCallID: block.ToolUseID,
 				Content:    parseAnthropicToolResultContent(block.Content),
@@ -191,7 +185,11 @@ func parseAnthropicMessage(raw json.RawMessage) ([]model.Message, error) {
 			pending = append(pending, part)
 		}
 	}
-	flush()
+	// 同一 user 消息里的 tool_result 先连续输出，附加文本（用户插话）放在工具结果组之后，避免打断配对邻接。
+	out = append(out, toolMsgs...)
+	if len(pending) > 0 {
+		out = append(out, model.Message{Role: model.Role(role), Content: pending})
+	}
 	return out, nil
 }
 

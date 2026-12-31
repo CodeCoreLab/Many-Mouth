@@ -5,9 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"strconv"
-	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -86,16 +86,16 @@ func (p *Provider) openNativeV5Chat(ctx context.Context, req *model.ChatRequest,
 					convKey = req.RequestID
 				}
 				if convKey != "" {
-					p.clearNativeSessions(ctx, convKey, acct.ID, "v5")
+					if turn != nil && turn.ConversationID != "" {
+						p.clearNativeSessions(ctx, convKey, acct.ID, "v5", turn.ConversationID)
+					}
+					pruneUnresumableV5Sessions(p, ctx, convKey, acct.ID)
 				}
 				rebuild = true
 				continue
 			}
 		}
 		return nil, false
-	}
-	if _, isRaw := stream.(*upstream.RawChatStream); isRaw {
-		return stream, true
 	}
 	if _, already := stream.(*nativeRewriteStream); already {
 		return stream, true
@@ -105,13 +105,12 @@ func (p *Provider) openNativeV5Chat(ctx context.Context, req *model.ChatRequest,
 		if convKey == "" {
 			convKey = req.RequestID
 		}
-		if convKey != "" {
-			p.clearNativeSessions(ctx, convKey, acct.ID, "v5")
+		if convKey != "" && latestTurn != nil && latestTurn.ConversationID != "" {
+			p.clearNativeSessions(ctx, convKey, acct.ID, "v5", latestTurn.ConversationID)
 		}
 	}
 	openWithCap := func(capRunes int) (model.ChatStream, bool) {
-		// 重建前清掉本地旧会话，避免再次 resume 到已超限的上下文。
-		clearSessions()
+		// rebuild=true 时下方不会加载本地旧会话，直接开新上下文，无需清空同 key 其它分支。
 		var nextTurn *upstream.NativeTurn
 		var nextChars int
 		next, ok := p.openNativeV5ChatWith(ctx, req, acct, token, device, resolved, fullFallback, true, "", capRunes, &nextTurn, nil, &nextChars)
@@ -132,9 +131,11 @@ func (p *Provider) openNativeV5Chat(ctx context.Context, req *model.ChatRequest,
 				}
 			}
 		},
-		reopen: func(attempt int) (model.ChatStream, bool) {
+		reopenWithCode: func(attempt int, code string) (model.ChatStream, bool) {
 			note := ""
-			if latestTurn != nil {
+			if code == "tool_required" || code == "reasoning_only" {
+				note = nativeRetryNote(code, req.ToolChoice)
+			} else if latestTurn != nil {
 				note = upstream.V5RetryRule(latestTurn.RejectedToolNames)
 			}
 			var nextTurn *upstream.NativeTurn
@@ -253,6 +254,56 @@ func (s *v5TooLongRetryStream) AfterCompaction() bool {
 	return false
 }
 
+// buildV5Resume 用已保存的 V5 context_id + history_id_list 构造服务端续聊请求：
+// 只把 tail（最后一条助手回复之后的新消息）作为本轮 user_message 发送，历史由服务端引用。
+func (p *Provider) buildV5Resume(ctx context.Context, req *model.ChatRequest, resolved *upstream.ResolvedModel, acct *model.AccountRef, token string, device account.DeviceProfile, imageKey string, historyRefs []upstream.ImageRef, entries []map[string]any, choice *model.ToolChoice, session *upstream.NativeSession, tail []model.Message, maxPromptRunes int) (*upstream.NativeTurn, map[string]any, int, bool) {
+	if session == nil || session.ContextID == "" || len(session.HistoryIDs) == 0 {
+		return nil, nil, 0, false
+	}
+	imageIDs, _, prepared, err := p.prepareNativeImages(ctx, req, resolved, acct.ID, token, acct.UserID, device, imageKey, tail)
+	if err != nil {
+		return nil, nil, 0, false
+	}
+	attachedIdx, _ := upstream.LastUserImage(prepared)
+	blocks := upstream.RenderMessageBlocks(prepared, historyRefs, attachedIdx)
+	if sys := systemMessagesForResume(req.Messages); len(sys) > 0 {
+		blocks = append(upstream.RenderMessageBlocks(sys, nil, -1), blocks...)
+	}
+	prompt := upstream.JoinNativeBlocks(blocks, maxPromptRunes)
+	if rules := promptRules(choice, req.ParallelToolCalls, entries); rules != "" {
+		prompt += rules
+	}
+	prompt = upstream.V5PromptWithRules(prompt, entries, upstream.V5ResumeToolRule)
+	agentRunID := session.AgentRunID
+	if agentRunID == "" {
+		agentRunID = "r_" + randomHex(8)
+	}
+	turn := &upstream.NativeTurn{
+		ConversationID: session.ConversationID, SessionID: session.ConversationID, TaskID: session.TaskID,
+		AgentRunID: agentRunID, RequestSeq: 1, Protocol: "v5",
+		ContextID: session.ContextID, UserMessageID: "m_" + randomHex(8),
+		HistoryIDs:      append([]string(nil), session.HistoryIDs...),
+		AfterCompaction: session.AfterCompaction,
+	}
+	body := upstream.V5BuildResumeBody(turn, prompt, entries, upstream.V5BodyOptions{
+		Effort: req.ReasoningEffort, ImageIDs: imageIDs, AfterCompaction: session.AfterCompaction,
+	})
+	return turn, body, utf8.RuneCountInString(prompt), true
+}
+
+func lastV5RewriteableCode(events []model.ChatEvent) bool {
+	for i := len(events) - 1; i >= 0; i-- {
+		if events[i].Type == model.EventError && events[i].Err != nil {
+			switch events[i].Err.Code {
+			case "reasoning_only", "tool_call_failed", "unrecognized_tool_call", "tool_required":
+				return true
+			}
+			return false
+		}
+	}
+	return false
+}
+
 func sleepCtx(ctx context.Context, delay time.Duration) bool {
 	select {
 	case <-ctx.Done():
@@ -275,7 +326,13 @@ func (p *Provider) openNativeV5ChatWith(ctx context.Context, req *model.ChatRequ
 			break
 		}
 	}
-	if hasToolResult {
+	if hasToolResult && choice != nil && choice.Mode != "none" {
+		choice = nil
+	}
+	reqTools := req.Tools
+	noneToolChoice := choice != nil && choice.Mode == "none"
+	if noneToolChoice {
+		reqTools = nil
 		choice = nil
 	}
 	convKey := req.ConversationID
@@ -289,12 +346,16 @@ func (p *Provider) openNativeV5ChatWith(ctx context.Context, req *model.ChatRequ
 	imageKey := imageHistoryKey(req, convKey)
 	historyRefs := p.historyImageRefs(ctx, imageKey)
 	hasAnyImages := len(historyRefs) > 0 || len(upstream.ToolImageURLs(req.Messages)) > 0 || messagesHaveImages(req.Messages)
-	entries, backMap := upstream.NativeToolsForRequest(req.Tools, choice, true, hasAnyImages)
-	// 文本通道冻结后纯文本请求也走 V5；没有工具定义时 entries 为空是正常情况，
+	entries, backMap := upstream.NativeToolsForRequest(reqTools, choice, true, hasAnyImages)
+	if noneToolChoice {
+		entries, backMap = nil, map[string]string{}
+	}
+	// 纯文本请求也走 V5；没有工具定义时 entries 为空是正常情况，
 	// 只有请求带工具却筛不出任何条目时才视为不可用。
-	if len(entries) == 0 && len(req.Tools) > 0 {
+	if len(entries) == 0 && len(reqTools) > 0 {
 		return nil, false
 	}
+	// rebuild=true 只跳过纯文本 resumeSession，仍允许 pending 工具结果提交到原上下文（rewrite 依赖此行为）。
 	var sessions []*upstream.NativeSession
 	if list, err := p.nativeSessions.ListMeta(ctx, convKey); err == nil {
 		for _, item := range list {
@@ -314,83 +375,88 @@ func (p *Provider) openNativeV5ChatWith(ctx context.Context, req *model.ChatRequ
 	var matched []map[string]any
 	var contents map[string]string
 	for _, candidate := range sessions {
+		if candidate == nil || candidate.AccountID != acct.ID || len(candidate.Pending) == 0 || candidate.ContextID == "" {
+			continue
+		}
 		hit, hitContents := upstream.PendingForMessages(candidate, req.Messages)
 		if len(hit) > len(matched) {
 			session, matched, contents = candidate, hit, hitContents
 		}
 	}
-	if session == nil && len(sessions) > 0 {
-		session = sessions[0]
+	if session != nil && (upstream.BuiltinSubagentPending(session.Pending) || (len(matched) > 0 && upstream.HasFollowupInstruction(session, req.Messages, backMap))) {
+		_ = p.nativeSessions.Clear(ctx, convKey, session.ConversationID)
+		session, matched, contents = nil, nil, nil
 	}
-	if session != nil {
-		_ = p.nativeSessions.EnsureHistories(ctx, session)
-		if len(matched) == 0 && !v5HistoryMatchesPayload(session, req.Messages) {
-			for _, candidate := range sessions {
-				if candidate == session || candidate.AccountID != acct.ID || candidate.ContextID == "" || len(candidate.HistoryIDs) == 0 {
-					continue
-				}
-				_ = p.nativeSessions.EnsureHistories(ctx, candidate)
-				if v5HistoryMatchesPayload(candidate, req.Messages) {
-					session = candidate
+	var v5Lease func()
+	if session != nil && len(matched) > 0 {
+		v5Lease = p.acquireUpstreamSession(acct.ID, session.ConversationID)
+		if v5Lease == nil {
+			// 同一上游会话正被另一请求使用，跳过 pending 续接，回退新上下文全量重放。
+			session, matched, contents = nil, nil, nil
+		}
+	}
+	// 服务端续聊：上一轮在同一 V5 上下文已完成、客户端完整历史链 chain_sig 对得上且会话未忙碌时，
+	// 复用 context_id + history_id_list，只发本轮新消息，不再全量重放历史。
+	var resumeSession *upstream.NativeSession
+	if !rebuild && p.nativeContinuationEnabled() && (session == nil || len(matched) == 0) {
+		for _, candidate := range sessions {
+			if candidate == nil || candidate.AccountID != acct.ID || len(candidate.Pending) > 0 ||
+				candidate.ContextID == "" || len(candidate.HistoryIDs) == 0 || candidate.ContSig == "" || candidate.ChainSig == "" {
+				continue
+			}
+			if _, ok := continuationTail(req.Messages, candidate.ContSig, candidate.ChainSig); ok {
+				if release := p.acquireUpstreamSession(candidate.AccountID, candidate.ConversationID); release != nil {
+					resumeSession, v5Lease = candidate, release
 					break
 				}
 			}
 		}
 	}
-	var followupTail []model.Message
-	replayReason := ""
-	if session != nil && len(session.Pending) > 0 && upstream.HasFollowupInstruction(session, req.Messages) {
-		if !rebuild && len(matched) == len(session.Pending) && session.AccountID == acct.ID && session.ContextID != "" && len(session.HistoryIDs) > 0 && p.cfg.NativeV5FollowupContinue {
-			followupTail = upstream.FollowupUserMessages(session, req.Messages)
-			if len(upstream.CollectImageURLs(followupTail)) > 0 {
-				followupTail = nil
-			}
+	leaseOwnedByStream := false
+	defer func() {
+		if !leaseOwnedByStream && v5Lease != nil {
+			v5Lease()
 		}
-		if len(followupTail) == 0 {
-			replayReason = "followup_instruction"
-			_ = p.nativeSessions.Clear(ctx, convKey, session.ConversationID)
-			session, matched, contents = nil, nil, nil
-		}
-	}
-	if session != nil && len(matched) > 0 && upstream.BuiltinSubagentPending(session.Pending) {
-		replayReason = "builtin_subagent"
-		_ = p.nativeSessions.Clear(ctx, convKey, session.ConversationID)
-		session, matched, contents = nil, nil, nil
-	}
+	}()
 	retries := 0
 	if p.cfg.NativeRetries > 0 {
 		retries = p.cfg.NativeRetries
 	}
-	skip := upstream.V5SkipCompaction(p.cfg)
 	var turn *upstream.NativeTurn
 	var body map[string]any
-	var carrySource *upstream.NativeSession
-	isContinuation := session != nil && len(matched) > 0 && session.AccountID == acct.ID
-	resume := false
+	isContinuation := session != nil && len(matched) > 0
+	// contextPartial 标记本轮发往上游的 prompt 只是客户端请求的一部分（服务端续聊只发尾段，或全量重放被裁剪），
+	// 上游上报的 prompt_tokens 才是模型真实上下文，网关据此豁免 inputFloor。
+	contextPartial := false
+	// localCompressed 标记本轮全量重放走了网关侧「换号压缩」，用量事件据此标记 ContextCompacted（日志里输入上下文标绿）。
+	localCompressed := false
 	historyPromptChars := 0
 	if isContinuation {
+		contextPartial = true
+		// 仅续接尚未回传结果的工具任务（等同 V3 commit 的工具轮续接），不做用户追问上下文续用。
 		v5Turn := &upstream.NativeTurn{
 			ConversationID: session.ConversationID, SessionID: session.ConversationID,
 			AgentRunID: session.AgentRunID, RequestSeq: 1, Protocol: "v5",
 			ContextID: session.ContextID, UserMessageID: session.UserMessageID,
-			HistoryIDs: append([]string(nil), session.HistoryIDs...), Histories: append([]map[string]any(nil), session.Histories...),
+			HistoryIDs:      append([]string(nil), session.HistoryIDs...),
 			AfterCompaction: session.AfterCompaction,
 		}
 		results := make([]map[string]any, 0, len(matched)+len(session.AutoResults))
 		results = append(results, session.AutoResults...)
+		resultMsgs := upstream.PendingToolResultMessages(session, req.Messages)
 		for _, item := range matched {
 			callID := strValue(item["id"])
 			v5Name := strValue(item["v5_name"])
 			if v5Name == "" {
 				v5Name = upstream.V5DeferTool
 			}
-			result := upstream.V5ToolResultEntry(callID, v5Name, contents[callID], false)
+			isErr := false
 			var imageParts []model.ContentPart
-			for _, msg := range req.Messages {
-				if msg.Role == model.RoleTool && msg.ToolCallID == callID {
-					imageParts = append(imageParts, msg.Content...)
-				}
+			if msg, ok := resultMsgs[callID]; ok {
+				isErr = toolResultFailedMessage(msg)
+				imageParts = msg.Content
 			}
+			result := upstream.V5ToolResultEntry(callID, v5Name, contents[callID], isErr)
 			urls := upstream.CollectImageURLs([]model.Message{{Role: model.RoleUser, Content: imageParts}})
 			var imgs []map[string]any
 			for _, url := range urls {
@@ -403,220 +469,118 @@ func (p *Provider) openNativeV5ChatWith(ctx context.Context, req *model.ChatRequ
 			}
 			results = append(results, result)
 		}
-		body = upstream.V5BuildContinueBody(v5Turn, results, nil, skip || session.AfterCompaction)
-		if len(followupTail) > 0 {
-			lastIdx, _ := upstream.LastUserImage(followupTail)
-			followupPrompt := upstream.RenderMessages(followupTail, 0, historyRefs, lastIdx)
-			if strings.TrimSpace(followupPrompt) != "" {
-				if input, ok := body["input"].(map[string]any); ok {
-					input["user_message"] = map[string]any{"messages": upstream.V5TextMessages(followupPrompt)}
-				}
-			}
-		}
+		body = upstream.V5BuildContinueBody(v5Turn, results, nil, session.AfterCompaction)
 		turn = v5Turn
-	} else {
-		if session != nil && session.AccountID == acct.ID && session.ContextID != "" && len(session.HistoryIDs) > 0 && v5HistoryMatchesPayload(session, req.Messages) {
-			resume = true
+	}
+	if turn == nil && resumeSession != nil {
+		if tail, ok := continuationTail(req.Messages, resumeSession.ContSig, resumeSession.ChainSig); ok {
+			if resumedTurn, resumedBody, resumedChars, ok := p.buildV5Resume(ctx, req, resolved, acct, token, device, imageKey, historyRefs, entries, choice, resumeSession, tail, maxPromptRunes); ok {
+				turn, body = resumedTurn, resumedBody
+				contextPartial = true
+				if outPromptChars != nil {
+					*outPromptChars = resumedChars
+				}
+			} else if v5Lease != nil {
+				v5Lease()
+				v5Lease = nil
+			}
+		} else if v5Lease != nil {
+			v5Lease()
+			v5Lease = nil
 		}
-		if resume {
-			lastAssistant := -1
-			for i, msg := range req.Messages {
-				if msg.Role == model.RoleAssistant {
-					lastAssistant = i
-				}
+	}
+	if turn == nil {
+		// 新用户轮一律本地拼装完整 prompt 全新上下文发起，不复用服务端 context_id / history_id_list。
+		imageIDs, pairs, replayMessages, err := p.prepareNativeImages(ctx, req, resolved, acct.ID, token, acct.UserID, device, imageKey, req.Messages)
+		if err != nil {
+			return nil, false
+		}
+		// 闸值换号（绑定账号余额低于闸值而主动换号）时，新账号没有服务端上下文，
+		// 全量重放前先做网关侧压缩：保留 system 与最近轮次，旧历史压成短片段，避免直接被字节墙裁掉中间。
+		if p.shouldCompressSwitch(ctx, convKey, acct.ID) {
+			if compressed, changed := compressReplayMessages(replayMessages); changed {
+				replayMessages = compressed
+				localCompressed = true
+				log.Printf("[trae] native v5 switch compress: conv=%s messages=%d", convKey, len(replayMessages))
 			}
-			var tail []model.Message
-			for _, msg := range req.Messages[lastAssistant+1:] {
-				if msg.Role == model.RoleUser {
-					tail = append(tail, msg)
-				}
-			}
-			if len(tail) == 0 {
-				for i := len(req.Messages) - 1; i >= 0; i-- {
-					if req.Messages[i].Role == model.RoleUser {
-						tail = []model.Message{req.Messages[i]}
-						break
-					}
-				}
-			}
-			attachedIdx, _ := upstream.LastUserImage(tail)
-			resumePrompt := upstream.RenderMessages(tail, 0, historyRefs, attachedIdx)
-			var urls []string
-			if _, imageContent := upstream.LastUserImage(req.Messages); len(imageContent) > 0 {
-				urls = upstream.CollectImageURLs([]model.Message{{Role: model.RoleUser, Content: imageContent}})
-			}
-			urls = uniqueStrings(urls)
-			uploaded := uploadNativeImages(ctx, p, acct.ID, token, acct.UserID, device, urls)
-			if len(urls) > 0 && !hasUploadedImage(uploaded) {
-				return nil, false
-			}
-			var imageIDs []string
-			var pairs [][2]string
-			for i, url := range urls {
-				if i < len(uploaded) && uploaded[i] != "" {
-					imageIDs = append(imageIDs, uploaded[i])
-					pairs = append(pairs, [2]string{uploaded[i], imageMediaType(url)})
-				}
-			}
-			agentRunID := session.AgentRunID
-			if agentRunID == "" {
-				agentRunID = "r_" + randomHex(8)
-			}
-			turn = &upstream.NativeTurn{
-				ConversationID: session.ConversationID, SessionID: session.ConversationID, TaskID: session.TaskID,
-				AgentRunID: agentRunID, RequestSeq: 1, Protocol: "v5", ContextID: session.ContextID,
-				UserMessageID: "m_" + randomHex(8), HistoryIDs: append([]string(nil), session.HistoryIDs...),
-				Histories: append([]map[string]any(nil), session.Histories...), AfterCompaction: session.AfterCompaction,
-			}
-			if rules := promptRules(choice, req.ParallelToolCalls, entries); rules != "" {
-				resumePrompt += rules
-			}
-			body = upstream.V5BuildResumeBody(turn, resumePrompt, entries, upstream.V5BodyOptions{
-				Effort: req.ReasoningEffort, ImageIDs: imageIDs, Histories: session.Histories,
-				AfterCompaction: skip || session.AfterCompaction,
-			})
-			if len(pairs) > 0 && p.imageHistory != nil {
-				_, _ = p.imageHistory.Append(ctx, imageKey, pairs)
-			}
-		} else {
-			var carryTail []model.Message
-			if !rebuild && replayReason != "builtin_subagent" {
-				var sources []*upstream.NativeSession
-				seen := map[string]bool{}
-				for _, item := range sessions {
-					if item.AccountID != acct.ID {
-						continue
-					}
-					key := item.ConversationKey + "\x00" + item.ConversationID
-					if !seen[key] {
-						seen[key] = true
-						sources = append(sources, item)
-					}
-				}
-				familyKey := strings.TrimSpace(req.ConversationFamily)
-				if familyKey == "" {
-					familyKey = convKey
-				}
-				if siblings, listErr := p.nativeSessions.ListFamilyMeta(ctx, familyKey); listErr == nil {
-					for _, item := range siblings {
-						if item == nil || item.Protocol != "v5" || item.AccountID != acct.ID || !upstream.StateIsFresh(item, int64(p.cfg.NativeHistoryTTL)) {
-							continue
-						}
-						key := item.ConversationKey + "\x00" + item.ConversationID
-						if !seen[key] {
-							seen[key] = true
-							sources = append(sources, item)
-						}
-					}
-				}
-				loadHistories := func(item *upstream.NativeSession) {
-					_ = p.nativeSessions.EnsureHistories(ctx, item)
-				}
-				carrySource, carryTail = v5CarryPlan(acct.ID, sources, req.Messages, loadHistories)
-				if carrySource != nil && len(carryTail) == 0 {
-					carrySource, carryTail = nil, nil
-				}
-			}
-			replayMessages := req.Messages
-			if carrySource != nil {
-				replayMessages = carryTail
-			}
-			imageIDs, pairs, replayPrepared, err := p.prepareNativeImages(ctx, req, resolved, acct.ID, token, acct.UserID, device, imageKey, replayMessages)
-			if err != nil {
-				return nil, false
-			}
-			replayMessages = replayPrepared
-			attachedIdx, _ := upstream.LastUserImage(replayMessages)
-			var refs []upstream.ImageRef
-			if carrySource == nil {
-				refs = historyRefs
-			}
-			blocks := upstream.RenderMessageBlocks(replayMessages, refs, attachedIdx)
-			limit := 0
-			if carrySource == nil {
-				promptChars, promptBytes := upstream.NativeBlocksMetrics(blocks)
-				limit = computeNativeHistoryLimitForSize(promptChars, promptBytes, resolved, p.cfg.NativeHistoryRatio, p.cfg.NativeHistoryChars, convKey)
-			}
-			if maxPromptRunes > 0 && (limit == 0 || maxPromptRunes < limit) {
-				limit = maxPromptRunes
-			}
-			prompt := upstream.JoinNativeBlocks(blocks, limit)
-			if rules := promptRules(choice, req.ParallelToolCalls, entries); rules != "" {
-				prompt += rules
-			}
-			if carrySource != nil {
-				prompt = upstream.V5PromptWithRules(prompt, entries, upstream.V5ResumeToolRule)
-			} else {
-				prompt = upstream.V5PromptWithRules(prompt, entries, upstream.V5ToolProtocolRule)
-				if rebuild && retryNote != "" {
-					prompt += retryNote
-				}
-			}
-			if outPromptChars != nil {
-				*outPromptChars = utf8.RuneCountInString(prompt)
-			}
-			promptTokens := estimateTokens(prompt)
-			if !rebuild && carrySource == nil {
-				historyPromptChars = utf8.RuneCountInString(prompt)
-			}
-			inputLimit := 1_000_000
-			if resolved != nil {
-				inputLimit = promptTokenLimit(resolved.Entry)
-			}
-			v5Limit := upstream.V5MaxPromptTokens
-			maxPrompt := inputLimit - 8000
-			if maxPrompt < 0 {
-				maxPrompt = 0
-			}
-			if maxPrompt < v5Limit {
-				v5Limit = maxPrompt
-			}
-			if promptTokens > v5Limit {
-				// 本地已判定超长：直接返回 400 请求错误，不回退 V3/文本、不请求上游。
-				apiErr := model.NewAPIError(http.StatusBadRequest, "context_length_exceeded",
-					fmt.Sprintf("prompt too long: estimated %d tokens exceeds limit %d; please compact or start a new conversation", promptTokens, v5Limit))
-				return &firstErrorStream{err: nativeAccountFault(apiErr, false)}, true
-			}
-			convID := randomHex(12)
-			turn = &upstream.NativeTurn{
-				ConversationID: convID, SessionID: convID, AgentRunID: "r_" + randomHex(8),
-				RequestSeq: 1, Protocol: "v5", UserMessageID: "m_" + randomHex(8),
-			}
-			var carriedIDs []string
-			var carried []map[string]any
-			if carrySource != nil {
-				carriedIDs = append([]string(nil), carrySource.HistoryIDs...)
-				carried = append([]map[string]any(nil), carrySource.Histories...)
-			}
-			body = upstream.V5BuildNewBody(resolved, entries, prompt, turn, upstream.V5BodyOptions{
-				Effort: req.ReasoningEffort, ImageIDs: imageIDs, HistoryIDList: carriedIDs, Histories: carried,
-				AfterCompaction: skip,
-			})
-			if len(pairs) > 0 && p.imageHistory != nil {
-				_, _ = p.imageHistory.Append(ctx, imageKey, pairs)
-			}
+		}
+		attachedIdx, _ := upstream.LastUserImage(replayMessages)
+		blocks := upstream.RenderMessageBlocks(replayMessages, historyRefs, attachedIdx)
+		promptChars, promptBytes := upstream.NativeBlocksMetrics(blocks)
+		limit := computeNativeHistoryLimitForSize(promptChars, promptBytes, resolved, p.cfg.NativeHistoryRatio, p.cfg.NativeHistoryChars, convKey)
+		if maxPromptRunes > 0 && (limit == 0 || maxPromptRunes < limit) {
+			limit = maxPromptRunes
+		}
+		// 字节预算：上游请求体 ~256KB 硬墙（403/4011），预算取墙的 ~90%。与 V3 全量重放一致，
+		// 未配置任何额度时按字节反推额度，已配置时取较小值。字符额度按实际字节/字符比换算。
+		if byteLimit := nativeReplayByteLimit(promptBytes, promptChars); promptBytes > NativeReplayMaxBytes && (limit <= 0 || byteLimit < limit) {
+			limit = byteLimit
+		}
+		if limit > 0 && limit < promptChars {
+			contextPartial = true
+		}
+		prompt, _ := joinReplayPromptSized(blocks, limit, promptBytes, promptChars, convKey)
+		if rules := promptRules(choice, req.ParallelToolCalls, entries); rules != "" {
+			prompt += rules
+		}
+		prompt = upstream.V5PromptWithRules(prompt, entries, upstream.V5ToolProtocolRule)
+		if rebuild && retryNote != "" {
+			prompt += retryNote
+		}
+		if outPromptChars != nil {
+			*outPromptChars = utf8.RuneCountInString(prompt)
+		}
+		if !rebuild {
+			historyPromptChars = utf8.RuneCountInString(prompt)
+		}
+		convID := randomHex(12)
+		turn = &upstream.NativeTurn{
+			ConversationID: convID, SessionID: convID, AgentRunID: "r_" + randomHex(8),
+			RequestSeq: 1, Protocol: "v5", UserMessageID: "m_" + randomHex(8),
+		}
+		availableTools := ""
+		if p.cfg != nil {
+			availableTools = p.cfg.NativeAvailableTools
+		}
+		body = upstream.V5BuildNewBody(resolved, entries, prompt, turn, upstream.V5BodyOptions{
+			Effort: req.ReasoningEffort, ImageIDs: imageIDs, NativeAvailableTools: availableTools,
+		})
+		if len(pairs) > 0 && p.imageHistory != nil {
+			_, _ = p.imageHistory.Append(ctx, imageKey, pairs)
 		}
 	}
 	streamRetries := retries
 	if isContinuation {
 		streamRetries = 0
 	}
-	internalTools := map[string]bool{upstream.ViewImageName: true}
+	internalTools := map[string]bool{}
+	clientDeclaresViewImage := false
+	for _, t := range req.Tools {
+		if t.Function.Name == upstream.ViewImageName {
+			clientDeclaresViewImage = true
+			break
+		}
+	}
+	if !clientDeclaresViewImage && hasAnyImages && !noneToolChoice {
+		internalTools[upstream.ViewImageName] = true
+	}
 	origContextID := turn.ContextID
 	origHistLen := len(turn.HistoryIDs)
 	streamCtx, cancel := context.WithCancel(ctx)
 	streamCtx = upstream.WithNativeRequestID(streamCtx, req.RequestID)
-	s := &nativeChatStream{out: make(chan model.ChatEvent, 32), cancel: cancel, ctx: streamCtx, channel: "v5", usageID: turn.UsageID(), afterComp: turn.AfterCompaction}
+	s := &nativeChatStream{out: make(chan model.ChatEvent, 32), cancel: cancel, ctx: streamCtx, channel: "v5", usageID: turn.UsageID(), afterComp: turn.AfterCompaction, convID: turn.ConversationID, leaseRelease: v5Lease}
+	leaseOwnedByStream = true
 	toolsExpected := len(req.Tools) > 0 && (choice == nil || choice.Mode != "none")
 	tr := &upstream.Translator{
 		Tools: req.Tools, ToolsExpected: toolsExpected, ToolSchemas: upstream.ToolSchemaMap(req.Tools),
 		ToolsRequired:      toolsExpected && choice != nil && choice.Mode == "required",
-		ReasoningAsContent: p.cfg.ReasoningAsContent, StrictToolArgs: p.cfg.StrictToolArgs,
+		ReasoningAsContent: p.cfg.ReasoningAsContent, StrictToolArgs: true,
 		StreamToolArgs: true,
 	}
 	go func() {
 		defer close(s.out)
 		defer cancel()
+		defer s.releaseLease()
 		if p.billing != nil {
 			p.billing.Before(streamCtx, turn.UsageID(), token, req.RequestID, acct.ID, modelKeyStr)
 		}
@@ -653,10 +617,11 @@ func (p *Provider) openNativeV5ChatWith(ctx context.Context, req *model.ChatRequ
 			if name == "error" {
 				errorPath = true
 				hadError = true
+				if strValue(data["code"]) == "history_missing" && turn != nil {
+					// 服务端找不到上下文：清掉本账号的坏会话，错误交给网关换号后裁切重放。
+					p.clearNativeSessions(streamCtx, convKey, acct.ID, "v5", turn.ConversationID)
+				}
 				if fallback, _ := data["fallback"].(bool); fallback {
-					if deterministic, _ := data["deterministic"].(bool); deterministic {
-						p.noteNativeUnsupported(acct.ID, req.Model)
-					}
 					code := strValue(data["code"])
 					message := strValue(data["message"])
 					finalEvents = append(finalEvents, model.ChatEvent{Type: model.EventError, Err: nativeAccountFault(&model.APIError{Status: http.StatusBadGateway, Code: "native_fallback", Message: message + code}, false)})
@@ -670,8 +635,11 @@ func (p *Provider) openNativeV5ChatWith(ctx context.Context, req *model.ChatRequ
 			}
 			serverActivity = true
 			for _, outEv := range tr.FeedEvent(name, data) {
-				if streamCompacted && outEv.Usage != nil {
+				if (streamCompacted || localCompressed) && outEv.Usage != nil {
 					outEv.ContextCompacted = true
+				}
+				if contextPartial && outEv.Usage != nil {
+					outEv.ContextPartial = true
 				}
 				if outEv.Type == model.EventUsage && outEv.Usage != nil && !usageSeen {
 					usageSeen = true
@@ -721,22 +689,42 @@ func (p *Provider) openNativeV5ChatWith(ctx context.Context, req *model.ChatRequ
 		// 只保存自然完整结束的轮次；未完成/取消/出错轮次不覆盖好会话，已 stop 或半截上下文直接剔除。
 		canSave := turn.Completed && !hadError && !stopSent && streamCtx.Err() == nil
 		saveCtx, saveCancel := context.WithTimeout(context.Background(), 3*time.Second)
-		if canSave {
-			saved := p.persistNativeSession(saveCtx, convKey, turn.ConversationID, turn.TaskID, turn.AgentRunID, acct.ID, turn.RequestSeq, turn.Pending, "v5", turn.ContextID, turn.UserMessageID, turn.HistoryIDs, turn.Histories, turn.AutoResults, turn.AfterCompaction, req.ConversationFamily, modelKeyStr)
-			if saved && carrySource != nil && carrySource.ConversationID != "" {
-				_ = p.nativeSessions.Clear(saveCtx, carrySource.ConversationKey, carrySource.ConversationID)
+		contSig, chainSig := "", ""
+		if p.nativeContinuationEnabled() && turn.ContextID != "" && len(turn.HistoryIDs) > 0 {
+			replyText := s.textSnapshot()
+			contSig = assistantTextSig(replyText)
+			if contSig != "" {
+				chainSig = historyChainSigWithReply(req.Messages, replyText)
 			}
-			if saved && !isContinuation && !resume {
-				pruneReplacedV5Sessions(p, saveCtx, convKey, acct.ID, modelKeyStr, turn.ConversationID)
+		}
+		if len(turn.Pending) > 0 {
+			chainSig = upstream.PendingSessionBaseSig(req.Messages, turn.Pending)
+		}
+		if canSave && (len(turn.Pending) > 0 || contSig != "") {
+			p.persistNativeSession(saveCtx, convKey, turn.ConversationID, turn.TaskID, turn.AgentRunID, acct.ID, turn.RequestSeq, turn.Pending, "v5", turn.ContextID, turn.UserMessageID, turn.HistoryIDs, nil, turn.AutoResults, turn.AfterCompaction, req.ConversationFamily, modelKeyStr, contSig, chainSig)
+			// 只回收本身不可续聊的死会话行，保留有完整 chain_sig 的其它对话分支。
+			pruneUnresumableV5Sessions(p, saveCtx, convKey, acct.ID)
+			// 隐式会话第 1 轮：按本轮回复重算「完整键」再落一份会话并补粘性绑定，保证第 2 轮起能续聊（与 V3 同逻辑）。
+			if fullKey, ok := p.postReplyConversationKey(req, s.textSnapshot()); ok && fullKey != convKey {
+				p.persistNativeSession(saveCtx, fullKey, turn.ConversationID, turn.TaskID, turn.AgentRunID, acct.ID, turn.RequestSeq, turn.Pending, "v5", turn.ContextID, turn.UserMessageID, turn.HistoryIDs, nil, turn.AutoResults, turn.AfterCompaction, req.ConversationFamily, modelKeyStr, contSig, chainSig)
+				p.BindConversationAccount(saveCtx, fullKey, acct.ID)
 			}
-		} else if turn.ConversationID != "" && (stopSent || turnStarted || origContextID == "") && p.nativeSessions != nil {
-			_ = p.nativeSessions.Clear(saveCtx, convKey, turn.ConversationID)
+		} else if turn.ConversationID != "" && p.nativeSessions != nil {
+			// 可重写错误（模型本轮格式抽风）发生前，原 pending 会话行在重开时仍需用来续接原上下文，不能先删。
+			keepForRewrite := isContinuation && hadError && lastV5RewriteableCode(finalEvents)
+			if !keepForRewrite {
+				_ = p.nativeSessions.Clear(saveCtx, convKey, turn.ConversationID)
+			}
+			pruneUnresumableV5Sessions(p, saveCtx, convKey, acct.ID)
 		}
 		saveCancel()
 		// 持久化完成后再放最终事件，避免 nativeRewriteStream 在落库前 reopen。
 		for _, ev := range finalEvents {
-			if streamCompacted && ev.Usage != nil {
+			if (streamCompacted || localCompressed) && ev.Usage != nil {
 				ev.ContextCompacted = true
+			}
+			if contextPartial && ev.Usage != nil {
+				ev.ContextPartial = true
 			}
 			s.emit(ev)
 		}

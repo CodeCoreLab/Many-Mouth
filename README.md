@@ -40,13 +40,13 @@ Many Mouth 是用 Go 重写的多上游统一 API 网关。它对下游提供 Op
 
 ![日志 - Trae](docs/screenshots/03-logs-trae.jpg)
 
-按后端、时间、密钥、状态、通道（文本桥 / 原生 V3 / 原生 V5 等）、模型、来源 IP 过滤请求日志，50 条/页。
+按后端、时间、密钥、状态、通道（原生 V3 / 原生 V5 / web 等）、模型、来源 IP 过滤请求日志，50 条/页。
 
 ### 设置（系统）
 
 ![设置 - 系统](docs/screenshots/04-settings-system.jpg)
 
-设置分「系统 / 通用 / Trae / Xhx / Buddy / 访问令牌」六个页签，修改后自动保存：系统页是管理员安全、版本更新与请求限制（请求体上限、工具结果最大字符、历史最大字符、历史最大消息数）；通用页是网关全局设置（含最多换号次数）、账单结算与积分用尽冷却；三端页签再按「上游与模型 / 账号与刷新 / 并发与限流 / 运行与只读」分栏，Buddy 的「行为开关」里还带请求指纹清洗配置。截图里也能看到 Windows 安装器版本下的提示：「由 Many Mouth 安装程序管理更新，请在托盘菜单中检查更新」。
+设置分「系统 / 通用 / Trae / Xhx / Buddy / 访问令牌」六个页签，修改后自动保存：系统页是管理员安全、版本更新与请求限制（请求体上限、工具结果最大字符、历史最大字符、历史最大消息数）；通用页是网关全局设置（含最多换号次数）、账单结算与积分用尽冷却；三端页签再按「上游与模型 / 账号与刷新 / 并发与限流 / 运行与只读」分栏（Trae「上游与模型」的行为开关含 V3/V5 上游通道、推理内容回退正文、模型目录预热、临期积分优先，其中 V3 固定开启、V5 默认关闭可开），Buddy 的「行为开关」里还带请求指纹清洗配置。截图里也能看到 Windows 安装器版本下的提示：「由 Many Mouth 安装程序管理更新，请在托盘菜单中检查更新」。
 
 ### 另外两套主题（Buddy / Xhx）
 
@@ -113,7 +113,7 @@ Many Mouth 是用 Go 重写的多上游统一 API 网关。它对下游提供 Op
 
 ### Trae
 
-Trae 是对接最完整的一端：同时支持文本桥、V3 原生、V5 原生三种对话通道，也是唯一提供图片/视频媒体生成的端。
+Trae 是对接最完整的一端：非 web 对话统一走 V3 原生 / V5 原生上游通道（remote/work 走 web 会话通道），也是唯一提供图片/视频媒体生成的端。
 
 #### 1. 账号鉴权
 
@@ -133,7 +133,7 @@ Trae 是对接最完整的一端：同时支持文本桥、V3 原生、V5 原生
 
 #### 3. 对话鉴权
 
-- 入口 `OpenChat`：web 模型走 `StreamWebChat`（不支持工具调用）；其余在允许原生通道时优先 **V5 原生** → 不可用回退 **V3 原生** → 再回退 **文本桥**（`/api/ide/v2/llm_raw_chat`，404/405/410/501 回退 v1）。
+- 入口 `OpenChat`：web 模型（remote/work）走 `StreamWebChat`（不支持工具调用）；其余非 web 模型固定走原生上游：**V3 上游通道**始终开启不可关闭，**V5 上游通道**默认关闭可开启（通道不稳定），开启 V5 时优先走 V5 原生、不可用或上下文超限时回退 V3 原生；V3 失败按网关错误分类与换号策略处理，无文本桥回退。
 - 原生请求体 masticate 加密，V5 可选 zstd 压缩。
 - 账号亲和：按会话键优先复用绑定账号（默认 24h），成功后绑定。
 - 原生会话持久化：`native_sessions` 表保存 `conversation_id` / `task_id` / `context_id` / `history_ids` / `histories` / `pending` / `after_compaction` / `family` / `model`，V5 与 V3 各自续接或重建（可主动清会话）。
@@ -166,7 +166,7 @@ Trae 是对接最完整的一端：同时支持文本桥、V3 原生、V5 原生
 - **V3 原生**：有图片时注入内部工具 `view_image`，并注入 `read_tool_result`；内部工具自动代答，轮数上限 2；客户端工具交下游并持久化 pending。
 - **V5 原生**：只注入 `view_image`（自动代答）；客户端工具走 `ToolSearch` + `DeferExecuteTool` 协议，`V5AdaptFull` 负责工具名映射、参数增量下发（按 `params_order`）与收尾 `tool_call_done`。
 - **云端工具**：`ToolSearch` / `target=cloud` 走 `V5Invoke`，连续云端轮上限 8；内部工具轮上限 2，超限回退。
-- **文本桥**：`Translator` 解析 `<trae_mouth_tool_call>`、`<tool_call>`、`<|FunctionCallBegin|>`、DSML、旧版 `[client tool call]`，**全部跳过 Markdown 行内代码与围栏代码区**（未闭合围栏延伸到文末）；参数按 schema 归一，未声明工具过滤。
+- **工具调用解析**：`Translator` 解析 `<trae_mouth_tool_call>`、`<tool_call>`、`<|FunctionCallBegin|>`、DSML、旧版 `[client tool call]`，**全部跳过 Markdown 行内代码与围栏代码区**（未闭合围栏延伸到文末）；参数按 schema 归一，未声明工具过滤。
 - **工具结果**：头尾裁剪；原生 commit 超过 15000 字节时保留头尾并提示 `read_tool_result`；V3 对超长原文缓存，`ReadChunk` 按 4000 字 / 12000 字节分段读取。
 
 #### 8. 活动奖励
@@ -178,7 +178,7 @@ Trae 是对接最完整的一端：同时支持文本桥、V3 原生、V5 原生
 
 #### 9. 模型输出导致对话中断的处理（Trae 特有）
 
-- **V5 上游上下文压缩**：识别 `compaction` 事件、`history` 的 `replaces_history_ids` / `summary` / `micro_compacted`、以及 `prompt_tokens` 骤降（前值 ≥20000 且现值不足一半），跨轮或轮内标记 `upstream_compaction`；带用量的压缩事件让网关豁免输入 token 下限并记录 `usage_events.context_compacted`；`after_compaction` 写入会话并在续接/续写时重发，响应头回传 `X-Trae-After-Compaction`。V3 同样识别 `compact` / `compact_finish` / `compact_token_usage` / `generate_summary`。V5 跳过自动压缩固定开启（新请求与续写都按压缩后语义带 `after_compaction`）；遇到 `compaction_required` 不自动压缩，直接回退 V3/文本桥。
+- **V5 上游上下文压缩**：识别 `compaction` 事件、`history` 的 `replaces_history_ids` / `summary` / `micro_compacted`、以及 `prompt_tokens` 骤降（前值 ≥20000 且现值不足一半），跨轮或轮内标记 `upstream_compaction`；带用量的压缩事件让网关豁免输入 token 下限并记录 `usage_events.context_compacted`；`after_compaction` 写入会话并在续接/续写时重发，响应头回传 `X-Trae-After-Compaction`。V3 同样识别 `compact` / `compact_finish` / `compact_token_usage` / `generate_summary`。V5 跳过自动压缩固定开启（新请求与续写都按压缩后语义带 `after_compaction`）；遇到 `compaction_required` 不自动压缩，直接回退 V3。
 - **单轮输出超限续写**：V5 `error` 事件带 `output_length.partial_history_id` 且续写次数 <3 时，按候选顺序找到 `source_request_id`，构造 `input.output_length_continuation{source_request_id, partial_history_id}` + `output_length_recovery_supported: true` 重发；取不到源则报错或回退。
 - **missing_history / history_required**：从本地会话历史内联对应 `history_id_list` 重发，最多 2 次；匹配失败或超限回退。
 - **busy / transient / rebuild 分类恢复**：首事件前按 busy 1/2/4 秒、transient 0.5/1.5 秒重试，rebuild 清 V5 会话重建；首事件后由 `v5RecoverStream` 处理（busy 可到 8 秒、rebuild 最多 2 次），超限返回 503 且不冷号。已有可见事件后不再整套回退。
@@ -200,13 +200,13 @@ Trae 是对接最完整的一端：同时支持文本桥、V3 原生、V5 原生
 #### 2. 模型鉴权
 
 - 目录接口带 `include_upgrade_model_previews=true`，无可用模型时回退无参再拉一次；按缓存时长与定时刷新，支持轮换账号拉取。
-- 固定调用上游 `/chat/completions`（v2），由网关统一转 IR；计费依赖目录里的成本与价格倍率，本地估算与真实账单回查并存，最终按 `turn_id` 校准。
+- 默认调用上游 `/chat/completions`（v2），由网关统一转 IR；按服务账号自己的目录做 `-p` 映射与 `max_tokens` 截断，账号目录没有的模型本地拦截不发上游（网关换号不冷却）；200114 默认原样返回不降级。
 
 #### 3. 对话鉴权
 
-- 请求头：Bearer 令牌 + 客户端头（`x-client-name: @raccoon/office-desktop`、平台、版本、渠道、系统版本，`X-Org-Code` 仅非 personal 时发送）+ 会话头（`X-RACCOON-Call-Kind: main_chat`、`X-RACCOON-Session-ID`、`X-RACCOON-Turn-ID`、`X-RACCOON-Title`），不发送多余设备头。
+- 请求头对齐桌面端内置 box-agent：`AsyncOpenAI/Python 2.8.0` + Stainless（CPython 3.12.13、read-timeout 1200.0）+ `x-client-version: v1.3.0` 等身份头，会话头仅带 `X-RACCOON-Call-Kind: session_turn`、`X-RACCOON-Session-ID`、`X-RACCOON-Turn-ID`（不带 Title / Org-Code / 设备头）。
 - 请求体：`max_tokens` 按目录默认；思考等级 `raccoon_thinking_level` 按白名单收敛；采样与 `tool_choice` 仅在 `ForwardSamplingParams` 开启时转发；上游不接受 `max_tokens` 时切 `max_completion_tokens` 重试一次；历史消息原样拼装，思考内容按 `reasoning_content` 或 `reasoning_details` 回放，空 assistant 补占位。
-- 会话：`sessionID` / `turnID` 按账号与会话稳定派生（跨账号隔离，账单 `biz_id=session_id:turn_id` 可对账）；会话账号粘性。
+- 会话：`sessionID` 按账号+会话稳定派生（无会话键时按账号+首条用户文本派生 UUIDv4）；`turnID` 为 `<session>-turn-<用户消息数>`，同一轮工具步骤复用（共享 turn 的请求账单按估算兜底防重复计账）；会话账号粘性。
 - 并发：单账号滚动 1 小时请求上限（默认 45）。
 
 #### 4. 端口鉴权
@@ -215,14 +215,14 @@ Trae 是对接最完整的一端：同时支持文本桥、V3 原生、V5 原生
 
 #### 5. 网络通道
 
-- 上游默认 `https://xiaohuanxiong.com`，可由 `XHX_ORIGIN` 或设置页 `origin` 覆盖；HTTP/2、连接池、请求超时默认 180 秒。
+- 上游默认 `https://www.xiaohuanxiong.com`（避免部分网络下裸域被 WAF 403），可由 `XHX_ORIGIN` 或设置页 `origin` 覆盖；HTTP/2、连接池、请求超时默认 180 秒。
 - 请求级重试 `callWithRetry` 按次数与线性退避（300ms × 次数），**只对网络错误或 5xx 重试**（401/出口不可用不重试）；账号级换号在网关首包前完成。
 - 图片不下载内联，按 `image_url` 原样透传；Xhx 不实现 `MediaProvider`，媒体能力仅 Trae 提供。
 - 出口不可用时原样返回，不包装成普通上游错误继续换号。
 
 #### 6. 设备与风控
 
-- 设备：按 `uid` 确定性生成虚拟 Windows 设备；`bindAccount` 绑定可信设备；后台定时心跳（默认 60 秒）与运行时心跳（5 分钟窗口，要求 204）；200811/20403 自动重绑重试一次。
+- 设备：按 `uid` 确定性生成虚拟 Windows 设备；`bindAccount` 绑定可信设备；设备心跳与运行时心跳默认关闭（手动开启后默认间隔 60 秒，运行时心跳要求 204）；200811/20403 自动重绑重试一次。
 - 错误分类：受限类（200109/200108 等）冷却 3 小时、积分不足（1000007）默认冷却 7 天并归零余额（通用设置可分别调整三端积分用尽冷却）、认证失败、速率超限、上游异常等；`Penalize` 决定是否记账号故障。
 - 选号优先级：临期积分 → 余额多 → 在途少 → 最久未用；`MinCredits` 积分闸值、`MaxInflight` 并发上限、`CreditShare` 会话轮换；受限类硬冷却持久化。
 
@@ -232,13 +232,13 @@ Trae 是对接最完整的一端：同时支持文本桥、V3 原生、V5 原生
 
 #### 8. 活动奖励
 
-- 签到：优先走官方活动链（社区日历 → consent → 今日案例 → local_turns 登记/complete/status 退避轮询），失败回退每日积分领取状态与桌面登录报到保活；滑块流程由前端完成。
+- 签到：只查 `setting_info` 状态并做桌面登录报到保活（不走社区活动 `local_turns` 假轮次，也不自动同意社区协议；不模拟手机端自动领 `mobile_login`）；滑块流程由前端完成。
 - 积分：刷新余额快照（含临期积分包）；账单按 `turn_id` 回查，超时后本地估算兜底；线上活动定时拉取与参与。
 
 #### 9. 模型输出中断处理（Xhx 特有）
 
 - 不涉及 V5 上下文压缩与会话持久化，历史消息原样拼装。
-- **200114 模型服务无权限**：同一账号改走 v1 非流式旁路（`deniedFallback`），并记 5 分钟 `v2Unavailable` 窗口；首帧前流式自动切换，仍失败返回 200114 原文，**不换号、不重试、不冷却**。
+- **200114 模型服务无权限**：默认原样返回上游 403 与 200114 原文，**不降级 v1、不换号、不重试、不冷却**；仅当显式开启 `v1_fallback_on_200114` 时才走 v1 非流式旁路并记 5 分钟 `v2Unavailable` 窗口。
 - **空响应**：首包前预检判 `empty_response` 换号一次并排除账号；模型输出类错误预检可换号但不冷却。
 - **SSE 中断 / 缺 `[DONE]`**：没有 `[DONE]` 的 EOF 视为流中断；已收到 `finish_reason` 则正常收尾，已输出内容补错误事件且不记账号故障；预检阶段按 5xx 换号不冷却。
 - **401/403 续期复核、200811/20403 重绑重试、4031 模型摘除、积分耗尽默认冷却 7 天**均按前述规则处理；空响应重试最多一次；只有首包前才能换号。
@@ -402,7 +402,7 @@ internal/core/              与后端无关的公共能力
   fingerprint/ reasoning/   请求指纹清洗、思考等级映射
   httpserver/ restart/ runtime/ security/ storage/ store/ update/
 internal/backends/
-  trae/                     三通道（文本桥 / V3 原生 / V5 原生）、账号、上游协议、维护、媒体
+  trae/                     原生对话（V3 / V5）与 web 会话、账号、上游协议、维护、媒体
   xhx/                      中转 + 原生账号池、签到、账单、自动续期
   buddy/                    原生账号池、账号、成长中心、签到、计费
 web/admin/                  管理后台（React + TypeScript + Vite，dist 被 go:embed 嵌入）

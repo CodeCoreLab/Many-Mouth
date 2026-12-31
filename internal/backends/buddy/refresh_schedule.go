@@ -16,13 +16,14 @@ const (
 	refreshSchedDoneKey                 = "backend:buddy:refresh_sched_done"
 	defaultCreditRefreshTimes           = "10:00"
 	defaultTokenRefreshTimes            = "10:30"
-	defaultRefreshScheduleJitterMinutes = 60
-	defaultRefreshStaggerSeconds        = 30
-	defaultRefreshJitterSeconds         = 90
+	defaultRefreshScheduleJitterMinutes = 10
+	defaultRefreshStaggerSeconds        = 10
+	defaultRefreshJitterSeconds         = 10
 )
 
 // refreshSettings 对应前端 Buddy 设置页里的自动刷新字段。
-// Buddy 风控最严：默认间隔 30 秒、抖动 90 秒（合计 30~120 秒），定时启动再随机延迟最多 60 分钟（参考 GitHub 定时任务的错峰启动）。
+// Buddy 风控比 Trae/Xhx 严，节奏给宽一点：默认间隔 10 秒、抖动 10 秒（合计 10~20 秒），
+// 定时启动再随机延迟最多 10 分钟；200 个账号一轮约 50~67 分钟，避免定时任务互相挤占。
 type refreshSettings struct {
 	CreditRefreshTimes    string `json:"credit_refresh_times"`
 	TokenRefreshTimes     string `json:"token_refresh_times"`

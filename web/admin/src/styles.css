@@ -323,6 +323,23 @@ select {
   animation: spin 1s linear infinite;
 }
 
+/* 每日签到按钮：主题色呼吸，只起伏描边和底色，文字保持黑色 */
+@keyframes checkin-breathe {
+  0%,
+  100% {
+    border-color: rgb(var(--color-accent) / 0.35);
+    background-color: rgb(var(--color-accent) / 0.04);
+  }
+  50% {
+    border-color: rgb(var(--color-accent) / 0.75);
+    background-color: rgb(var(--color-accent) / 0.14);
+  }
+}
+
+.checkin-breathe {
+  animation: checkin-breathe 2.05s ease-in-out infinite;
+}
+
 /* 顶栏 Logo 切换后端时弹出：先缩一下再弹大回正，带轻微回弹 */
 @keyframes logo-pop {
   0% {
@@ -588,62 +605,6 @@ body[data-sheet="open"] .app-dock {
 }
 
 /* 页面切换：100ms 淡出 + 100ms 淡入，时长写在 page-transition.tsx 里 */
-
-/* 逐位上滑跳位数字：槽位与普通文本共用同一行高和基线，静止时不加滤镜/合成层 */
-.rolling-number__slot {
-  position: relative;
-  display: inline-block;
-  vertical-align: baseline;
-}
-
-/* 占位字符负责行高与基线；裁切放到绝对定位的窗口层，
-   避免 inline-block 因 overflow:hidden 把基线退到底边 */
-.rolling-number__sizer {
-  visibility: hidden;
-}
-
-.rolling-number__window {
-  position: absolute;
-  inset: 0;
-  overflow: hidden;
-}
-
-/* 滚动中窗口上下沿用渐变遮罩淡出，避免裁切感；静止时不启用，保持字形清晰 */
-.rolling-number__window--rolling {
-  -webkit-mask-image: linear-gradient(
-    to bottom,
-    transparent 0%,
-    #000 15%,
-    #000 85%,
-    transparent 100%
-  );
-  mask-image: linear-gradient(
-    to bottom,
-    transparent 0%,
-    #000 15%,
-    #000 85%,
-    transparent 100%
-  );
-}
-
-.rolling-number__layer {
-  position: absolute;
-  inset: 0;
-}
-
-.rolling-number__glyph {
-  position: absolute;
-  inset: 0;
-  display: block;
-  white-space: pre;
-  text-align: left;
-}
-
-/* 仅在滚动动画期间挂载：模糊按字号等比缩放，动画结束即移除 */
-.rolling-number__glyph--blur {
-  filter: blur(0.06em);
-  opacity: 0;
-}
 
 @media (prefers-reduced-motion: reduce) {
   *,

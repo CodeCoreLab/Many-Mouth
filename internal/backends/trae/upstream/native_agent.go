@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -31,13 +32,15 @@ import (
 
 // Agent v3 与 masticate 请求钉对齐官方客户端。
 const (
-	NativeCreatePath      = "/api/agent/v3/create_agent_task"
-	NativeCommitPath      = "/api/agent/v3/commit_toolcall_result"
-	UnsupportedToolResult = "This tool is not available in this session: the client provides no implementation for it. Do not call it again. Use only the tools offered by the client, or answer the user directly."
-	MaxAutoRounds         = 2
-	McpServer             = "local"
-	ViewImageName         = "view_image"
-	NativeMcpToolPrefix   = "mcp_local_"
+	NativeCreatePath       = "/api/agent/v3/create_agent_task"
+	NativeCommitPath       = "/api/agent/v3/commit_toolcall_result"
+	NativeSyncHistoryPath  = "/api/agent/v3/sync_history_state"
+	NativeQueryHistoryPath = "/api/agent/v3/query_history_state"
+	UnsupportedToolResult  = "This tool is not available in this session: the client provides no implementation for it. Do not call it again. Use only the tools offered by the client, or answer the user directly."
+	MaxAutoRounds          = 2
+	McpServer              = "local"
+	ViewImageName          = "view_image"
+	NativeMcpToolPrefix    = "mcp_local_"
 )
 
 var NativeExtraHeaders = map[string]string{
@@ -45,6 +48,10 @@ var NativeExtraHeaders = map[string]string{
 	"x-user-region": "CN", "x-lgw-req-sdk-type": "3", "x-lscbd-aid": "787976",
 	"x-lscbd-platform": "windows", "x-ss-dp": "787976", "x-ahanet-timeout": "86400",
 	"x-bridge-transport": "http",
+	// 2026-12-26 起 Trae CN 网关对 create_agent_task 校验 SDK 头：缺 X-Helios 或 X-Medusa 任一
+	// 即返回 403 {"code":4011,"message":"access_rejected [U002]"}，任意值即可通过
+	//（参考 magpie-community/plugins#2998 实测）。
+	"x-helios": "1:abc:def", "x-medusa": "mabc",
 }
 
 var NativeExtraConfig = map[string]any{
@@ -54,32 +61,19 @@ var NativeExtraConfig = map[string]any{
 	"hooks_configured": false, "enable_ask_user_question_tool_user_config": true,
 }
 
-// NativeAvailableToolList 是官方 3.4.45 客户端 create_agent_task 声明的内置工具清单。
-// 上游风控会校验该清单：为空或少于 10 项时 403 access_rejected [U002]。
-var NativeAvailableToolList = []string{
-	"ApplyPatch", "AskUserQuestion", "CheckCommandStatus", "CreateTask", "DeleteFile", "Edit",
-	"EnterPlanMode", "Exec", "ExternalMemory", "GenerateImage", "GenerateVideo", "GetDiagnostics",
-	"Glob", "Grep", "LS", "ListMcpResourceTemplates", "ListMcpResources", "ListTask",
-	"MultiEdit", "NotebookEdit", "NotifyUser", "OpenPreview", "PureShowWidget", "Read",
-	"ReadMcpResource", "ReadMediaFile", "ReplyUser", "RequestAuthorization", "RunCommand", "Schedule",
-	"SearchReplace", "SendMessage", "Shell", "Skill", "StopCommand", "TaskCreate", "TaskGet", "TaskList",
-	"TaskUpdate", "TodoWrite", "ViewFiles", "WebFetch", "WebSearch", "Write", "assistant_profile",
-	"browser_click", "browser_connect_plugin", "browser_console_messages", "browser_drag",
-	"browser_evaluate", "browser_fill", "browser_fill_form", "browser_get_attribute",
-	"browser_get_bounding_box", "browser_get_input_value", "browser_handle_dialog",
-	"browser_highlight", "browser_hover", "browser_is_checked", "browser_is_enabled",
-	"browser_is_visible", "browser_lock", "browser_navigate", "browser_navigate_back",
-	"browser_network_requests", "browser_press_key", "browser_repl", "browser_repl_reset",
-	"browser_run_code", "browser_scroll", "browser_search", "browser_select_option",
-	"browser_setup_builtin", "browser_setup_plugin", "browser_snapshot", "browser_tabs",
-	"browser_take_screenshot", "browser_type", "browser_unlock", "browser_upload_file",
-	"browser_wait_for", "create_goal", "create_session", "exec_command", "exec_tools", "finish",
-	"fork_session", "get_goal", "list_archived_sessions", "list_assistant_resources", "list_machines",
-	"list_projects", "list_sessions", "load_workspace_dependencies", "mcp_list_tools",
-	"navigate_to_trae_page", "open_in_trae", "read_session", "read_session_terminal",
-	"request_user_input", "request_user_input_async", "run_mcp", "send_message_to_session",
-	"set_session_archived", "set_session_title", "show_diff", "show_diff_fc", "update_goal",
-	"update_plan", "view_image", "wait_sessions", "write_stdin",
+// NativeAvailableToolList 默认写入 create_agent_task 的内置工具占位名单（10 个冷门工具名）。
+// 上游风控只校验该清单非空且不少于 10 项（403 access_rejected [U002]），不查具体名字；
+// 不塞 Shell/Read 等高频工具可避免模型绕过客户端声明工具去调上游内置实现。
+// 自定义覆盖优先级：cfg.NativeAvailableTools（设置项） > env TRAE_MOUTH_NATIVE_AVAILABLE_TOOLS > 本默认值。
+var NativeAvailableToolList = append([]string(nil), config.DefaultNativeAvailableToolList...)
+
+// NativeAvailableToolNames 返回 V3 create 请求实际使用的 available_tool_list（设置项 > env > 默认）。
+func NativeAvailableToolNames(cfg *config.Config) []string {
+	custom := ""
+	if cfg != nil {
+		custom = cfg.NativeAvailableTools
+	}
+	return config.ResolveNativeAvailableTools(custom)
 }
 
 var reSafeName = regexp.MustCompile(`[^0-9A-Za-z_-]`)
@@ -94,20 +88,22 @@ func (e *NativeUnavailable) Error() string { return e.Message }
 
 // NativeTurn 是一次原生任务轮次状态。
 type NativeTurn struct {
-	ConversationID         string
-	SessionID              string
-	TaskID                 string
-	AgentRunID             string
-	RequestSeq             int
-	Pending                []map[string]any
-	Completed              bool
-	Protocol               string
-	ContextID              string
-	UserMessageID          string
-	HistoryIDs             []string
-	Histories              []map[string]any
-	AutoResults            []map[string]any
-	AfterCompaction        bool
+	ConversationID  string
+	SessionID       string
+	TaskID          string
+	AgentRunID      string
+	RequestSeq      int
+	Pending         []map[string]any
+	Completed       bool
+	Protocol        string
+	ContextID       string
+	UserMessageID   string
+	HistoryIDs      []string
+	Histories       []map[string]any
+	AutoResults     []map[string]any
+	AfterCompaction bool
+	// LocalCompressed 标记本轮全量重放走了网关侧「换号压缩」：用量事件据此标记 ContextCompacted。
+	LocalCompressed        bool
 	BilledPromptTokens     int
 	ReportedPromptTokens   int
 	BilledCachedTokens     int
@@ -126,39 +122,20 @@ func (t *NativeTurn) UsageID() string {
 }
 
 func decodeNativeMasterKey(raw string) ([]byte, bool) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return nil, false
-	}
-	lower := strings.ToLower(raw)
-	if strings.HasPrefix(lower, "hex:") {
-		raw = strings.TrimSpace(raw[4:])
-		if key, err := hex.DecodeString(raw); err == nil && len(key) == 32 {
-			return key, true
-		}
-		return nil, false
-	}
-	if strings.HasPrefix(lower, "base64:") {
-		raw = strings.TrimSpace(raw[7:])
-	}
-	if len(raw) == 64 {
-		if key, err := hex.DecodeString(raw); err == nil && len(key) == 32 {
-			return key, true
-		}
-	}
-	for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding} {
-		if key, err := enc.DecodeString(raw); err == nil && len(key) == 32 {
-			return key, true
-		}
-	}
-	if len(raw) == 32 {
-		return []byte(raw), true
-	}
-	return nil, false
+	return config.DecodeNativeMasterKey(raw)
 }
 
-// nativeMasterKey 解析顺序：环境变量覆盖 > boot-config mics_sj3gy > 硬编码默认值兜底。
-func nativeMasterKey() []byte {
+// nativeMasterKey 解析顺序：设置项 cfg.NativeMasterKey > 环境变量覆盖 > boot-config mics_sj3gy > 硬编码默认值兜底。
+func nativeMasterKey(cfgs ...*config.Config) []byte {
+	var cfg *config.Config
+	if len(cfgs) > 0 {
+		cfg = cfgs[0]
+	}
+	if cfg != nil {
+		if key, ok := decodeNativeMasterKey(cfg.NativeMasterKey); ok {
+			return key
+		}
+	}
 	if key, ok := decodeNativeMasterKey(os.Getenv("TRAE_MOUTH_NATIVE_MASTER_KEY")); ok {
 		return key
 	}
@@ -182,21 +159,25 @@ func NativeWireBytes(body any) ([]byte, error) { return json.Marshal(body) }
 
 // EncryptNativeBody 用 masticate AES-256-GCM 加密请求体，返回 Base64 字节。
 func EncryptNativeBody(plain, pin []byte, at int64) ([]byte, error) {
-	return encryptNativeBody(plain, pin, at, false)
+	return encryptNativeBody(plain, pin, at, false, nil)
 }
 
 // encryptNativeBodyReuse 在 plain 容量足够时原地加密，省去一份密文拷贝。
-// 调用后 plain 内容会被覆盖，调用方不可再复用。
-func encryptNativeBodyReuse(plain, pin []byte, at int64) ([]byte, error) {
-	return encryptNativeBody(plain, pin, at, true)
+// 调用后 plain 内容会被覆盖，调用方不可再复用。可选传入 cfg 应用设置项里的主密钥。
+func encryptNativeBodyReuse(plain, pin []byte, at int64, cfgs ...*config.Config) ([]byte, error) {
+	var cfg *config.Config
+	if len(cfgs) > 0 {
+		cfg = cfgs[0]
+	}
+	return encryptNativeBody(plain, pin, at, true, cfg)
 }
 
-func encryptNativeBody(plain, pin []byte, at int64, reuse bool) ([]byte, error) {
+func encryptNativeBody(plain, pin []byte, at int64, reuse bool, cfg *config.Config) ([]byte, error) {
 	var nonce [12]byte
 	if _, err := rand.Read(nonce[:]); err != nil {
 		return nil, err
 	}
-	key := maskKey(nativeMasterKey(), pin)
+	key := maskKey(nativeMasterKey(cfg), pin)
 	block, err := aes.NewCipher(key)
 	if err != nil {
 		return nil, err
@@ -216,6 +197,15 @@ func encryptNativeBody(plain, pin []byte, at int64, reuse bool) ([]byte, error) 
 	base64.StdEncoding.Encode(out, nonce[:])
 	base64.StdEncoding.Encode(out[nonceEncoded:], sealed)
 	return out, nil
+}
+
+// refererForGateway 生成跟随当前 ModelGateway 的 Referer；未配置时回退默认网关域名。
+func refererForGateway(gateway, path string) string {
+	base := strings.TrimRight(strings.TrimSpace(gateway), "/")
+	if base == "" {
+		base = strings.TrimRight(DefaultModelGateway, "/")
+	}
+	return base + path
 }
 
 func isDefaultOrEmptyHost(value, defaultHost string) bool {
@@ -340,53 +330,40 @@ func nativeHeadersForPath(ctx context.Context, cfg *config.Config, ep Endpoints,
 		merged["x-ide-version-code"] = vc
 	}
 	merged["user-agent"] = config.TraeCloudUserAgent()
-	merged["connection"] = "keep-alive"
 	merged["x-request-pin"] = pin
 	merged["x-requested-at"] = strconv.FormatInt(at, 10)
 	if atMS > 0 {
 		merged["x-requested-at-ms"] = strconv.FormatInt(atMS, 10)
 	}
-	bridgeFallback := "aha"
-	if isV5 {
-		// V5 仍未动态验证：保留既有行为（bridge 默认 http）。
-		bridgeFallback = "http"
-	}
-	merged["x-bridge-transport"] = nativeBridgeTransport(ctx, bridgeFallback)
-	if isV5 {
-		// V5 仍未动态验证：保留既有行为（x-ide-function / plugin / traffic / timeout / req_+32hex）。
-		delete(merged, "traceparent")
-		merged["x-ide-function"] = "chat_v3"
-		merged["x-plugin-channel"] = "desktop"
-		merged["request-traffic-type"] = "prod"
-		merged["accept"] = "text/event-stream"
-		merged["x-request-id"] = "req_" + randomHex(16)
-		merged["x-custom-trace-id"] = randomHex(16)
+	merged["x-bridge-transport"] = nativeBridgeTransport(ctx, "aha")
+	// V3 / V5 统一走同一套原生请求头与鉴权（2026-12-30 对齐 V3 3.4.46 实测头）。
+	delete(merged, "x-ide-function")
+	delete(merged, "x-plugin-channel")
+	delete(merged, "request-traffic-type")
+	merged["accept"] = "*/*"
+	merged["x-request-id"] = "req_" + randomUUID()
+	trace := randomHex(16)
+	span := randomHex(8)
+	merged["x-custom-trace-id"] = trace
+	merged["traceparent"] = fmt.Sprintf("00-%s-%s-01", trace, span)
+	merged["x-flow-traceparent"] = fmt.Sprintf("04-%s-%s-01", trace, span)
+	merged["referer"] = refererForGateway(ep.ModelGateway, path)
+	merged["sec-fetch-dest"] = "empty"
+	merged["sec-fetch-mode"] = "no-cors"
+	merged["sec-fetch-site"] = "none"
+	merged["x-tt-trace-id"] = nativeTTTraceID()
+	merged["x-trae-exec-review-capability"] = config.TraeV3ExecReviewCapability()
+	if isV5 || nativeV3TimeoutPath(path) {
 		merged["x-ahanet-timeout"] = "86400"
 	} else {
-		// V3 2026-12-26 动态实测：不带 x-ide-function / x-plugin-channel / request-traffic-type。
-		delete(merged, "x-ide-function")
-		delete(merged, "x-plugin-channel")
-		delete(merged, "request-traffic-type")
-		merged["accept"] = "*/*"
-		merged["x-request-id"] = "req_" + randomUUID()
-		trace := randomHex(16)
-		merged["x-custom-trace-id"] = trace
-		merged["x-flow-traceparent"] = fmt.Sprintf("04-%s-%s-01", trace, randomHex(8))
-		merged["traceparent"] = fmt.Sprintf("00-%s-%s-01", trace, randomHex(8))
-		merged["referer"] = strings.TrimRight(DefaultModelGateway, "/") + path
-		merged["x-trae-exec-review-capability"] = config.TraeV3ExecReviewCapability()
-		if nativeV3TimeoutPath(path) {
-			merged["x-ahanet-timeout"] = "86400"
-		} else {
-			delete(merged, "x-ahanet-timeout")
-		}
-		// 动态观测：V3 x-trae-request-id=req_+24hex 仅 create_agent_task 与 commit_toolcall_result 发送。
-		rest := strings.TrimSuffix(path, "/")
-		if rest == NativeCreatePath || rest == NativeCommitPath {
-			merged["x-trae-request-id"] = "req_" + randomHex(12)
-		} else {
-			delete(merged, "x-trae-request-id")
-		}
+		delete(merged, "x-ahanet-timeout")
+	}
+	// V3 x-trae-request-id 仅 create_agent_task 与 commit_toolcall_result 发送；V5 流式由 nativeRequestOnceWithHeaders 写入。
+	rest := strings.TrimSuffix(path, "/")
+	if rest == NativeCreatePath || rest == NativeCommitPath {
+		merged["x-trae-request-id"] = "req_" + randomHex(12)
+	} else {
+		delete(merged, "x-trae-request-id")
 	}
 	addOptional := func(name, value string) {
 		name = strings.ToLower(strings.TrimSpace(name))
@@ -403,6 +380,12 @@ func nativeHeadersForPath(ctx context.Context, cfg *config.Config, ep Endpoints,
 	addOptional("voice-conversation-id", os.Getenv("TRAE_VOICE_CONVERSATION_ID"))
 	addOptional("X-Trae-Mobile-Commit-Id", os.Getenv("TRAE_MOBILE_COMMIT_ID"))
 	return merged
+}
+
+// nativeTTTraceID 生成官方 TTNet 形态的 trace id（span 段为 trace 前 16 位 hex）。
+func nativeTTTraceID() string {
+	trace := randomHex(16)
+	return "00-" + trace + "-" + trace[:16] + "-01"
 }
 
 // ToolPayload 把 OpenAI 工具定义转成 mcp_tool_list 项，返回 back_map。
@@ -470,86 +453,195 @@ func NativeCreateBody(resolved *ResolvedModel, cfg *config.Config, device accoun
 		}
 		mcpNames[McpServer] = names
 	}
-	configName := resolved.ConfigName
-	if configName == "" {
-		configName = resolved.ModelName
+	isAuto := IsAutoResolved(resolved)
+	configName := ""
+	configSource := 1
+	if resolved != nil {
+		configName = resolved.ConfigName
+		if configName == "" {
+			configName = resolved.ModelName
+		}
+		if resolved.ConfigSource != 0 {
+			configSource = resolved.ConfigSource
+		}
 	}
-	configSource := resolved.ConfigSource
-	if configSource == 0 {
-		configSource = 1
-	}
-	if effort == "" {
+	modeType := 2
+	if isAuto {
+		// 官方 Auto 模式：mode_type=1、model_name/config_name 为空，且不带 reasoning_effort_level。
+		configName = ""
+		modeType = 1
+	} else if effort == "" {
 		effort = "medium"
 	}
-	return map[string]any{
+	windowType := "IDE"
+	isSoloMode := false
+	if resolved != nil {
+		switch resolved.Channel {
+		case "solo":
+			windowType, isSoloMode = "SOLO", true
+		case "agent":
+			windowType, isSoloMode = "Agent", true
+		}
+	}
+	body := map[string]any{
 		"conversation_id": conversationID, "session_id": sessionID, "agent_type": "solo_agent",
 		"model_name": configName, "config_name": configName, "reasoning_effort_level": effort,
 		"user_input":          map[string]any{"id": sessionID, "messages": messages, "query": queryJSON},
-		"available_tool_list": NativeAvailableToolList, "extra": map[string]any{"auth_token": ""},
+		"available_tool_list": NativeAvailableToolNames(cfg), "extra": map[string]any{"auth_token": ""},
 		"user_id": "", "device_id": "", "access_type": 0, "session_type": "side_chat",
 		"permission_profile_id": "full_access", "ide_version": ideVersion,
 		"config_source": configSource, "agent_version": "v3", "history_id_list": []any{},
+		"message_origin": "trae-ide",
 		"render_context": map[string]any{"variables": variablesJSON, "references": map[string]any{}, "reference": map[string]any{}},
 		"mcp_tool_list":  mcpTools, "mcp_tool_name": mcpNames, "extra_config": NativeExtraConfig,
 		"skill_list": []any{}, "skill_list_changed": false, "is_custom_model": false, "provider": "",
-		"request_seq": 1, "mode_type": 2, "custom_subagent_info": map[string]any{},
+		"request_seq": 1, "mode_type": modeType, "custom_subagent_info": map[string]any{},
 		"enable_decouple_model_extra_config": true, "history_message_limit": 1000,
 		"function": "solo_agent", "raw_rules": []any{}, "mcp_folder_base_path": "",
-		"client_context": map[string]any{}, "active_document": map[string]any{}, "is_solo_mode": false,
+		"client_context": map[string]any{}, "active_document": map[string]any{}, "is_solo_mode": isSoloMode,
 		"connector_list": []any{}, "available_plugins": []any{}, "feishu_authorization_service_mode": "",
-		"biz_context": map[string]any{"window_type": "IDE"}, "server_history_cache_limit": 1000,
+		"biz_context": map[string]any{"window_type": windowType}, "server_history_cache_limit": 1000,
 	}
+	if isAuto {
+		delete(body, "reasoning_effort_level")
+	}
+	return body
 }
 
-// NativeToolResultPayload 包装工具结果为 JSON。
-func NativeToolResultPayload(content string, isError bool) string {
-	raw, _ := json.Marshal(map[string]any{
-		"content": []map[string]any{{"type": "text", "text": content}}, "is_error": isError,
-	})
-	return string(raw)
-}
-
-// NativeBuildCommitBody 构造 commit_toolcall_result 请求体。
+// NativeBuildCommitBody 构造 commit_toolcall_result 请求体（2026-12-30 3.4.46 动态实测格式）。
 type CommitOptions struct {
 	ConversationID string
 	TaskID         string
-	RequestSeq     int
+	WindowType     string
 	Pending        []map[string]any
 	Contents       map[string]string
 	UserID         string
 	DeviceID       string
 	Failed         map[string]bool
+	FailedMessages map[string]string
 	Images         map[string][]map[string]any
 }
 
+func nativeCommitImages(imgs []map[string]any) []map[string]any {
+	out := make([]map[string]any, 0, len(imgs))
+	for _, im := range imgs {
+		u := strValue(im["url"])
+		if u == "" {
+			continue
+		}
+		entry := map[string]any{"url": u, "detail": "auto"}
+		if size, ok := im["size"].(map[string]any); ok && len(size) > 0 {
+			entry["size"] = size
+		}
+		out = append(out, entry)
+	}
+	return out
+}
+
+func nativeCommitInt64(v any) int64 {
+	switch n := v.(type) {
+	case int64:
+		return n
+	case int:
+		return int64(n)
+	case float64:
+		return int64(n)
+	default:
+		return 0
+	}
+}
+
+// nativeCommitFileActions 按官方实测生成 extra_context.file_actions（Write=create / Edit=edit / DeleteFile=delete）。
+func nativeCommitFileActions(pending []map[string]any, failed map[string]bool) []map[string]any {
+	var actions []map[string]any
+	for _, item := range pending {
+		if failed[strValue(item["id"])] {
+			continue
+		}
+		name := strings.TrimPrefix(strValue(item["name"]), NativeMcpToolPrefix)
+		actionType := ""
+		switch {
+		case strings.EqualFold(name, "Write"):
+			actionType = "create"
+		case strings.EqualFold(name, "Edit"):
+			actionType = "edit"
+		case strings.EqualFold(name, "DeleteFile"):
+			actionType = "delete"
+		default:
+			continue
+		}
+		var args map[string]any
+		if json.Unmarshal([]byte(strValue(item["arguments"])), &args) != nil || args == nil {
+			continue
+		}
+		filePath := firstNonEmpty(strValue(args["file_path"]), strValue(args["path"]), strValue(args["filePath"]))
+		if filePath == "" {
+			continue
+		}
+		actions = append(actions, map[string]any{"file_path": filePath, "action_type": actionType})
+	}
+	return actions
+}
+
 func NativeBuildCommitBody(opts CommitOptions) map[string]any {
+	windowType := opts.WindowType
+	if windowType == "" {
+		windowType = "IDE"
+	}
 	results := make([]map[string]any, 0, len(opts.Pending))
+	nowMS := time.Now().UnixMilli()
 	for _, item := range opts.Pending {
 		callID := strValue(item["id"])
 		isError := opts.Failed[callID]
 		rawText := opts.Contents[callID]
 		text, truncated := ClipToolResult(rawText, callID)
-		result := map[string]any{
-			"toolcall_id": callID, "toolcall_name": strValue(item["name"]),
-			"toolcall_resp":   NativeToolResultPayload(text, isError),
-			"toolcall_status": map[bool]string{true: "failed", false: "success"}[isError],
-			"is_truncated":    truncated, "agent_run_id": strValue(item["agent_run_id"]),
+		startMS := nativeCommitInt64(item["start_time_ms"])
+		if startMS <= 0 || startMS > nowMS {
+			startMS = nowMS
 		}
-		if imgs := opts.Images[callID]; len(imgs) > 0 {
+		durationMS := nowMS - startMS
+		status := "success"
+		if isError {
+			status = "failed"
+			text = ""
+		}
+		result := map[string]any{
+			"toolcall_id":     callID,
+			"toolcall_name":   strValue(item["name"]),
+			"toolcall_resp":   text,
+			"toolcall_status": status,
+			"is_truncated":    truncated, "agent_run_id": strValue(item["agent_run_id"]),
+			"plan_item_id": "pi_" + randomHex(12),
+			"data": map[string]any{
+				"toolcall_start_time_ms": startMS, "toolcall_duration_ms": durationMS,
+				"pre_hook_start_time_ms": startMS, "post_hook_end_time_ms": nowMS,
+				"duration_with_hooks_ms": durationMS,
+			},
+		}
+		if isError {
+			errMsg := strings.TrimSpace(opts.FailedMessages[callID])
+			if errMsg == "" {
+				errMsg = strings.TrimSpace(rawText)
+			}
+			if errMsg != "" {
+				result["toolcall_error_message"] = cutUTF8Bytes(errMsg, 4000)
+			}
+		}
+		if imgs := nativeCommitImages(opts.Images[callID]); len(imgs) > 0 {
 			result["images"] = imgs
 		}
 		results = append(results, result)
 	}
-	seq := opts.RequestSeq
-	if seq == 0 {
-		seq = 1
-	}
-	return map[string]any{
+	body := map[string]any{
 		"conversation_id": opts.ConversationID, "task_id": opts.TaskID, "toolcall_results": results,
 		"user_id": opts.UserID, "device_id": opts.DeviceID, "access_type": 0,
-		"permission_profile_id": "full_access", "request_seq": seq,
-		"biz_context": map[string]any{"window_type": "IDE"},
+		"permission_profile_id": "full_access", "request_seq": 1,
+		"biz_context": map[string]any{"window_type": windowType},
 	}
+	if actions := nativeCommitFileActions(opts.Pending, opts.Failed); len(actions) > 0 {
+		body["extra_context"] = map[string]any{"file_actions": actions}
+	}
+	return body
 }
 
 // nativeRequestIDs 记录最近一次 V5 请求的 x-trae-request-id，用于输出续写。
@@ -781,15 +873,15 @@ func nativeRequestOnceWithHeaders(ctx context.Context, client *http.Client, cfg 
 	if isV5 {
 		wirePlain, compressed = compressV5Body(plain)
 	}
-	encrypted, err := encryptNativeBodyReuse(wirePlain, pinBytes, at)
+	encrypted, err := encryptNativeBodyReuse(wirePlain, pinBytes, at, cfg)
 	if err != nil {
 		return nil, "", false, err
 	}
 	headers := nativeHeadersForPath(ctx, cfg, ep, token, userID, device, pin, at, atMS, path)
 	if isV5 {
-		reqID := "req_" + randomHex(16)
+		// x-trae-request-id 对齐 V3 的 req_+24hex 形态，并记录供 output_length 续写 source_request_id 使用。
+		reqID := "req_" + randomHex(12)
 		headers["x-trae-request-id"] = reqID
-		headers["accept"] = "text/event-stream"
 		if compressed {
 			headers[v5BodyEncodingHeader] = "zstd"
 		}
@@ -823,7 +915,7 @@ func nativeRequestOnceWithHeaders(ctx context.Context, client *http.Client, cfg 
 		}
 		// 上游不接受 zstd 编码时回退未压缩请求一次，避免新编码影响原有可用性。
 		if candidate.StatusCode == http.StatusBadRequest && compressed {
-			if retryEnc, encErr := encryptNativeBodyReuse(plain, pinBytes, at); encErr == nil {
+			if retryEnc, encErr := encryptNativeBodyReuse(plain, pinBytes, at, cfg); encErr == nil {
 				if retryReq, rerr := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(retryEnc)); rerr == nil {
 					for k, v := range headers {
 						if k == v5BodyEncodingHeader {
@@ -851,7 +943,7 @@ func nativeRequestOnceWithHeaders(ctx context.Context, client *http.Client, cfg 
 			continue
 		}
 		if status == http.StatusUnauthorized || status == http.StatusForbidden || status == http.StatusTooManyRequests {
-			return nil, lastFailure, routeMissing, &UpstreamError{Message: fmt.Sprintf("native HTTP %d: %s", status, detail), Status: status, AccountFault: true}
+			return nil, lastFailure, routeMissing, nativeHTTPStatusError(status, detail)
 		}
 		if status == http.StatusNotFound || status == http.StatusMethodNotAllowed || status == http.StatusGone || status == http.StatusNotImplemented {
 			return nil, lastFailure, routeMissing, &NativeUnavailable{Message: fmt.Sprintf("native HTTP %d: %s", status, detail), Deterministic: true}
@@ -1151,12 +1243,14 @@ var nonAccountErrorCodes = map[string]bool{
 	"1005": true, "3003": true, "9102": true, "400006": true, "400007": true,
 	"400008": true, "995000": true, "4031": true, "9090": true, "991210": true,
 	"4026": true, "4011": true, "5200000": true, "5900002": true, "4044": true,
+	"history_missing": true,
 }
 
 var nonAccountErrorMarkers = []string{
 	"invalid tool call", "param is invalid", "invalid parameter", "invalidparameter",
 	"model is unknown", "config item is empty", "failed to select model", "model service is unavailable",
 	"context length", "context_length_exceeded", "文字太长",
+	"conflicts with source", "duplicates a result",
 }
 
 func ErrorMessageWithCode(message, code string) string {
@@ -1389,10 +1483,18 @@ func NativeClientCall(name, arguments string, backMap map[string]string) (string
 		var payload map[string]any
 		if json.Unmarshal([]byte(arguments), &payload) == nil && payload != nil {
 			inner := stringField(payload, "tool_name")
-			inner = strings.TrimPrefix(inner, NativeMcpToolPrefix)
+			rawTool := strings.TrimSpace(inner)
+			inner = strings.TrimPrefix(rawTool, NativeMcpToolPrefix)
 			server := stringField(payload, "server_name")
 			if inner != "" && (server == "" || server == McpServer) {
-				mapped := backMap[NativeMcpToolPrefix+inner]
+				// 先按原始 tool_name 精确查（兼容工具名本身带 mcp_local_ 前缀），再剥一层前缀查，避免 mcp_local_Read 串到 Read。
+				mapped := backMap[NativeMcpToolPrefix+rawTool]
+				if mapped == "" {
+					mapped = backMap[rawTool]
+				}
+				if mapped == "" {
+					mapped = backMap[NativeMcpToolPrefix+inner]
+				}
 				if mapped == "" {
 					mapped = backMap[inner]
 				}
@@ -1412,6 +1514,9 @@ func NativeClientCall(name, arguments string, backMap map[string]string) (string
 	}
 	if strings.HasPrefix(name, NativeMcpToolPrefix) {
 		stripped := strings.TrimPrefix(name, NativeMcpToolPrefix)
+		if mapped, ok := backMap[NativeMcpToolPrefix+name]; ok {
+			return mapped, arguments
+		}
 		if mapped, ok := backMap[name]; ok {
 			return mapped, arguments
 		}
@@ -1430,6 +1535,26 @@ func NativeClientCall(name, arguments string, backMap map[string]string) (string
 type NativeAdaptOptions struct {
 	EarlyHeader bool
 	Subagent    *SubagentTarget
+}
+
+// nativeHTTPStatusError 构造 HTTP 4xx 原生错误：解析响应体业务码，4011 即使走 HTTP 403 也归为设备限流（429、不记账号故障），
+// 避免上游风控拒绝（access_rejected [U002]）被误判成 token 失效导致账号进入 relogin_required。
+func nativeHTTPStatusError(status int, detail string) *UpstreamError {
+	code := ""
+	message := ""
+	var parsed map[string]any
+	if json.Unmarshal([]byte(strings.TrimSpace(detail)), &parsed) == nil && parsed != nil {
+		code = codeString(parsed["code"])
+		message = firstString(parsed, "message", "error")
+	}
+	fullMessage := fmt.Sprintf("native HTTP %d: %s", status, detail)
+	if code == "4011" {
+		return &UpstreamError{Message: fullMessage, Status: http.StatusTooManyRequests, AccountFault: false, Code: code}
+	}
+	if message == "" {
+		message = detail
+	}
+	return &UpstreamError{Message: fullMessage, Status: status, AccountFault: true, Code: code}
 }
 
 // nativeStreamErrorData 保留原生流错误类型语义：UpstreamError 传递 status/code/account_fault，
@@ -1461,6 +1586,164 @@ func nativeStreamErrorData(err error, emittedPayload bool) map[string]any {
 		return map[string]any{"code": "", "message": na.Message, "fallback": true, "deterministic": na.Deterministic}
 	}
 	return map[string]any{"code": "", "message": err.Error(), "account_fault": false}
+}
+
+// nativeHistoryObject 返回 history 事件里携带 history_id/agent_type 的对象（加密时先解密，不改原事件）。
+func nativeHistoryObject(data map[string]any) map[string]any {
+	if data == nil {
+		return nil
+	}
+	holder := data
+	if hd, ok := data["history_data"].(map[string]any); ok && hd != nil {
+		holder = hd
+	}
+	if IsEncryptedHistory(holder) {
+		if plain, err := DecryptEncryptedHistory(holder); err == nil && plain != nil {
+			return plain
+		}
+	}
+	return holder
+}
+
+// nativeEventFromSubagent 判断 SSE 事件是否来自子代理而非根代理 solo_agent。
+// 抓包实测：子代理 tool_call/thought/turn_completion 的 parent_agent_run_id 非空且 agent_type 非 solo_agent；
+// 子代理 history 的 parent_agent_run_id 可能为空、agent_id 为空，但 agent_type 为子代理类型（如 search_agent）。
+func nativeEventFromSubagent(data map[string]any, rootRunID string) bool {
+	if data == nil {
+		return false
+	}
+	switch p := data["parent_agent_run_id"].(type) {
+	case string:
+		if strings.TrimSpace(p) != "" {
+			return true
+		}
+	case []any:
+		if len(p) > 0 {
+			return true
+		}
+	case []string:
+		if len(p) > 0 {
+			return true
+		}
+	}
+	if at := strValue(data["agent_type"]); at != "" && at != "solo_agent" {
+		return true
+	}
+	if aid := strValue(data["agent_id"]); aid != "" && aid != "solo_agent" {
+		return true
+	}
+	if rootRunID != "" {
+		if runID := strValue(data["agent_run_id"]); runID != "" && runID != rootRunID {
+			// 仅对不带 agent_id/agent_type 的事件按 run id 兜底，避免内部新根 run 被误杀。
+			if strValue(data["agent_type"]) == "" && strValue(data["agent_id"]) == "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// nativeStateRequest 发送 history 状态握手请求（与原生请求同一套请求头与 masticate 加密，响应为明文 JSON）。
+func nativeStateRequest(ctx context.Context, client *http.Client, cfg *config.Config, ep Endpoints, token, userID string, device account.DeviceProfile, body map[string]any, path string) (map[string]any, error) {
+	plain, err := json.Marshal(body)
+	if err != nil {
+		return nil, err
+	}
+	if client == nil {
+		client = newHTTPClientForConfig(cfg)
+	}
+	resp, lastFailure, _, err := nativeRequestOnce(ctx, client, cfg, ep, token, userID, device, plain, path)
+	if err != nil {
+		return nil, err
+	}
+	if resp == nil {
+		return nil, &NativeUnavailable{Message: firstNonEmpty(lastFailure, "native state endpoint not found")}
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return nil, err
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(data, &parsed); err != nil {
+		return nil, fmt.Errorf("native state response decode: %w", err)
+	}
+	if code := codeString(parsed["code"]); code != "" && code != "0" {
+		return nil, fmt.Errorf("native state %s code=%s message=%s", path, code, strValue(parsed["message"]))
+	}
+	return parsed, nil
+}
+
+func nativeMissingHistoryIDs(v any) []string {
+	switch list := v.(type) {
+	case []string:
+		return append([]string(nil), list...)
+	case []any:
+		out := make([]string, 0, len(list))
+		for _, item := range list {
+			switch m := item.(type) {
+			case string:
+				if m != "" {
+					out = append(out, m)
+				}
+			case map[string]any:
+				if id := firstNonEmpty(strValue(m["history_id"]), strValue(m["id"])); id != "" {
+					out = append(out, id)
+				}
+			}
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+// NativeQueryHistoryState 续聊前查询服务端缺失的 history_id。
+func NativeQueryHistoryState(ctx context.Context, client *http.Client, cfg *config.Config, ep Endpoints, token, userID string, device account.DeviceProfile, historyIDs []string) ([]string, error) {
+	if len(historyIDs) == 0 {
+		return nil, nil
+	}
+	parsed, err := nativeStateRequest(ctx, client, cfg, ep, token, userID, device, map[string]any{
+		"history_id_list": historyIDs,
+	}, NativeQueryHistoryPath)
+	if err != nil {
+		return nil, err
+	}
+	return nativeMissingHistoryIDs(parsed["missing"]), nil
+}
+
+// NativeSyncHistoryState 向服务端确认已收到的本轮新增 history_id。
+func NativeSyncHistoryState(ctx context.Context, client *http.Client, cfg *config.Config, ep Endpoints, token, userID string, device account.DeviceProfile, received []string) error {
+	if len(received) == 0 {
+		return nil
+	}
+	_, err := nativeStateRequest(ctx, client, cfg, ep, token, userID, device, map[string]any{
+		"received": received, "deleted": []any{}, "missing": []any{},
+	}, NativeSyncHistoryPath)
+	return err
+}
+
+// NativeHistoryID 从 V3 history 事件 data 中取 history_id。
+// 明文形态在 history_data.history_id；加密形态需先解密 history_data（只读，不回写事件）。
+func NativeHistoryID(data map[string]any) string {
+	if data == nil {
+		return ""
+	}
+	holder := data
+	if hd, ok := data["history_data"].(map[string]any); ok && hd != nil {
+		holder = hd
+	}
+	if id := strValue(holder["history_id"]); id != "" {
+		return id
+	}
+	if !IsEncryptedHistory(holder) {
+		return ""
+	}
+	plain, err := DecryptEncryptedHistory(holder)
+	if err != nil || plain == nil {
+		return ""
+	}
+	return strValue(plain["history_id"])
 }
 
 func NativeAdapt(ctx context.Context, events <-chan NativeSSEEvent, turn *NativeTurn, backMap map[string]string, opts NativeAdaptOptions) <-chan map[string]any {
@@ -1506,6 +1789,32 @@ func NativeAdapt(ctx context.Context, events <-chan NativeSSEEvent, turn *Native
 			turn.Pending = pending
 			return res
 		}
+		removeCalls := func(ids []string) {
+			drop := map[string]bool{}
+			for _, id := range ids {
+				if id != "" {
+					drop[id] = true
+					delete(calls, id)
+					delete(started, id)
+				}
+			}
+			if len(drop) == 0 {
+				return
+			}
+			keptOrder := make([]string, 0, len(order))
+			pending := make([]map[string]any, 0, len(order))
+			for _, id := range order {
+				if drop[id] {
+					continue
+				}
+				keptOrder = append(keptOrder, id)
+				if strValue(calls[id]["name"]) != "" {
+					pending = append(pending, calls[id])
+				}
+			}
+			order = keptOrder
+			turn.Pending = pending
+		}
 		emittedPayload := false
 		send := func(ev map[string]any) bool {
 			select {
@@ -1536,6 +1845,9 @@ func NativeAdapt(ctx context.Context, events <-chan NativeSSEEvent, turn *Native
 				}
 				name := ev.Event
 				data := ev.Data
+				if name != "history" && nativeEventFromSubagent(data, turn.AgentRunID) {
+					continue
+				}
 				switch name {
 				case "request_wait_in_queue", "queue_continue":
 					send(map[string]any{"event": name, "data": data})
@@ -1582,6 +1894,10 @@ func NativeAdapt(ctx context.Context, events <-chan NativeSSEEvent, turn *Native
 				case "task_created":
 					turn.TaskID = firstNonEmpty(stringField(data, "task_id"), turn.TaskID)
 					turn.AgentRunID = firstNonEmpty(stringField(data, "agent_run_id"), turn.AgentRunID)
+				case "agent_identity":
+					if turn.AgentRunID == "" && strValue(data["agent_id"]) == "solo_agent" {
+						turn.AgentRunID = strValue(data["agent_run_id"])
+					}
 				case "required_context", "obtain_context":
 					log.Printf("[trae] native v3 upstream context demand: event=%s conv=%s task=%s", name, turn.ConversationID, turn.TaskID)
 					continue
@@ -1589,7 +1905,23 @@ func NativeAdapt(ctx context.Context, events <-chan NativeSSEEvent, turn *Native
 					compactedThisTurn = true
 					log.Printf("[trae] native v3 upstream compaction signal: event=%s compact_id=%s history_id=%s agent_run_id=%s conv=%s task=%s", name, strValue(data["compact_id"]), strValue(data["history_id"]), firstNonEmpty(strValue(data["agent_run_id"]), turn.AgentRunID), turn.ConversationID, turn.TaskID)
 					continue
-				case "history", "missing_history", "model_config", "context_usage":
+				case "history":
+					// 服务端续聊：只记录根代理的 history_id（子代理 history_id 不进根会话列表，与官方一致）。
+					ho := nativeHistoryObject(data)
+					if nativeEventFromSubagent(ho, turn.AgentRunID) || nativeEventFromSubagent(data, turn.AgentRunID) {
+						continue
+					}
+					if hid := firstNonEmpty(strValue(ho["history_id"]), NativeHistoryID(data)); hid != "" && !slices.Contains(turn.HistoryIDs, hid) {
+						turn.HistoryIDs = append(turn.HistoryIDs, hid)
+					}
+					continue
+				case "missing_history":
+					// 服务端续聊引用的 history_id 缺失：交回 provider 清会话，由网关换号后裁切重放。
+					send(map[string]any{"event": "error", "data": map[string]any{
+						"code": "history_missing", "message": "native v3 missing history", "account_fault": false,
+					}})
+					return
+				case "model_config", "context_usage":
 					continue
 				case "tool_call":
 					callID := stringField(data, "toolcall_id")
@@ -1598,7 +1930,11 @@ func NativeAdapt(ctx context.Context, events <-chan NativeSSEEvent, turn *Native
 					}
 					item := calls[callID]
 					if item == nil {
-						item = map[string]any{"id": callID, "name": "", "arguments": "", "agent_run_id": turn.AgentRunID}
+						item = map[string]any{
+							"id": callID, "name": "", "arguments": "",
+							"agent_run_id":  firstNonEmpty(strValue(data["agent_run_id"]), turn.AgentRunID),
+							"start_time_ms": time.Now().UnixMilli(),
+						}
 						calls[callID] = item
 						order = append(order, callID)
 					}
@@ -1634,6 +1970,10 @@ func NativeAdapt(ctx context.Context, events <-chan NativeSSEEvent, turn *Native
 							send(map[string]any{"event": "tool_call_start", "data": map[string]any{"tool_call": map[string]any{"id": callID, "name": resolved}}})
 						}
 					}
+				case "tool_call_cancel":
+					ids := append(stringSlice(data["toolcall_ids"]), strValue(data["toolcall_id"]))
+					removeCalls(ids)
+					continue
 				case "thought":
 					if reasoning := stringField(data, "reasoning_content"); reasoning != "" {
 						send(map[string]any{"event": "reasoning_delta", "data": map[string]any{"delta": reasoning}})
@@ -1733,12 +2073,17 @@ func mergeFragment(previous, fragment string) string {
 	if strings.HasPrefix(fragment, previous) {
 		return fragment
 	}
-	if strings.HasPrefix(previous, fragment) {
-		return previous
+	// 上游参数分片有两种形态：部分 JSON 对象（按字段合并，同字段字符串增量拼接）和裸字符串增量。
+	var prevMap, fragMap map[string]any
+	prevIsObj := json.Unmarshal([]byte(previous), &prevMap) == nil && prevMap != nil
+	fragIsObj := json.Unmarshal([]byte(fragment), &fragMap) == nil && fragMap != nil
+	if prevIsObj && fragIsObj {
+		if raw, err := json.Marshal(mergePatchFields(prevMap, fragment)); err == nil {
+			return string(raw)
+		}
 	}
-	var tmp any
-	if json.Unmarshal([]byte(fragment), &tmp) == nil {
-		return fragment
+	if !prevIsObj && strings.HasPrefix(previous, fragment) {
+		return previous
 	}
 	return previous + fragment
 }
@@ -1762,6 +2107,10 @@ type NativeSession struct {
 	AfterCompaction bool
 	Family          string
 	Model           string
+	// ContSig 是上一轮助手回复正文的哈希签名，服务端续聊时用来确认客户端历史与本地会话一致。
+	ContSig string
+	// ChainSig 是截至上一轮助手回复的完整历史链哈希；续聊要求整条前缀一致，ContSig 只作初筛。
+	ChainSig string
 
 	// historiesLoaded 标记 Histories 是否已从库里加载，避免重复查询与重复解码。
 	historiesLoaded bool
@@ -1780,7 +2129,7 @@ func scanNativeSession(rows *sql.Rows) (*NativeSession, error) {
 	var after int
 	if err := rows.Scan(&s.ConversationKey, &s.ConversationID, &s.TaskID, &s.AgentRunID, &s.AccountID,
 		&s.RequestSeq, &pending, &s.UpdatedAt, &s.Protocol, &s.ContextID, &s.UserMessageID,
-		&historyIDs, &histories, &autoResults, &after, &s.Family, &s.Model); err != nil {
+		&historyIDs, &histories, &autoResults, &after, &s.Family, &s.Model, &s.ContSig, &s.ChainSig); err != nil {
 		return nil, err
 	}
 	_ = json.Unmarshal([]byte(pending), &s.Pending)
@@ -1792,7 +2141,7 @@ func scanNativeSession(rows *sql.Rows) (*NativeSession, error) {
 	return s, nil
 }
 
-const nativeSessionCols = "conversation_key, conversation_id, task_id, agent_run_id, account_id, request_seq, pending, updated_at, protocol, context_id, user_message_id, history_ids, histories, auto_results, after_compaction, family, model"
+const nativeSessionCols = "conversation_key, conversation_id, task_id, agent_run_id, account_id, request_seq, pending, updated_at, protocol, context_id, user_message_id, history_ids, histories, auto_results, after_compaction, family, model, cont_sig, chain_sig"
 
 func (s *NativeSessionStore) Get(ctx context.Context, key, conversationID string) (*NativeSession, error) {
 	if s == nil || s.db == nil || key == "" {
@@ -1857,7 +2206,7 @@ func (s *NativeSessionStore) ListFamily(ctx context.Context, family string) ([]*
 	return out, rows.Err()
 }
 
-const nativeSessionMetaCols = "conversation_key, conversation_id, task_id, agent_run_id, account_id, request_seq, pending, updated_at, protocol, context_id, user_message_id, history_ids, auto_results, after_compaction, family, model"
+const nativeSessionMetaCols = "conversation_key, conversation_id, task_id, agent_run_id, account_id, request_seq, pending, updated_at, protocol, context_id, user_message_id, history_ids, auto_results, after_compaction, family, model, cont_sig, chain_sig"
 
 // scanNativeSessionMeta 扫描不含 histories 的会话元数据，避免列表查询把大体积历史全部解码进内存。
 func scanNativeSessionMeta(rows *sql.Rows) (*NativeSession, error) {
@@ -1866,7 +2215,7 @@ func scanNativeSessionMeta(rows *sql.Rows) (*NativeSession, error) {
 	var after int
 	if err := rows.Scan(&s.ConversationKey, &s.ConversationID, &s.TaskID, &s.AgentRunID, &s.AccountID,
 		&s.RequestSeq, &pending, &s.UpdatedAt, &s.Protocol, &s.ContextID, &s.UserMessageID,
-		&historyIDs, &autoResults, &after, &s.Family, &s.Model); err != nil {
+		&historyIDs, &autoResults, &after, &s.Family, &s.Model, &s.ContSig, &s.ChainSig); err != nil {
 		return nil, err
 	}
 	_ = json.Unmarshal([]byte(pending), &s.Pending)
@@ -1973,16 +2322,17 @@ func (s *NativeSessionStore) Save(ctx context.Context, sess *NativeSession) erro
 	}
 	return s.db.Tx(ctx, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, `
-INSERT INTO native_sessions(`+nativeSessionCols+`) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+		INSERT INTO native_sessions(`+nativeSessionCols+`) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 ON CONFLICT(conversation_key, conversation_id) DO UPDATE SET task_id=excluded.task_id,
  agent_run_id=excluded.agent_run_id, account_id=excluded.account_id, request_seq=excluded.request_seq,
  pending=excluded.pending, updated_at=excluded.updated_at, protocol=excluded.protocol,
  context_id=excluded.context_id, user_message_id=excluded.user_message_id,
  history_ids=excluded.history_ids, histories=excluded.histories, auto_results=excluded.auto_results,
- after_compaction=excluded.after_compaction, family=excluded.family, model=excluded.model`,
+ after_compaction=excluded.after_compaction, family=excluded.family, model=excluded.model,
+ cont_sig=excluded.cont_sig, chain_sig=excluded.chain_sig`,
 			sess.ConversationKey, sess.ConversationID, sess.TaskID, sess.AgentRunID, sess.AccountID,
 			seq, string(pending), time.Now().Unix(), protocol, sess.ContextID, sess.UserMessageID,
-			string(historyIDs), string(histories), string(autoResults), after, sess.Family, sess.Model); err != nil {
+			string(historyIDs), string(histories), string(autoResults), after, sess.Family, sess.Model, sess.ContSig, sess.ChainSig); err != nil {
 			return err
 		}
 		_, err := tx.ExecContext(ctx,

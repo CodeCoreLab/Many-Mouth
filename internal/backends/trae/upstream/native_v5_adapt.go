@@ -51,6 +51,10 @@ func mapClientTool(nativeName string, backMap map[string]string) (string, bool) 
 	if name == "" {
 		return "", false
 	}
+	// 先查标准 backMap 键（mcp_local_ + 原名），兼容客户端工具名本身带 mcp_local_ 前缀且同时声明了去前缀工具的情况。
+	if mapped := backMap[NativeMcpToolPrefix+name]; mapped != "" {
+		return mapped, true
+	}
 	if mapped, ok := backMap[name]; ok {
 		return mapped, true
 	}
@@ -225,6 +229,43 @@ func v5StreamedStringParamsPayload(call *v5CallState, current map[string]string)
 	return payload
 }
 
+// parseV5DeltaObject 解析一条 V5 tool_call_delta 的 arguments_delta，返回对象与字段顺序；
+// 片段不完整或不是 JSON 对象时返回 ok=false。
+func parseV5DeltaObject(raw string) (map[string]any, map[string][]string, bool) {
+	node, err := parseOrderedJSON([]byte(raw))
+	if err != nil || node == nil || node.kind != '{' {
+		return nil, nil, false
+	}
+	orders := map[string][]string{}
+	m, ok := orderedNodeToAny(node, "", orders).(map[string]any)
+	if !ok || m == nil {
+		return nil, nil, false
+	}
+	return m, orders, true
+}
+
+// applyV5ToolDelta 把一条已解析的增量合并进调用状态：追加原始增量、合并 args、记录 params 字段顺序。
+func applyV5ToolDelta(call *v5CallState, m map[string]any, orders map[string][]string) map[string]any {
+	call.RawDeltas = append(call.RawDeltas, m)
+	mergeJSONIntoMap(call.Args, m)
+	if _, has := m["params"]; has {
+		call.SawParams = true
+	}
+	if order := orders["params"]; len(order) > 0 {
+		seen := map[string]bool{}
+		for _, key := range call.ParamOrder {
+			seen[key] = true
+		}
+		for _, key := range order {
+			if !seen[key] {
+				seen[key] = true
+				call.ParamOrder = append(call.ParamOrder, key)
+			}
+		}
+	}
+	return m
+}
+
 func v5ErrorEvent(err error, emitted bool) map[string]any {
 	var na *NativeUnavailable
 	if errors.As(err, &na) {
@@ -270,7 +311,6 @@ func V5AdaptFull(ctx context.Context, client *http.Client, cfg *config.Config, e
 		usageTotal := map[string]int{}
 		usageCtx := map[string]int{}
 		rounds := 0
-		historyRetries := 0
 		outputRetries := 0
 		currentBody := body
 		declaredNames := map[string]bool{}
@@ -380,7 +420,7 @@ func V5AdaptFull(ctx context.Context, client *http.Client, cfg *config.Config, e
 			var finishReason string
 			completed := false
 			completionStatus := ""
-			var missingHistoryIDs []string
+			missingHistory := false
 			var rejectedTools []string
 			var outputFailure map[string]any
 			var outputErrorData map[string]any
@@ -506,13 +546,7 @@ func V5AdaptFull(ctx context.Context, client *http.Client, cfg *config.Config, e
 					reasoningSeen = false
 				case "output_text_done", "context_usage", "timing_cost", "metadata", "tool_schema_snapshot", "progress_notice":
 				case "missing_history":
-					if ids, ok := data["history_ids"].([]any); ok {
-						for _, item := range ids {
-							if s, ok := item.(string); ok && s != "" {
-								missingHistoryIDs = append(missingHistoryIDs, s)
-							}
-						}
-					}
+					missingHistory = true
 				case "compaction":
 					if updates, ok := data["updates"].([]any); ok && len(updates) > 0 {
 						compactedThisTurn = true
@@ -578,29 +612,17 @@ func V5AdaptFull(ctx context.Context, client *http.Client, cfg *config.Config, e
 					}
 					var parsed map[string]any
 					if rawDelta, ok := data["arguments_delta"].(string); ok && rawDelta != "" {
-						node, perr := parseOrderedJSON([]byte(rawDelta))
-						if perr != nil {
+						if m, orders, ok := parseV5DeltaObject(rawDelta); ok {
+							parsed = applyV5ToolDelta(call, m, orders)
+						} else {
 							call.RawText += rawDelta
-						} else if node != nil && node.kind == '{' {
-							orders := map[string][]string{}
-							m := orderedNodeToAny(node, "", orders).(map[string]any)
-							parsed = m
-							call.RawDeltas = append(call.RawDeltas, m)
-							mergeJSONIntoMap(call.Args, m)
-							if _, has := m["params"]; has {
-								call.SawParams = true
-							}
-							if order := orders["params"]; len(order) > 0 {
-								seen := map[string]bool{}
-								for _, key := range call.ParamOrder {
-									seen[key] = true
-								}
-								for _, key := range order {
-									if !seen[key] {
-										seen[key] = true
-										call.ParamOrder = append(call.ParamOrder, key)
-									}
-								}
+							// 增量被拆成多个事件时单个片段不是完整 JSON；拼起来能解析就补应用，
+							// 避免把片段静默丢掉导致参数缺内容。
+							if m, orders, ok := parseV5DeltaObject(call.RawText); ok {
+								call.RawText = ""
+								parsed = applyV5ToolDelta(call, m, orders)
+							} else {
+								log.Printf("[trae] native v5 tool_call_delta unparsable fragment: conv=%s call=%s len=%d", turn.ConversationID, callID, len(call.RawText))
 							}
 						}
 					}
@@ -649,6 +671,14 @@ func V5AdaptFull(ctx context.Context, client *http.Client, cfg *config.Config, e
 						continue
 					}
 					call.Done = true
+					if call.RawText != "" {
+						if m, orders, ok := parseV5DeltaObject(call.RawText); ok {
+							applyV5ToolDelta(call, m, orders)
+							call.RawText = ""
+						} else {
+							log.Printf("[trae] native v5 tool_call_done drops unparsed arguments fragment: conv=%s call=%s len=%d", turn.ConversationID, callID, len(call.RawText))
+						}
+					}
 					if call.Name == V5DeferTool || (call.Target == "harness" && call.Name != V5SearchTool) {
 						if !call.Started {
 							nativeName := strValue(call.Args["toolName"])
@@ -760,41 +790,14 @@ func V5AdaptFull(ctx context.Context, client *http.Client, cfg *config.Config, e
 				failOrFallback("native v5 compaction_required")
 				return
 			}
-			if completionStatus == "history_required" || len(missingHistoryIDs) > 0 {
-				if historyRetries >= 2 {
-					failOrFallback("native v5 history retry limit reached")
-					return
-				}
-				var requestedIDs []string
-				if requested, ok := currentBody["history_id_list"].([]string); ok {
-					requestedIDs = requested
-				} else if requested, ok := currentBody["history_id_list"].([]any); ok {
-					for _, item := range requested {
-						if s, ok := item.(string); ok {
-							requestedIDs = append(requestedIDs, s)
-						}
-					}
-				}
-				historyMap := map[string]map[string]any{}
-				for _, item := range turn.Histories {
-					historyMap[strValue(item["history_id"])] = item
-				}
-				var inline []map[string]any
-				for _, id := range requestedIDs {
-					if item, ok := historyMap[id]; ok {
-						inline = append(inline, item)
-					}
-				}
-				if len(requestedIDs) == 0 || len(inline) != len(requestedIDs) {
-					failOrFallback("native v5 missing history cannot be recovered inline")
-					return
-				}
-				retryBody := copyMapShallow(currentBody)
-				retryBody["histories"] = inline
-				historyRetries++
-				currentBody = retryBody
-				retries = 0
-				continue
+			if completionStatus == "history_required" || missingHistory {
+				// 服务端找不到上下文：不再回退同账号 V3/文本，交回 provider 返回可换号错误，
+				// 由网关排除本账号、换号后裁切重放。
+				send(map[string]any{"event": "error", "data": map[string]any{
+					"code": "history_missing", "message": "native v5 missing history",
+					"account_fault": false, "status": http.StatusBadGateway,
+				}})
+				return
 			}
 			if completionStatus != "" && completionStatus != "completed" && completionStatus != "success" {
 				if completionStatus == "context_required" {
@@ -817,6 +820,7 @@ func V5AdaptFull(ctx context.Context, client *http.Client, cfg *config.Config, e
 			}
 			var pendingCalls []map[string]any
 			var unsupported []map[string]any
+			var unfinishedExternal bool
 			for _, id := range order {
 				call := calls[id]
 				if call.Name == V5SearchTool || (call.Target == "cloud" && call.Name != V5DeferTool) {
@@ -831,8 +835,14 @@ func V5AdaptFull(ctx context.Context, client *http.Client, cfg *config.Config, e
 					} else if params, ok := call.Args["params"].(map[string]any); ok {
 						argsJSON = mustCompactJSON(params)
 					}
-					if declared && declaredNames[mapped] {
-						pendingCalls = append(pendingCalls, map[string]any{"id": call.ID, "name": mapped, "arguments": argsJSON, "v5_name": V5DeferTool})
+					isInternal := opts.InternalTools != nil && opts.InternalTools[mapped]
+					if (declared && declaredNames[mapped]) || isInternal {
+						// 内建代答工具由网关闭环；外部声明工具必须收到 tool_call_done 且参数写完才进入 Pending。
+						if isInternal || (call.Done && call.Finished) {
+							pendingCalls = append(pendingCalls, map[string]any{"id": call.ID, "name": mapped, "arguments": argsJSON, "v5_name": V5DeferTool})
+						} else {
+							unfinishedExternal = true
+						}
 					} else {
 						unsupported = append(unsupported, map[string]any{"id": call.ID, "name": call.Name, "v5_name": V5DeferTool, "arguments": argsJSON})
 					}
@@ -845,6 +855,19 @@ func V5AdaptFull(ctx context.Context, client *http.Client, cfg *config.Config, e
 					continue
 				}
 				unsupported = append(unsupported, map[string]any{"id": call.ID, "name": call.Name, "v5_name": call.Name, "arguments": mustCompactJSON(call.Args)})
+			}
+			if unfinishedExternal {
+				// 截断导致外部工具参数未收完整：按 length 收尾且不保存半截 Pending，避免客户端执行坏 JSON。
+				turn.Pending = nil
+				turn.Completed = true
+				if usage := usageEvent(); usage != nil {
+					send(usage)
+				}
+				if finishReason == "" || finishReason == "tool_calls" {
+					finishReason = "length"
+				}
+				send(map[string]any{"event": "done", "data": map[string]any{"finish_reason": finishReason}})
+				return
 			}
 			var internalPending, externalPending []map[string]any
 			for _, item := range pendingCalls {

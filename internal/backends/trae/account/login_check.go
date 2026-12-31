@@ -2,6 +2,8 @@ package account
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +14,7 @@ import (
 
 	"github.com/many-mouth/many-mouth/internal/core/config"
 	"github.com/many-mouth/many-mouth/internal/core/egress"
+	"github.com/many-mouth/many-mouth/internal/core/security"
 )
 
 // LoginInvalidCodes 是官方登录失效错误码（HF 数组，共 7 个）。
@@ -218,7 +221,23 @@ func FetchUserInfo(ctx context.Context, client *http.Client, host, token, ideVer
 	payload := map[string]any{
 		"ReqSource": "IDE", "IDEVersion": version, "GetUIDFusionInfo": true,
 	}
-	body, status, text, err := postJSON(ctx, client, base+"/cloudide/api/v3/trae/GetUserInfo", payload, map[string]string{"x-cloudide-token": token})
+	body, status, text, err := postJSON(ctx, client, base+"/cloudide/api/v3/trae/GetUserInfo", payload, map[string]string{
+		"x-cloudide-token":   token,
+		"User-Agent":         config.TraeDesktopUserAgent(),
+		"Accept":             "*/*",
+		"accept-language":    "zh-CN",
+		"app-version":        version,
+		"package-type":       "stable_cn",
+		"x-lgw-req-sdk-type": "3",
+		"x-lscbd-aid":        "787976",
+		"x-lscbd-platform":   "windows",
+		"x-neptune":          config.TraeNeptuneValue,
+		"sec-fetch-dest":     "empty",
+		"sec-fetch-mode":     "no-cors",
+		"sec-fetch-site":     "none",
+		"x-request-id":       security.UUID4(),
+		"x-tt-trace-id":      accountTraceID(),
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -344,7 +363,26 @@ func ClearRefreshToken(ctx context.Context, refreshToken string, opts ClearRefre
 		"ClientID": clientID, "DeviceID": opts.DeviceID,
 		"MachineID": opts.MachineID, "PlatformCode": platformCode,
 	}
-	_, status, text, err := postJSON(ctx, client, base+"/cloudide/api/v3/trae/oauth/ClearRefreshToken", payload, map[string]string{"x-cloudide-token": headerToken})
+	_, status, text, err := postJSON(ctx, client, base+"/cloudide/api/v3/trae/oauth/ClearRefreshToken", payload, map[string]string{
+		"x-cloudide-token":   headerToken,
+		"Authorization":      "Cloud-IDE-JWT",
+		"User-Agent":         config.TraeDefaultVSCodeUA,
+		"Accept":             "*/*",
+		"accept-language":    "zh-CN",
+		"app-version":        config.TraeDefaultAppVersion,
+		"package-type":       "stable_cn",
+		"x-lgw-req-sdk-type": "3",
+		"x-lscbd-aid":        "787976",
+		"x-lscbd-platform":   "windows",
+		"x-user-region":      "CN",
+		"x-market-client-id": "VSCode 1.107.1",
+		"x-neptune":          config.TraeNeptuneValue,
+		"sec-fetch-dest":     "empty",
+		"sec-fetch-mode":     "no-cors",
+		"sec-fetch-site":     "none",
+		"x-request-id":       security.UUID4(),
+		"x-tt-trace-id":      accountTraceID(),
+	})
 	if err != nil {
 		return err
 	}
@@ -352,4 +390,13 @@ func ClearRefreshToken(ctx context.Context, refreshToken string, opts ClearRefre
 		return fmt.Errorf("ClearRefreshToken HTTP %d: %s", status, truncate(text, 200))
 	}
 	return nil
+}
+
+func accountTraceID() string {
+	var b [24]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "00-" + strings.Repeat("0", 32) + "-" + strings.Repeat("1", 16) + "-01"
+	}
+	h := hex.EncodeToString(b[:])
+	return "00-" + h[:32] + "-" + h[:16] + "-01"
 }

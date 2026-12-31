@@ -237,9 +237,6 @@ type CheckinResult struct {
 }
 
 func accountLabel(rec *account.AccountRecord) string {
-	if rec.Label != "" {
-		return rec.Label
-	}
 	if rec.Username != "" {
 		return rec.Username
 	}
@@ -448,32 +445,38 @@ func (a *AutoCheckin) Enabled() bool {
 	return a.Service != nil && a.Service.Config != nil && a.Service.Config.CheckinAuto
 }
 
-func (a *AutoCheckin) poolEnabledMap(ctx context.Context) map[string]bool {
-	out := map[string]bool{}
+// poolCheckinPolicy 描述一个账号池对自动签到的影响。
+type poolCheckinPolicy struct {
+	checkin      bool
+	fullDisabled bool
+}
+
+func (a *AutoCheckin) poolPolicyMap(ctx context.Context) map[string]poolCheckinPolicy {
+	out := map[string]poolCheckinPolicy{}
 	if a.Service.DB == nil {
 		return out
 	}
-	rows, err := a.Service.DB.Read().QueryContext(ctx, "SELECT id, checkin_enabled FROM account_pools")
+	rows, err := a.Service.DB.Read().QueryContext(ctx, "SELECT id, checkin_enabled, COALESCE(disabled, 0), COALESCE(disable_mode, '') FROM account_pools")
 	if err != nil {
 		return out
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var id string
-		var enabled int
-		if rows.Scan(&id, &enabled) == nil {
-			out[id] = enabled != 0
+		var id, mode string
+		var enabled, disabled int
+		if rows.Scan(&id, &enabled, &disabled, &mode) == nil {
+			out[id] = poolCheckinPolicy{checkin: enabled != 0, fullDisabled: disabled != 0 && mode == "full"}
 		}
 	}
 	return out
 }
 
-// autoCheckinEligible 判断账号是否参与自动签到。
+// AutoCheckinEligible 判断账号是否参与自动签到。
 //
 // 积分用尽的账号由 MarkCreditsExhaustedIfZero / MarkFailure 标为 status=disabled 且带
 // cooldown_until（到期自动恢复，默认 7 天；余额刷新大于 500 时也会提前解除），面板上显示为「用尽·仅签到」，因此仍要自动签到；
 // 手动停用（disabled 且无 cooldown_until）、待重登、已失效的账号不签到。
-func autoCheckinEligible(status string, cooldownUntil int64) bool {
+func AutoCheckinEligible(status string, cooldownUntil int64) bool {
 	switch status {
 	case account.StatusActive, account.StatusCooldown:
 		return true
@@ -486,20 +489,20 @@ func autoCheckinEligible(status string, cooldownUntil int64) bool {
 }
 
 func (a *AutoCheckin) splitAccounts(ctx context.Context) (included, excluded []account.AccountRecord) {
-	poolMap := a.poolEnabledMap(ctx)
+	poolPolicy := a.poolPolicyMap(ctx)
 	ungrouped := true
 	if a.Service.Config != nil {
 		ungrouped = a.Service.Config.CheckinUngrouped
 	}
 	records, _ := a.Service.Accounts.List(ctx)
 	for _, rec := range records {
-		if !autoCheckinEligible(rec.Status, rec.CooldownUntil) {
+		if !AutoCheckinEligible(rec.Status, rec.CooldownUntil) {
 			continue
 		}
 		allowed := ungrouped
 		if rec.PoolID != "" {
-			if v, ok := poolMap[rec.PoolID]; ok {
-				allowed = v
+			if v, ok := poolPolicy[rec.PoolID]; ok {
+				allowed = v.checkin && !v.fullDisabled
 			} else {
 				allowed = ungrouped
 			}

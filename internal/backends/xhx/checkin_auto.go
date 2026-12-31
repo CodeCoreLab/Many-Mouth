@@ -170,9 +170,14 @@ func (s checkinSettings) poolAllowed(poolID string) bool {
 	return true
 }
 
-func (p *Provider) checkinEligible(accounts []Account, settings checkinSettings) (eligible []Account, skipped int) {
+func (p *Provider) checkinEligible(ctx context.Context, accounts []Account, settings checkinSettings) (eligible []Account, skipped int) {
+	fullDisabled := p.xhxFullDisabledPools(ctx)
 	for _, acc := range accounts {
 		if acc.Disabled && !p.quotaDisabled(acc.AccountID) {
+			continue
+		}
+		if acc.PoolID != "" && fullDisabled[acc.PoolID] {
+			skipped++
 			continue
 		}
 		if !settings.poolAllowed(acc.PoolID) {
@@ -187,7 +192,7 @@ func (p *Provider) checkinEligible(accounts []Account, settings checkinSettings)
 func (p *Provider) checkinAutoStatus(ctx context.Context) map[string]any {
 	settings := p.loadCheckinSettings(ctx)
 	accounts, _ := p.store.listAccounts(ctx)
-	eligible, skipped := p.checkinEligible(accounts, settings)
+	eligible, skipped := p.checkinEligible(ctx, accounts, settings)
 	signed := p.signedTodaySet(ctx)
 	pending := []string{}
 	for _, acc := range eligible {
@@ -538,7 +543,7 @@ func (p *Provider) maybeRunAutoCheckin(ctx context.Context) {
 	if err != nil {
 		return
 	}
-	eligible, _ := p.checkinEligible(accounts, settings)
+	eligible, _ := p.checkinEligible(ctx, accounts, settings)
 	signed := p.signedTodaySet(ctx)
 	ids := make([]string, 0, len(eligible))
 	for _, acc := range eligible {

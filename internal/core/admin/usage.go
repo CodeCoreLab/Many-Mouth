@@ -634,16 +634,13 @@ func (a *Admin) usageAccountNameMap(ctx context.Context) map[string]string {
 	if a.db == nil || a.db.Read() == nil {
 		return out
 	}
-	rows, err := queryRowsMap(a.db.Read(), "SELECT id, label, username, user_id FROM accounts")
+	rows, err := queryRowsMap(a.db.Read(), "SELECT id, username, user_id FROM accounts")
 	if err != nil {
 		return out
 	}
 	for _, row := range rows {
 		id := asString(row["id"])
-		name := asString(row["label"])
-		if name == "" {
-			name = asString(row["username"])
-		}
+		name := asString(row["username"])
 		if name == "" {
 			name = asString(row["user_id"])
 		}

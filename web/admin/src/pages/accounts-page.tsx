@@ -262,6 +262,32 @@ function isQuotaExhaustedAccount(account: Account): boolean {
   );
 }
 
+type PoolDisableMode = "checkin_only" | "full";
+
+// poolDisableModeOf 返回账号所在号池的停用方式：checkin_only=仅签到停用，full=完整停用，未停用为 null。
+function poolDisableModeOf(
+  account: Account,
+  disabledPoolModes: Map<string, PoolDisableMode>,
+): PoolDisableMode | null {
+  return account.pool_id ? (disabledPoolModes.get(account.pool_id) ?? null) : null;
+}
+
+// effectiveAccountHealth 在账号自身状态之上叠加号池停用：完整停用的号池让池内正常账号显示为停用。
+function effectiveAccountHealth(
+  account: Account,
+  poolMode: PoolDisableMode | null,
+): AccountHealth {
+  if (poolMode === "full" && account.status === "active") {
+    return {
+      key: "disabled",
+      label: "停用",
+      detail: "该账号停用由号池管理",
+      tone: "warning",
+    };
+  }
+  return accountHealth(account);
+}
+
 // formatCooldownRemaining 把 cooldown_until（unix 秒）格式化为冷却倒计时后缀：
 // 超过 1 小时显示「·1h20m」，否则显示「·120s」；已过期或没有到期时间时返回空串。
 function formatCooldownRemaining(cooldownUntil: number | null | undefined, nowSeconds = Math.floor(Date.now() / 1000)): string {
@@ -506,6 +532,14 @@ function TraeAccountsPage() {
     () => new Map(pools.map((pool) => [pool.id, pool.name])),
     [pools],
   );
+  const disabledPoolModes = useMemo(() => {
+    const modes = new Map<string, PoolDisableMode>();
+    for (const pool of pools) {
+      if (!pool.disabled) continue;
+      modes.set(pool.id, pool.disable_mode === "full" ? "full" : "checkin_only");
+    }
+    return modes;
+  }, [pools]);
   // 选了具体的池：列表只看这个池，新添加的账号也进这个池
   const selectedPoolId =
     poolFilter === POOL_ALL || poolFilter === POOL_NONE ? "" : poolFilter;
@@ -555,7 +589,8 @@ function TraeAccountsPage() {
     powerFor &&
       (powerFor.status === "disabled" ||
         accountHealth(powerFor).key === "disabled" ||
-        powerFor.model_requests_enabled === false),
+        powerFor.model_requests_enabled === false ||
+        poolDisableModeOf(powerFor, disabledPoolModes) !== null),
   );
   const detailInfo = detail ? (detailQuery.data?.account ?? detail) : null;
   const deviceInfo = (detailQuery.data?.device ?? {}) as Record<string, unknown>;
@@ -586,17 +621,16 @@ function TraeAccountsPage() {
           .toLowerCase();
         if (!haystack.includes(term)) return false;
       }
+      const poolMode = poolDisableModeOf(account, disabledPoolModes);
+      const effectiveHealth = effectiveAccountHealth(account, poolMode);
       if (statusFilter === "checkin_only") {
         if (
-          accountHealth(account).key !== "normal" ||
-          account.model_requests_enabled !== false
+          effectiveHealth.key !== "normal" ||
+          (account.model_requests_enabled !== false && poolMode !== "checkin_only")
         ) {
           return false;
         }
-      } else if (
-        statusFilter !== "all" &&
-        accountHealth(account).key !== statusFilter
-      ) {
+      } else if (statusFilter !== "all" && effectiveHealth.key !== statusFilter) {
         return false;
       }
       if (poolFilter === POOL_NONE) {
@@ -616,7 +650,7 @@ function TraeAccountsPage() {
         return orderX !== orderY ? orderX - orderY : x.index - y.index;
       })
       .map((item) => item.account);
-  }, [accounts, search, statusFilter, loginMethodFilter, poolFilter, selectedPoolId, provider]);
+  }, [accounts, search, statusFilter, loginMethodFilter, poolFilter, selectedPoolId, provider, disabledPoolModes]);
 
   // 搜索或状态筛选生效时列表不是完整顺序，不开放拖动；池内与全部各有独立顺序
   const sortable = !search.trim() && statusFilter === "all";
@@ -985,7 +1019,11 @@ function TraeAccountsPage() {
                 刷新令牌
               </Button>
             </Hint>
-            <Button variant="outline" className="checkin-breathe" onClick={() => setCheckinOpen(true)}>
+            <Button
+              variant="outline"
+              className={cn(checkinRunning && "checkin-breathe")}
+              onClick={() => setCheckinOpen(true)}
+            >
               {checkinRunning ? (
                 <>
                   <LoaderCircle className="h-4 w-4 animate-spin" />
@@ -1144,7 +1182,9 @@ function TraeAccountsPage() {
             </TableHeader>
             <TableBody>
               {filtered.map((account, index) => {
-                const health = accountHealth(account);
+                const poolMode = poolDisableModeOf(account, disabledPoolModes);
+                const poolDisabled = poolMode !== null;
+                const health = effectiveAccountHealth(account, poolMode);
                 const exhaustedUntil = isQuotaExhaustedAccount(account)
                   ? account.cooldown_until || null
                   : null;
@@ -1153,7 +1193,8 @@ function TraeAccountsPage() {
                 const powerOff =
                   health.key === "disabled" ||
                   account.status === "disabled" ||
-                  account.model_requests_enabled === false;
+                  account.model_requests_enabled === false ||
+                  poolDisabled;
                 let shift = 0;
                 if (dragView && !dragging) {
                   if (index > dragView.from && index <= dragView.to) {
@@ -1259,7 +1300,8 @@ function TraeAccountsPage() {
                                 health.label
                               )}
                               {account.status !== "disabled" &&
-                              account.model_requests_enabled === false ? (
+                              (account.model_requests_enabled === false ||
+                                poolMode === "checkin_only") ? (
                                 <span className="text-muted">·仅签到</span>
                               ) : null}
                             </span>
@@ -1427,6 +1469,10 @@ function TraeAccountsPage() {
                           label={powerOff ? "启用账号" : "停用账号"}
                           className={cn(powerOff && "text-warning hover:text-warning")}
                           onClick={() => {
+                            if (poolDisabled) {
+                              toast.error("该账号停用由号池管理");
+                              return;
+                            }
                             setModelOnly(true);
                             setPowerFor(account);
                           }}
@@ -1707,6 +1753,7 @@ function TraeAccountsPage() {
           onOpenChange={setCheckinOpen}
           accounts={accounts}
           pools={pools}
+          onRunningChange={setCheckinRunning}
         />
       ) : (
         <CheckinDialog

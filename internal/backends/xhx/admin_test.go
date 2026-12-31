@@ -755,7 +755,7 @@ func TestAdminCheckinPoolsAndAutoScope(t *testing.T) {
 	}
 	settings := p.loadCheckinSettings(ctx)
 	accounts, _ := p.store.listAccounts(ctx)
-	eligible, skipped := p.checkinEligible(accounts, settings)
+	eligible, skipped := p.checkinEligible(ctx, accounts, settings)
 	if len(eligible) != 2 || skipped != 1 {
 		t.Fatalf("pool scope eligible=%d skipped=%d want 2/1", len(eligible), skipped)
 	}
@@ -767,7 +767,7 @@ func TestAdminCheckinPoolsAndAutoScope(t *testing.T) {
 		t.Fatalf("patch ungrouped status=%d", rec.Code)
 	}
 	settings = p.loadCheckinSettings(ctx)
-	eligible, skipped = p.checkinEligible(accounts, settings)
+	eligible, skipped = p.checkinEligible(ctx, accounts, settings)
 	if len(eligible) != 1 || eligible[0].AccountID != "u3" || skipped != 2 {
 		t.Fatalf("ungrouped scope eligible=%v skipped=%d", eligible, skipped)
 	}

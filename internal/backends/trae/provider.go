@@ -194,10 +194,16 @@ func NewProvider(cfg *config.Config, db *store.DB) *Provider {
 				if !res.OK || res.Data == nil {
 					return nil, false
 				}
+				credits := float64FromAny(res.Data["credits"])
+				if p.cachedInferPrecision() == cachedInferPrecisionHigh {
+					if exact, ok := res.Data["credits_exact"].(float64); ok && exact > 0 {
+						credits = exact
+					}
+				}
 				return map[string]float64{
 					"input_tokens":  float64(intValue(res.Data["input_tokens"])),
 					"cached_tokens": float64(intValue(res.Data["cached_tokens"])),
-					"credits":       float64FromAny(res.Data["credits"]),
+					"credits":       credits,
 				}, true
 			},
 			func(requestID string, cachedTokens int, credits float64, estimated bool) {
@@ -207,6 +213,7 @@ func NewProvider(cfg *config.Config, db *store.DB) *Provider {
 				return estimateCreditsFor(p.db, accountID, promptTokens, model, completionTokens, cachedTokens)
 			},
 		)
+		p.billing.SetCachedInfer(p.inferCachedTokens)
 		p.billing.SetIdleTTL(nativeBillingIdleTTL(cfg))
 		if cfg.BillingScanSeconds > 0 || cfg.BillingWindowSeconds > 0 {
 			p.billing.SetIntervals(time.Duration(cfg.BillingScanSeconds)*time.Second, time.Duration(cfg.BillingWindowSeconds)*time.Second)
@@ -1356,6 +1363,94 @@ func roundCredits(v float64) float64 {
 }
 
 // estimateCreditsFor 估算积分与缓存 token，对齐 api_keys.py estimate_credits_for。
+const (
+	cachedInferPrecisionOff      = "off"
+	cachedInferPrecisionStandard = "standard"
+	cachedInferPrecisionHigh     = "high"
+)
+
+// currentConfig 返回最新配置快照；ApplyConfig 会整体替换 cfg 指针。
+func (p *Provider) currentConfig() config.Config {
+	if p == nil {
+		return config.Config{}
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.cfg == nil {
+		return config.Config{}
+	}
+	return *p.cfg
+}
+
+// cachedInferPrecision 归一化反推精度：off / standard / high，空值按 high。
+func (p *Provider) cachedInferPrecision() string {
+	switch strings.ToLower(strings.TrimSpace(p.currentConfig().CachedInferPrecision)) {
+	case cachedInferPrecisionOff, "false", "0":
+		return cachedInferPrecisionOff
+	case cachedInferPrecisionStandard:
+		return cachedInferPrecisionStandard
+	default:
+		return cachedInferPrecisionHigh
+	}
+}
+
+// inferCachedTokens 在上游不报缓存命中时，按模型目录价与真实积分反推缓存 token。
+func (p *Provider) inferCachedTokens(accountID, model string, prompts, completions []int, credits float64) ([]int, bool) {
+	_ = accountID
+	cfg := p.currentConfig()
+	if p.cachedInferPrecision() == cachedInferPrecisionOff {
+		return nil, false
+	}
+	if cfg.CachedInferMinCredits > 0 && credits < cfg.CachedInferMinCredits {
+		return nil, false
+	}
+	cost := modelCatalogCost(p.db, model)
+	if cost <= 0 {
+		return nil, false
+	}
+	a, b, c := estimateCoefficients(p.db)
+	return inferCachedFromCredits(cost, a, b, c, prompts, completions, credits)
+}
+
+// inferCachedFromCredits 把「全未命中价 - 真实积分」换算成缓存命中量：
+// 全未命中价 = cost×(a×prompt + c×completion)×1e-6，每命中 1 个 token 省下 cost×(a-b)×1e-6 积分。
+func inferCachedFromCredits(cost, a, b, c float64, prompts, completions []int, credits float64) ([]int, bool) {
+	if cost <= 0 || a <= b {
+		return nil, false
+	}
+	full, spread := 0.0, 0.0
+	for i, prompt := range prompts {
+		if prompt <= 0 {
+			continue
+		}
+		completion := 0
+		if i < len(completions) && completions[i] > 0 {
+			completion = completions[i]
+		}
+		full += cost * (a*float64(prompt) + c*float64(completion)) * 1e-6
+		spread += cost * (a - b) * float64(prompt) * 1e-6
+	}
+	if spread <= 0 {
+		return nil, false
+	}
+	ratio := (full - credits) / spread
+	out := make([]int, len(prompts))
+	for i, prompt := range prompts {
+		if prompt <= 0 {
+			continue
+		}
+		cached := int(math.Round(float64(prompt) * ratio))
+		if cached < 0 {
+			cached = 0
+		}
+		if cached > prompt {
+			cached = prompt
+		}
+		out[i] = cached
+	}
+	return out, true
+}
+
 func estimateCreditsFor(db *store.DB, accountID string, promptTokens int, model string, completionTokens, cachedTokens int) (int, float64) {
 	if db == nil || db.Read() == nil || promptTokens <= 0 {
 		return 0, 0

@@ -27,6 +27,8 @@ func (p *Provider) poolsHandler() http.Handler {
 		switch path := strings.TrimSuffix(r.URL.Path, "/"); {
 		case path == "/pools":
 			p.handlePools(w, r)
+		case path == "/pools/order":
+			p.handlePoolOrder(w, r)
 		case strings.HasPrefix(path, "/pools/"):
 			p.handlePoolItem(w, r, strings.TrimPrefix(path, "/pools/"))
 		default:
@@ -48,10 +50,11 @@ type poolView struct {
 	KeyCount      int64  `json:"key_count"`
 	CheckinEnable bool   `json:"checkin_enabled"`
 	Disabled      bool   `json:"disabled"`
+	DisableMode   string `json:"disable_mode"`
 }
 
 // checkin_enabled 是公共账号池表自带的字段，新建的池默认参与自动签到。
-const poolSelect = `SELECT id, name, note, sort_order, created_at, updated_at, checkin_enabled, disabled
+const poolSelect = `SELECT id, name, note, sort_order, created_at, updated_at, checkin_enabled, disabled, disable_mode
 	FROM account_pools WHERE provider = ?`
 
 // handlePools 处理账号池的列表与新建。
@@ -134,10 +137,18 @@ func (p *Provider) handlePoolItem(w http.ResponseWriter, r *http.Request, rest s
 			Note           *string `json:"note"`
 			CheckinEnabled *bool   `json:"checkin_enabled"`
 			Disabled       *bool   `json:"disabled"`
+			DisableMode    *string `json:"disable_mode"`
 		}
 		if err := adminapi.DecodeJSON(r, &body); err != nil {
 			adminapi.WriteError(w, http.StatusBadRequest, "invalid JSON body")
 			return
+		}
+		if body.DisableMode != nil {
+			mode := strings.TrimSpace(*body.DisableMode)
+			if mode != "" && mode != "checkin_only" && mode != "full" {
+				adminapi.WriteError(w, http.StatusBadRequest, "disable_mode 只支持 checkin_only / full")
+				return
+			}
 		}
 		sets, args := []string{}, []any{}
 		if body.Name != nil {
@@ -160,14 +171,18 @@ func (p *Provider) handlePoolItem(w http.ResponseWriter, r *http.Request, rest s
 			sets, args = append(sets, "checkin_enabled = ?"), append(args, enabled)
 		}
 		if body.Disabled != nil {
-			disabled := 0
 			if *body.Disabled {
-				disabled = 1
-			}
-			sets, args = append(sets, "disabled = ?"), append(args, disabled)
-			if !*body.Disabled {
+				mode := "checkin_only"
+				if body.DisableMode != nil && strings.TrimSpace(*body.DisableMode) == "full" {
+					mode = "full"
+				}
+				sets, args = append(sets, "disabled = ?", "disable_mode = ?"), append(args, 1, mode)
+			} else {
+				sets, args = append(sets, "disabled = ?", "disable_mode = ?"), append(args, 0, "")
 				egress.ResetPoolFailures(providerID, poolID)
 			}
+		} else if body.DisableMode != nil && strings.TrimSpace(*body.DisableMode) != "" {
+			sets, args = append(sets, "disable_mode = ?"), append(args, strings.TrimSpace(*body.DisableMode))
 		}
 		if len(sets) > 0 {
 			sets, args = append(sets, "updated_at = ?"), append(args, time.Now().Unix(), poolID, providerID)
@@ -203,6 +218,70 @@ func (p *Provider) handlePoolItem(w http.ResponseWriter, r *http.Request, rest s
 	default:
 		adminapi.WriteError(w, http.StatusMethodNotAllowed, "method not allowed")
 	}
+}
+
+// buddyPoolDisabled 判断账号池是否已停用。
+func (p *Provider) buddyPoolDisabled(ctx context.Context, poolID string) bool {
+	if poolID == "" || p.db == nil || p.db.Read() == nil {
+		return false
+	}
+	var disabled sql.NullInt64
+	if err := p.db.Read().QueryRowContext(ctx, "SELECT disabled FROM account_pools WHERE id = ? AND provider = ?", poolID, providerID).Scan(&disabled); err != nil {
+		return false
+	}
+	return disabled.Int64 != 0
+}
+
+// handlePoolOrder 保存 Buddy 账号池的展示顺序。
+func (p *Provider) handlePoolOrder(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		adminapi.WriteError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	ctx := r.Context()
+	var body struct {
+		IDs []string `json:"ids"`
+	}
+	if err := adminapi.DecodeJSON(r, &body); err != nil {
+		adminapi.WriteError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	rows, err := p.db.Read().QueryContext(ctx, "SELECT id FROM account_pools WHERE provider = ? ORDER BY sort_order ASC, created_at ASC", providerID)
+	if err != nil {
+		adminapi.WriteError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	existing := []string{}
+	for rows.Next() {
+		var id string
+		if rows.Scan(&id) == nil && id != "" {
+			existing = append(existing, id)
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		adminapi.WriteError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	ordered := adminapi.OrderIDs(existing, body.IDs)
+	now := time.Now().Unix()
+	tx, err := p.db.Write().BeginTx(ctx, nil)
+	if err != nil {
+		adminapi.WriteError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	defer func() { _ = tx.Rollback() }()
+	for index, id := range ordered {
+		if _, err := tx.ExecContext(ctx, "UPDATE account_pools SET sort_order = ?, updated_at = ? WHERE id = ? AND provider = ?", index, now, id, providerID); err != nil {
+			adminapi.WriteError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		adminapi.WriteError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	adminapi.WriteJSON(w, http.StatusOK, map[string]any{"ok": true, "order": ordered})
 }
 
 // listPools 返回 buddy 的全部账号池，按排序值与创建时间升序。
@@ -278,12 +357,19 @@ func scanPool(row interface{ Scan(...any) error }) (poolView, error) {
 	var name, note sql.NullString
 	var checkinEnabled sql.NullInt64
 	var disabled sql.NullInt64
-	if err := row.Scan(&out.ID, &name, &note, &out.SortOrder, &out.CreatedAt, &out.UpdatedAt, &checkinEnabled, &disabled); err != nil {
+	var disableMode sql.NullString
+	if err := row.Scan(&out.ID, &name, &note, &out.SortOrder, &out.CreatedAt, &out.UpdatedAt, &checkinEnabled, &disabled, &disableMode); err != nil {
 		return out, err
 	}
 	out.Name, out.Note, out.Provider = name.String, note.String, providerID
 	out.CheckinEnable = checkinEnabled.Int64 != 0
 	out.Disabled = disabled.Int64 != 0
+	if out.Disabled {
+		out.DisableMode = "checkin_only"
+		if disableMode.String == "full" {
+			out.DisableMode = "full"
+		}
+	}
 	return out, nil
 }
 

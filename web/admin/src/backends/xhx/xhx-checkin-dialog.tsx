@@ -59,11 +59,13 @@ export function XhxCheckinDialog({
   onOpenChange,
   accounts,
   pools,
+  onRunningChange,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   accounts: Account[];
   pools: AccountPool[];
+  onRunningChange?: (running: boolean) => void;
 }) {
   const queryClient = useQueryClient();
   const [localPools, setLocalPools] = useState<AccountPool[]>(pools);
@@ -93,6 +95,12 @@ export function XhxCheckinDialog({
   runningRef.current = running;
   const resolverRef = useRef<((outcome: ClaimAccountOutcome) => void) | null>(null);
   const attemptRef = useRef(0);
+
+  useEffect(() => {
+    onRunningChange?.(running);
+  }, [running, onRunningChange]);
+
+  useEffect(() => () => onRunningChange?.(false), [onRunningChange]);
 
   const poolEnabled = useMemo(
     () => Object.fromEntries(localPools.map((p) => [p.id, p.checkin_enabled ?? true])),

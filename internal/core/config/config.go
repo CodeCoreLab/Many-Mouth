@@ -111,7 +111,11 @@ type Config struct {
 	KeepaliveTime              string
 	CreditRefreshTimes         string
 	CatalogRefreshTime         string
-	ImageHistoryTTL            int
+	// CachedInferPrecision 控制账单未报缓存命中时按积分反推缓存 token 的积分精度：off / standard / high。
+	CachedInferPrecision string
+	// CachedInferMinCredits 低于该积分时不反推，避免舍入误差放大；0 表示不限制。
+	CachedInferMinCredits float64
+	ImageHistoryTTL       int
 
 	TraeAuthHost          string
 	TraeClientID          string
@@ -275,6 +279,8 @@ func Load(root string) (*Config, error) {
 		KeepaliveTime:              "10:30",
 		CreditRefreshTimes:         "08:30,14:30,20:30",
 		CatalogRefreshTime:         "10:00",
+		CachedInferPrecision:       "high",
+		CachedInferMinCredits:      0,
 		ImageHistoryTTL:            12 * 3600,
 
 		TraeAuthHost:          env("TRAE_AUTH_HOST", trae.AuthHost),

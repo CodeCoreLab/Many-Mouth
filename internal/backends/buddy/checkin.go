@@ -827,22 +827,23 @@ func (p *Provider) checkinSplitAccounts(ctx context.Context, settings checkinSet
 	return included, excluded
 }
 
-// checkinPoolEnabled 返回各账号池是否参与自动签到（account_pools.checkin_enabled，默认参与）。
+// checkinPoolEnabled 返回各账号池是否参与自动签到（account_pools.checkin_enabled，默认参与）；
+// 完整停用（disabled + disable_mode=full）的账号池一律不参与签到。
 func (p *Provider) checkinPoolEnabled(ctx context.Context) map[string]bool {
 	out := map[string]bool{}
 	if p.db == nil || p.db.Read() == nil {
 		return out
 	}
-	rows, err := p.db.Read().QueryContext(ctx, "SELECT id, checkin_enabled FROM account_pools WHERE provider = ?", providerID)
+	rows, err := p.db.Read().QueryContext(ctx, "SELECT id, checkin_enabled, COALESCE(disabled, 0), COALESCE(disable_mode, '') FROM account_pools WHERE provider = ?", providerID)
 	if err != nil {
 		return out
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var id string
-		var enabled int
-		if rows.Scan(&id, &enabled) == nil {
-			out[id] = enabled != 0
+		var id, mode string
+		var enabled, disabled int
+		if rows.Scan(&id, &enabled, &disabled, &mode) == nil {
+			out[id] = enabled != 0 && !(disabled != 0 && mode == "full")
 		}
 	}
 	return out

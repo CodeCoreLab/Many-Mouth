@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Link, useLocation } from "react-router-dom";
-import { ChevronUp, type LucideIcon } from "lucide-react";
+import { ArrowUp, ChevronUp, type LucideIcon } from "lucide-react";
 import { cn } from "../../lib/cn";
 import { preloadPageForPath } from "../../lib/page-loaders";
 
@@ -308,6 +308,29 @@ export function BottomDock({ items }: { items: readonly DockNavItem[] }) {
     schedule();
   };
 
+  // 底栏收起时浮出的两个按钮：结构相同，导航用主题色描边样式，顶部用普通描边样式
+  const scrollButtons: {
+    label: string;
+    ariaLabel: string;
+    icon: LucideIcon;
+    onClick: () => void;
+    accent?: boolean;
+  }[] = [
+    {
+      label: "导航",
+      ariaLabel: "显示导航",
+      icon: ChevronUp,
+      onClick: () => setHidden(false),
+      accent: true,
+    },
+    {
+      label: "顶部",
+      ariaLabel: "回到顶部",
+      icon: ArrowUp,
+      onClick: () => window.scrollTo({ top: 0, behavior: "smooth" }),
+    },
+  ];
+
   return (
     <>
       <nav
@@ -367,22 +390,34 @@ export function BottomDock({ items }: { items: readonly DockNavItem[] }) {
         </div>
         </div>
       </nav>
-      <button
-        type="button"
-        aria-label="显示导航"
-        aria-hidden={!hidden}
-        tabIndex={hidden ? 0 : -1}
-        onClick={() => setHidden(false)}
+      <div
         className={cn(
-          "fixed bottom-5 left-1/2 z-40 flex h-10 -translate-x-1/2 items-center gap-1.5 rounded-field border border-border bg-card/95 px-4 text-13 font-medium text-ink shadow-dock backdrop-blur transition-[transform,opacity] duration-[320ms] ease-[cubic-bezier(0.22,1,0.36,1)] hover:border-accent/50 hover:text-accent",
+          "fixed bottom-5 left-1/2 z-40 flex -translate-x-1/2 items-center gap-2 [filter:drop-shadow(0_10px_20px_rgba(20,40,30,0.16))_drop-shadow(0_3px_8px_rgba(20,40,30,0.10))] transition-[transform,opacity] duration-[320ms] ease-[cubic-bezier(0.22,1,0.36,1)]",
           hidden
             ? "translate-y-0 opacity-100"
             : "pointer-events-none translate-y-6 opacity-0",
         )}
       >
-        <ChevronUp className="h-4 w-4" aria-hidden />
-        导航
-      </button>
+        {scrollButtons.map((button) => (
+          <button
+            key={button.label}
+            type="button"
+            aria-label={button.ariaLabel}
+            aria-hidden={!hidden}
+            tabIndex={hidden ? 0 : -1}
+            onClick={button.onClick}
+            className={cn(
+              "flex h-10 items-center gap-1.5 rounded-field border bg-card px-4 text-13 font-medium",
+              button.accent
+                ? "border-accent/30 text-accent hover:border-accent/55 hover:bg-accent/10"
+                : "border-border text-ink hover:border-accent/50 hover:text-accent",
+            )}
+          >
+            <button.icon className="h-4 w-4" aria-hidden />
+            {button.label}
+          </button>
+        ))}
+      </div>
     </>
   );
 }

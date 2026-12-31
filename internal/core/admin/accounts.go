@@ -1305,6 +1305,10 @@ func (a *Admin) handleAccountDisable(w http.ResponseWriter, r *http.Request, use
 		writeAdminError(w, http.StatusNotFound, "account not found")
 		return
 	}
+	if !disable && a.poolDisabled(r.Context(), rec.PoolID) {
+		writeAdminError(w, http.StatusConflict, adminapi.PoolDisabledEnableMessage)
+		return
+	}
 	if err := p.SetAccountDisabled(r.Context(), accountID, disable); err != nil {
 		writeAdminError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -1366,6 +1370,7 @@ func (a *Admin) handleAccountPatch(w http.ResponseWriter, r *http.Request, userI
 	if body.ModelRequestsEnabled != nil {
 		update.ModelRequests = body.ModelRequestsEnabled
 	}
+	targetPool := rec.PoolID
 	if body.PoolID != nil {
 		poolID, status, detail := a.checkedPool(r.Context(), *body.PoolID)
 		if status != 0 {
@@ -1373,6 +1378,13 @@ func (a *Admin) handleAccountPatch(w http.ResponseWriter, r *http.Request, userI
 			return
 		}
 		update.PoolID = &poolID
+		targetPool = poolID
+	}
+	// 由号池管理停用的账号（所在号池已停用）不支持单个启用，要先移出该号池。
+	enabling := (body.Disabled != nil && !*body.Disabled) || (body.ModelRequestsEnabled != nil && *body.ModelRequestsEnabled)
+	if enabling && a.poolDisabled(r.Context(), targetPool) {
+		writeAdminError(w, http.StatusConflict, adminapi.PoolDisabledEnableMessage)
+		return
 	}
 	if err := p.UpdateAccount(r.Context(), accountID, update); err != nil {
 		writeAdminError(w, http.StatusInternalServerError, err.Error())
@@ -1496,6 +1508,17 @@ func (a *Admin) countKeysUsingPool(ctx context.Context, poolID string) int64 {
 	return n
 }
 
+// poolDisableMode 返回号池停用方式：停用时为 checkin_only（仅签到停用）或 full（完整停用），启用时为空串。
+func poolDisableMode(row map[string]any) string {
+	if !asBool(row["disabled"]) {
+		return ""
+	}
+	if asString(row["disable_mode"]) == "full" {
+		return "full"
+	}
+	return "checkin_only"
+}
+
 func poolPublic(row map[string]any) map[string]any {
 	if row == nil {
 		return map[string]any{}
@@ -1512,7 +1535,7 @@ func poolPublic(row map[string]any) map[string]any {
 		"id": asString(row["id"]), "name": asString(row["name"]), "note": asString(row["note"]),
 		"sort_order": asInt64(row["sort_order"]), "created_at": asInt64(row["created_at"]),
 		"updated_at": asInt64(row["updated_at"]), "checkin_enabled": checkin, "provider": provider,
-		"disabled": asBool(row["disabled"]),
+		"disabled": asBool(row["disabled"]), "disable_mode": poolDisableMode(row),
 	}
 }
 
@@ -1584,6 +1607,66 @@ func (a *Admin) handlePools(w http.ResponseWriter, r *http.Request, userID strin
 	}
 }
 
+// poolDisabled 判断账号池是否存在且处于停用状态。
+func (a *Admin) poolDisabled(ctx context.Context, poolID string) bool {
+	if poolID == "" || a.db == nil || a.db.Read() == nil {
+		return false
+	}
+	row, err := queryRowMap(a.db.Read(), "SELECT disabled FROM account_pools WHERE id = ?", poolID)
+	if err != nil {
+		return false
+	}
+	return asBool(row["disabled"])
+}
+
+// handlePoolOrder 保存账号池的展示顺序（只对 Trae 号池生效）。
+func (a *Admin) handlePoolOrder(w http.ResponseWriter, r *http.Request, userID string) {
+	if r.Method != http.MethodPost {
+		writeAdminError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if a.db == nil || a.db.Read() == nil || a.db.Write() == nil {
+		writeAdminError(w, http.StatusInternalServerError, "database unavailable")
+		return
+	}
+	var body struct {
+		IDs []string `json:"ids"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeAdminError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	rows, err := queryRowsMap(a.db.Read(), "SELECT id FROM account_pools WHERE COALESCE(NULLIF(provider, ''), 'trae') = 'trae' ORDER BY sort_order ASC, created_at ASC")
+	if err != nil {
+		writeAdminError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	existing := make([]string, 0, len(rows))
+	for _, row := range rows {
+		existing = append(existing, asString(row["id"]))
+	}
+	ordered := adminapi.OrderIDs(existing, body.IDs)
+	now := time.Now().Unix()
+	tx, err := a.db.Write().BeginTx(r.Context(), nil)
+	if err != nil {
+		writeAdminError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	defer func() { _ = tx.Rollback() }()
+	for index, id := range ordered {
+		if _, err := tx.ExecContext(r.Context(), "UPDATE account_pools SET sort_order = ?, updated_at = ? WHERE id = ?", index, now, id); err != nil {
+			writeAdminError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		writeAdminError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	a.audit(userID, "pool_reorder", fmt.Sprintf("%d pools", len(ordered)))
+	adminapi.WriteJSON(w, http.StatusOK, map[string]any{"ok": true, "order": ordered})
+}
+
 func (a *Admin) handlePoolPatch(w http.ResponseWriter, r *http.Request, userID, poolID string) {
 	if a.db == nil || a.db.Read() == nil || a.db.Write() == nil {
 		writeAdminError(w, http.StatusInternalServerError, "database unavailable")
@@ -1598,10 +1681,18 @@ func (a *Admin) handlePoolPatch(w http.ResponseWriter, r *http.Request, userID, 
 		Note           *string `json:"note"`
 		CheckinEnabled *bool   `json:"checkin_enabled"`
 		Disabled       *bool   `json:"disabled"`
+		DisableMode    *string `json:"disable_mode"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		writeAdminError(w, http.StatusBadRequest, "invalid JSON body")
 		return
+	}
+	if body.DisableMode != nil {
+		mode := strings.TrimSpace(*body.DisableMode)
+		if mode != "" && mode != "checkin_only" && mode != "full" {
+			writeAdminError(w, http.StatusBadRequest, "disable_mode 只支持 checkin_only / full")
+			return
+		}
 	}
 	sets := []string{}
 	args := []any{}
@@ -1631,15 +1722,21 @@ func (a *Admin) handlePoolPatch(w http.ResponseWriter, r *http.Request, userID, 
 		args = append(args, v)
 	}
 	if body.Disabled != nil {
-		v := 0
 		if *body.Disabled {
-			v = 1
-		}
-		sets = append(sets, "disabled = ?")
-		args = append(args, v)
-		if !*body.Disabled {
+			mode := "checkin_only"
+			if body.DisableMode != nil && strings.TrimSpace(*body.DisableMode) == "full" {
+				mode = "full"
+			}
+			sets = append(sets, "disabled = ?", "disable_mode = ?")
+			args = append(args, 1, mode)
+		} else {
+			sets = append(sets, "disabled = ?", "disable_mode = ?")
+			args = append(args, 0, "")
 			egress.ResetPoolFailures("trae", poolID)
 		}
+	} else if body.DisableMode != nil && strings.TrimSpace(*body.DisableMode) != "" {
+		sets = append(sets, "disable_mode = ?")
+		args = append(args, strings.TrimSpace(*body.DisableMode))
 	}
 	if len(sets) > 0 {
 		sets = append(sets, "updated_at = ?")

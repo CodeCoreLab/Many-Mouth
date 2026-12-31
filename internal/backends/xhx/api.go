@@ -93,6 +93,11 @@ type apiClient struct {
 	rendererPlatform string
 	rendererVersion  string
 	rendererLanguage string
+
+	// 版本策略状态（见 version_policy.go）按客户端实例隔离，不放包级变量。
+	versionMu      sync.RWMutex
+	versionLatest  string // 空表示尚未成功拉取
+	versionLastTry time.Time
 }
 
 func newAPIClient(origin string, timeout time.Duration) *apiClient {
@@ -172,7 +177,7 @@ func (c *apiClient) effectiveClientVersion() string {
 	if v == "" || v != clientVersion {
 		return v
 	}
-	return currentClientVersion()
+	return c.currentClientVersion()
 }
 
 // rendererVersionWithV 返回补 v 前缀的版本号；版本未配置时返回空。
@@ -460,7 +465,7 @@ func (c *apiClient) runtimeHeartbeat(ctx context.Context, token, org string, dev
 		version = cleanHeaderValue(c.rendererVersion)
 	}
 	if version == "" {
-		version = currentClientVersion()
+		version = c.currentClientVersion()
 	}
 	req.Header.Set("X-Client-Version", version)
 	req.Header.Set("X-Client-Platform", platform)
@@ -612,7 +617,7 @@ func normalizeNation(raw string) string {
 
 // deviceHeaders 构建设备绑定/心跳等确实需要设备身份的接口头。
 // 官方登录/授权码交换/刷新不带这些头，因此不要用于登录与续期。
-func deviceHeaders(clientDeviceID string) map[string]string {
+func (c *apiClient) deviceHeaders(clientDeviceID string) map[string]string {
 	clientDeviceID = strings.TrimSpace(clientDeviceID)
 	if clientDeviceID == "" {
 		return nil
@@ -620,7 +625,7 @@ func deviceHeaders(clientDeviceID string) map[string]string {
 	return map[string]string{
 		"X-Client-Platform":  clientPlatform,
 		"X-Client-Device-ID": clientDeviceID,
-		"X-Client-Version":   currentClientVersion(),
+		"X-Client-Version":   c.currentClientVersion(),
 		"X-Request-Id":       newUUID(),
 	}
 }
@@ -864,14 +869,14 @@ func (c *apiClient) bindDevice(ctx context.Context, token string, dev *DevicePro
 		"client_device_id_source": "unknown",
 		"client_device_id":        dev.ClientDeviceID,
 		"client_platform":         clientPlatform,
-		"client_version":          currentClientVersion(),
+		"client_version":          c.currentClientVersion(),
 		"device_name":             firstNonEmptyString(dev.DeviceName, "Desktop"),
 		"os":                      clientOS,
 		"os_version":              osVersion,
 		"application":             "desktop",
 		"push_permission":         "unknown",
 	}
-	data, err := c.requestJSON(ctx, http.MethodPost, authPrefix+"/devices_current_bind", body, token, deviceHeaders(dev.ClientDeviceID), nil)
+	data, err := c.requestJSON(ctx, http.MethodPost, authPrefix+"/devices_current_bind", body, token, c.deviceHeaders(dev.ClientDeviceID), nil)
 	if err != nil {
 		return "", err
 	}
@@ -886,7 +891,7 @@ func (c *apiClient) heartbeat(ctx context.Context, token string, dev *DeviceProf
 	if dev == nil {
 		return nil
 	}
-	_, err := c.requestJSON(ctx, http.MethodPost, authPrefix+"/devices_current_heartbeat", nil, token, deviceHeaders(dev.ClientDeviceID), nil)
+	_, err := c.requestJSON(ctx, http.MethodPost, authPrefix+"/devices_current_heartbeat", nil, token, c.deviceHeaders(dev.ClientDeviceID), nil)
 	return err
 }
 

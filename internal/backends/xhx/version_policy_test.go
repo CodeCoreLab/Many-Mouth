@@ -8,13 +8,7 @@ import (
 	"time"
 )
 
-func resetVersionPolicyForTest() {
-	versionPolicyMu.Lock()
-	versionPolicyLatest = ""
-	versionPolicyLastTry = time.Time{}
-	versionPolicyMu.Unlock()
-}
-
+// 策略状态挂在 apiClient 实例上，每个用例用新客户端即天然隔离，无需重置包级全局。
 func policyServer(t *testing.T, body string, status int) *httptest.Server {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -32,11 +26,8 @@ func policyServer(t *testing.T, body string, status int) *httptest.Server {
 	return srv
 }
 
-// 策略拉取成功：全局版本号与各请求头构造器全部改成 latest_version，不再用写死常量。
+// 策略拉取成功：本客户端的版本号与各请求头构造器全部改成 latest_version，不再用写死常量。
 func TestVersionPolicyUpdatesClientVersion(t *testing.T) {
-	resetVersionPolicyForTest()
-	t.Cleanup(resetVersionPolicyForTest)
-
 	srv := policyServer(t, `{"code":0,"message":"success","data":{"platform":"windows","arch":"x64","channel":"stable","current_version":"1.3.7","normalized_current_version":"1.3.7","min_supported_version":"1.2.9","latest_version":"1.4.0","need_upgrade":true,"force_upgrade":false}}`, http.StatusOK)
 	c := newAPIClient(srv.URL, 5*time.Second)
 	pol, err := c.fetchVersionPolicy(context.Background())
@@ -46,10 +37,10 @@ func TestVersionPolicyUpdatesClientVersion(t *testing.T) {
 	if pol.LatestVersion != "1.4.0" || !pol.NeedUpgrade || pol.ForceUpgrade {
 		t.Fatalf("policy = %+v, want latest 1.4.0 need_upgrade force_upgrade=false", pol)
 	}
-	if got := currentClientVersion(); got != "1.4.0" {
+	if got := c.currentClientVersion(); got != "1.4.0" {
 		t.Fatalf("currentClientVersion = %q, want 1.4.0", got)
 	}
-	if got := currentClientVersionV(); got != "v1.4.0" {
+	if got := c.currentClientVersionV(); got != "v1.4.0" {
 		t.Fatalf("currentClientVersionV = %q, want v1.4.0", got)
 	}
 	if got := c.rendererHeaders("")["X-Client-Version"]; got != "1.4.0" {
@@ -58,7 +49,7 @@ func TestVersionPolicyUpdatesClientVersion(t *testing.T) {
 	if got := c.rendererVersionWithV(); got != "v1.4.0" {
 		t.Fatalf("rendererVersionWithV = %q, want v1.4.0", got)
 	}
-	if got := deviceHeaders("dev-1")["X-Client-Version"]; got != "1.4.0" {
+	if got := c.deviceHeaders("dev-1")["X-Client-Version"]; got != "1.4.0" {
 		t.Fatalf("deviceHeaders X-Client-Version = %q, want 1.4.0", got)
 	}
 	// 对话身份头（box-agent / chatHeaders）固定对齐插件实测的 1.3.0，不跟随版本策略；
@@ -78,14 +69,12 @@ func TestVersionPolicyInvalidKeepsFallback(t *testing.T) {
 	}
 	for name, body := range cases {
 		t.Run(name, func(t *testing.T) {
-			resetVersionPolicyForTest()
-			t.Cleanup(resetVersionPolicyForTest)
 			srv := policyServer(t, body, http.StatusOK)
 			c := newAPIClient(srv.URL, 5*time.Second)
 			if _, err := c.fetchVersionPolicy(context.Background()); err == nil {
 				t.Fatalf("fetchVersionPolicy err = nil, want validation error")
 			}
-			if got := currentClientVersion(); got != clientVersion {
+			if got := c.currentClientVersion(); got != clientVersion {
 				t.Fatalf("currentClientVersion = %q, want fallback %q", got, clientVersion)
 			}
 		})
@@ -94,27 +83,23 @@ func TestVersionPolicyInvalidKeepsFallback(t *testing.T) {
 
 // 已成功拿到新版本后，后续拉取失败不能把版本回退成常量，也不能改掉旧值。
 func TestVersionPolicyFailureKeepsLastSuccess(t *testing.T) {
-	resetVersionPolicyForTest()
-	t.Cleanup(resetVersionPolicyForTest)
-
 	ok := policyServer(t, `{"code":0,"data":{"platform":"windows","arch":"x64","channel":"stable","min_supported_version":"1.2.9","latest_version":"1.4.1","need_upgrade":true,"force_upgrade":false}}`, http.StatusOK)
-	if _, err := newAPIClient(ok.URL, 5*time.Second).fetchVersionPolicy(context.Background()); err != nil {
+	c := newAPIClient(ok.URL, 5*time.Second)
+	if _, err := c.fetchVersionPolicy(context.Background()); err != nil {
 		t.Fatalf("seed fetch err = %v", err)
 	}
 	bad := policyServer(t, `{"code":500,"message":"boom"}`, http.StatusInternalServerError)
-	if _, err := newAPIClient(bad.URL, 5*time.Second).fetchVersionPolicy(context.Background()); err == nil {
+	c.origin = bad.URL
+	if _, err := c.fetchVersionPolicy(context.Background()); err == nil {
 		t.Fatalf("fetchVersionPolicy err = nil, want upstream error")
 	}
-	if got := currentClientVersion(); got != "1.4.1" {
+	if got := c.currentClientVersion(); got != "1.4.1" {
 		t.Fatalf("currentClientVersion = %q, want kept 1.4.1", got)
 	}
 }
 
 // 后台策略只影响默认值；配置里显式定制的版本号必须优先。
 func TestExplicitRendererVersionOverridesPolicy(t *testing.T) {
-	resetVersionPolicyForTest()
-	t.Cleanup(resetVersionPolicyForTest)
-
 	srv := policyServer(t, `{"code":0,"data":{"platform":"windows","arch":"x64","channel":"stable","min_supported_version":"1.2.9","latest_version":"1.4.0","need_upgrade":true,"force_upgrade":false}}`, http.StatusOK)
 	c := newAPIClient(srv.URL, 5*time.Second)
 	if _, err := c.fetchVersionPolicy(context.Background()); err != nil {
@@ -131,13 +116,10 @@ func TestExplicitRendererVersionOverridesPolicy(t *testing.T) {
 
 // 非官方域名（本地上游/测试）不触发后台版本策略请求。
 func TestRefreshVersionPolicySkipsNonOfficialOrigin(t *testing.T) {
-	resetVersionPolicyForTest()
-	t.Cleanup(resetVersionPolicyForTest)
-
 	srv := policyServer(t, `{"code":0,"data":{}}`, http.StatusOK)
 	p := &Provider{api: newAPIClient(srv.URL, 5*time.Second)}
 	p.refreshVersionPolicyIfDue(context.Background())
-	if got := currentClientVersion(); got != clientVersion {
+	if got := p.api.currentClientVersion(); got != clientVersion {
 		t.Fatalf("currentClientVersion = %q, want untouched fallback %q", got, clientVersion)
 	}
 }

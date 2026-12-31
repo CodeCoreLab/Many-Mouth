@@ -296,7 +296,8 @@ func (p *Provider) handleAdminAccountOrder(w http.ResponseWriter, r *http.Reques
 }
 
 // xhxDeviceView 把后端虚拟设备档案映射为账号详情抽屉使用的字段。
-func xhxDeviceView(acc *Account, dev *DeviceProfile) map[string]any {
+// appVersion 取自当前 apiClient 的版本策略（未取到时为编译期常量）。
+func xhxDeviceView(acc *Account, dev *DeviceProfile, appVersion string) map[string]any {
 	out := map[string]any{"device_id": acc.DeviceID, "client_device_id": acc.ClientDeviceID}
 	if dev == nil {
 		return out
@@ -333,7 +334,7 @@ func xhxDeviceView(acc *Account, dev *DeviceProfile) map[string]any {
 	}
 	out["language"] = strValue(machine["locale"])
 	out["machine_id"] = strValue(machine["machine_guid"])
-	out["app_version"] = currentClientVersion()
+	out["app_version"] = appVersion
 	return out
 }
 
@@ -392,7 +393,7 @@ func (p *Provider) handleAdminAccountAction(w http.ResponseWriter, r *http.Reque
 				}
 			}
 			dev, _ := p.store.ensureDevice(r.Context(), accountID)
-			device := xhxDeviceView(acc, dev)
+			device := xhxDeviceView(acc, dev, p.api.currentClientVersion())
 			adminapi.WriteJSON(w, http.StatusOK, map[string]any{"ok": true, "account": compat, "device": device})
 		case http.MethodPatch:
 			var body struct {

@@ -44,6 +44,8 @@ func (p *Provider) AdminHandler(deps adminapi.Deps) http.Handler {
 			p.handleAdminImportJSON(w, r)
 		case path == "/pools":
 			p.handleAdminPools(w, r)
+		case path == "/pools/order":
+			p.handleAdminPoolOrder(w, r)
 		case strings.HasPrefix(path, "/pools/"):
 			p.handleAdminPoolItem(w, r, strings.TrimPrefix(path, "/pools/"))
 		case path == "/credits":
@@ -404,6 +406,19 @@ func (p *Provider) handleAdminAccountAction(w http.ResponseWriter, r *http.Reque
 			}
 			if err := decodeAdminJSON(r, &body); err != nil || (body.Disabled == nil && body.ModelRequestsEnabled == nil && body.PoolID == nil && body.Note == nil) {
 				writeAdminError(w, http.StatusBadRequest, "只支持修改 disabled / model_requests_enabled / pool_id / note")
+				return
+			}
+			targetPool := ""
+			if acc, _ := p.store.getAccount(r.Context(), accountID); acc != nil {
+				targetPool = acc.PoolID
+			}
+			if body.PoolID != nil {
+				targetPool = strings.TrimSpace(*body.PoolID)
+			}
+			// 由号池管理停用的账号（所在号池已停用）不支持单个启用，要先移出该号池。
+			enabling := (body.Disabled != nil && !*body.Disabled) || (body.ModelRequestsEnabled != nil && *body.ModelRequestsEnabled)
+			if enabling && p.xhxPoolDisabled(r.Context(), targetPool) {
+				writeAdminError(w, http.StatusConflict, adminapi.PoolDisabledEnableMessage)
 				return
 			}
 			if body.PoolID != nil {

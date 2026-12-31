@@ -292,6 +292,12 @@ func (p *Provider) handleAccountPatch(w http.ResponseWriter, r *http.Request, ac
 		adminapi.WriteError(w, http.StatusNotFound, "account not found")
 		return
 	}
+	// 由号池管理停用的账号（所在号池已停用）不支持单个启用，要先移出该号池。
+	enabling := (body.Disabled != nil && !*body.Disabled) || (body.ModelRequestsEnabled != nil && *body.ModelRequestsEnabled)
+	if enabling && p.buddyPoolDisabled(r.Context(), rec.PoolID) {
+		adminapi.WriteError(w, http.StatusConflict, adminapi.PoolDisabledEnableMessage)
+		return
+	}
 	if body.Note != nil {
 		if err := p.accounts.SetNote(r.Context(), accountID, *body.Note); err != nil {
 			adminapi.WriteError(w, http.StatusInternalServerError, err.Error())

@@ -21,6 +21,10 @@ type BillingInject func(requestID string, cachedTokens int, credits float64, est
 // BillingEstimate 上游无增量时估算：账号、本轮 prompt、模型 → (缓存 token, 积分)。
 type BillingEstimate func(accountID string, promptTokens int, model string, completionTokens, cachedTokens int) (int, float64)
 
+// BillingCachedInfer 在账单没上报缓存命中时，用待结算轮次的 token 与积分增量反推缓存 token；
+// prompts/completions 与返回切片一一对应，返回 false 表示不反推。
+type BillingCachedInfer func(accountID, model string, prompts, completions []int, credits float64) ([]int, bool)
+
 // BillingRound 是一轮请求的计费信息。
 type BillingRound struct {
 	RequestID        string
@@ -73,6 +77,7 @@ type NativeBillingTracker struct {
 	fetch            BillingFetch
 	inject           BillingInject
 	estimate         BillingEstimate
+	infer            BillingCachedInfer
 	pollInterval     time.Duration
 	settleGrace      time.Duration
 	pollTimeout      time.Duration
@@ -119,6 +124,16 @@ func (t *NativeBillingTracker) SetIntervals(pollInterval, pollTimeout time.Durat
 	if pollTimeout > 0 {
 		t.pollTimeout = pollTimeout
 	}
+	t.mu.Unlock()
+}
+
+// SetCachedInfer 设置账单未报缓存命中时的反推函数。
+func (t *NativeBillingTracker) SetCachedInfer(fn BillingCachedInfer) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	t.infer = fn
 	t.mu.Unlock()
 }
 
@@ -485,6 +500,19 @@ func (t *NativeBillingTracker) settleLocked(st *billingState, totals map[string]
 	if deltaInput > 0 {
 		ratio = math.Min(1.0, deltaCached/deltaInput)
 	}
+	// 账单没上报缓存命中（deltaCached=0）时，用同一批轮次的 token 与积分增量反推缓存 token。
+	var inferred []int
+	if deltaCached <= 0 && t.infer != nil {
+		prompts := make([]int, len(rounds))
+		completions := make([]int, len(rounds))
+		for i, r := range rounds {
+			prompts[i] = r.PromptTokens
+			completions[i] = r.CompletionTokens
+		}
+		if vals, ok := t.infer(st.accountID, st.model, prompts, completions, deltaCredits); ok && len(vals) == len(rounds) {
+			inferred = vals
+		}
+	}
 	weightTotal := 0.0
 	weights := make([]float64, len(rounds))
 	for i, r := range rounds {
@@ -506,6 +534,12 @@ func (t *NativeBillingTracker) settleLocked(st *billingState, totals map[string]
 			base = r.PromptTokens
 		}
 		cached := int(math.Round(float64(base) * ratio))
+		if inferred != nil {
+			cached = inferred[i]
+		}
+		if cached < 0 {
+			cached = 0
+		}
 		if cached > base {
 			cached = base
 		}

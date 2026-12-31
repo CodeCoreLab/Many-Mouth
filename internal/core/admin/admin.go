@@ -727,6 +727,14 @@ func (a *Admin) dispatch(w http.ResponseWriter, r *http.Request, path, userID st
 		}
 	case "pools":
 		if len(parts) == 2 {
+			if parts[1] == "order" {
+				if method == http.MethodPost {
+					a.handlePoolOrder(w, r, userID)
+				} else {
+					writeAdminError(w, http.StatusMethodNotAllowed, "method not allowed")
+				}
+				return
+			}
 			switch method {
 			case http.MethodPatch:
 				a.handlePoolPatch(w, r, userID, parts[1])

@@ -1053,9 +1053,6 @@ func traeCheckinSkipMessage(rec *account.AccountRecord) (string, bool) {
 }
 
 func traeCheckinLabel(rec *account.AccountRecord) string {
-	if rec.Label != "" {
-		return rec.Label
-	}
 	if rec.Username != "" {
 		return rec.Username
 	}

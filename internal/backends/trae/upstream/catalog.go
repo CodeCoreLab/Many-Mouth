@@ -5,6 +5,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -29,6 +31,38 @@ func addTraeSDKBaseHeaders(h map[string]string) {
 	h["x-lscbd-aid"] = "787976"
 	h["x-lscbd-platform"] = "windows"
 	h["x-neptune"] = config.TraeNeptuneValue
+	h["x-helios"] = traeRiskHelios()
+	h["x-medusa"] = traeRiskMedusa(time.Now())
+}
+
+// traeRiskHelios 生成与官方同形态的 x-helios 占位值：2 字节随机前缀 + 0000 + 32 字节随机哈希段（36 字节，标准 base64）。
+// 官方值由 sscronet(TTNet) 调 metasecml.dll(MetaSecSDK) 的 MSHttpReqSignModule 签名生成，纯 Go 无法复现；
+// 上游目前只校验 x-helios / x-medusa 存在（缺任一返回 403 4011 access_rejected [U002]），不验签。
+func traeRiskHelios() string {
+	buf := make([]byte, 36)
+	_, _ = rand.Read(buf[:2])
+	_, _ = rand.Read(buf[4:])
+	return base64.StdEncoding.EncodeToString(buf)
+}
+
+// traeRiskMedusa 生成与官方同形态的 x-medusa 占位值：4 字节小端 Unix 秒 + 随机体 + 尾部 feff0000 / ffff0000，
+// 总长 588 或 596 字节（抓包约 39% / 61%）。
+func traeRiskMedusa(now time.Time) string {
+	size := 588
+	var pick [1]byte
+	_, _ = rand.Read(pick[:])
+	if pick[0]%100 >= 39 {
+		size = 596
+	}
+	buf := make([]byte, size)
+	_, _ = rand.Read(buf[4 : size-4])
+	binary.LittleEndian.PutUint32(buf[:4], uint32(now.Unix()))
+	tail := [4]byte{0xfe, 0xff, 0x00, 0x00}
+	if pick[0]%2 == 1 {
+		tail = [4]byte{0xff, 0xff, 0x00, 0x00}
+	}
+	copy(buf[size-4:], tail[:])
+	return base64.StdEncoding.EncodeToString(buf)
 }
 
 func IDEHeaders(ep Endpoints, token, userID string, device account.DeviceProfile, function, requestID, channel string) map[string]string {

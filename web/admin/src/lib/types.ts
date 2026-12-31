@@ -78,6 +78,8 @@ export type AccountPool = {
   checkin_enabled: boolean;
   /** 是否已停用：停用后池内账号不参与选号，出口连续报错会自动停用 */
   disabled?: boolean;
+  /** 停用方式：checkin_only=仅签到停用（签到照常），full=完整停用（签到也停）；启用时为空串 */
+  disable_mode?: "checkin_only" | "full" | "";
   /** 账号池所属的后端 */
   provider?: string;
 };

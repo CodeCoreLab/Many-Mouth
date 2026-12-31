@@ -238,6 +238,25 @@ func (m *AccountMaintenance) active(ctx context.Context) []account.AccountRecord
 	return out
 }
 
+// CreditExhausted 判断账号是否为积分用尽停用（disabled 且带冷却到期时间）。
+// 面板显示为「用尽·仅签到」：停用模型请求，但仍照常签到、刷新积分。
+func CreditExhausted(rec account.AccountRecord) bool {
+	return rec.Status == account.StatusDisabled && rec.CooldownUntil > 0
+}
+
+// creditTargets 返回积分刷新任务的账号：active 账号加上积分用尽停用账号，
+// 让「用尽·仅签到」账号在签到后也能刷新余额并在超过阈值时自动恢复。
+func (m *AccountMaintenance) creditTargets(ctx context.Context) []account.AccountRecord {
+	records, _ := m.Accounts.List(ctx)
+	out := make([]account.AccountRecord, 0, len(records))
+	for _, rec := range records {
+		if rec.Status == account.StatusActive || CreditExhausted(rec) {
+			out = append(out, rec)
+		}
+	}
+	return out
+}
+
 func (m *AccountMaintenance) loadState(ctx context.Context) MaintState {
 	state := MaintState{Done: map[string][]string{}, Last: map[string]any{}, TokenPlan: map[string]int64{}}
 	if raw := m.setting(ctx, MaintenanceStateKey); raw != "" {
@@ -448,6 +467,9 @@ func (m *AccountMaintenance) Run(ctx context.Context, job, trigger string, only 
 	}()
 	started := time.Now().Unix()
 	records := m.active(ctx)
+	if slices.Contains(actions, "credits") {
+		records = m.creditTargets(ctx)
+	}
 	if only != nil {
 		filtered := records[:0]
 		for _, rec := range records {
@@ -535,10 +557,7 @@ func worseStatus(left, right string) string {
 }
 
 func (m *AccountMaintenance) item(rec account.AccountRecord, status, detail string) map[string]any {
-	label := rec.Label
-	if label == "" {
-		label = rec.Username
-	}
+	label := rec.Username
 	if label == "" {
 		label = rec.ID
 	}

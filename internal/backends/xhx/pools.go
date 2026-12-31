@@ -60,11 +60,19 @@ func (p *Provider) xhxPoolView(row map[string]any, settings checkinSettings) map
 	if p.db != nil && p.db.Read() != nil {
 		_ = p.db.Read().QueryRow("SELECT COUNT(*) FROM xhx_accounts WHERE pool_id = ?", id).Scan(&n)
 	}
+	disabled := asInt64Value(row["disabled"]) != 0
+	disableMode := ""
+	if disabled {
+		disableMode = "checkin_only"
+		if asStringValue(row["disable_mode"]) == "full" {
+			disableMode = "full"
+		}
+	}
 	return map[string]any{
 		"id": id, "name": asStringValue(row["name"]), "note": asStringValue(row["note"]),
 		"sort_order": row["sort_order"], "created_at": row["created_at"], "updated_at": row["updated_at"],
 		"checkin_enabled": checkin, "account_count": n, "key_count": p.xhxPoolKeyCount(id), "provider": "xhx",
-		"disabled": asInt64Value(row["disabled"]) != 0,
+		"disabled": disabled, "disable_mode": disableMode,
 	}
 }
 
@@ -137,6 +145,85 @@ func (p *Provider) handleAdminPools(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// xhxFullDisabledPools 返回完整停用的账号池（停用模型请求且不参与签到）。
+func (p *Provider) xhxFullDisabledPools(ctx context.Context) map[string]bool {
+	out := map[string]bool{}
+	if p.db == nil || p.db.Read() == nil {
+		return out
+	}
+	rows, err := p.db.Read().QueryContext(ctx, "SELECT id FROM account_pools WHERE COALESCE(NULLIF(provider, ''), 'trae') = 'xhx' AND disabled = 1 AND disable_mode = 'full'")
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		if rows.Scan(&id) == nil && id != "" {
+			out[id] = true
+		}
+	}
+	return out
+}
+
+// xhxPoolDisabled 判断账号池是否已停用。
+func (p *Provider) xhxPoolDisabled(ctx context.Context, poolID string) bool {
+	if poolID == "" || p.db == nil || p.db.Read() == nil {
+		return false
+	}
+	rows, err := queryAdminRows(p.db.Read(), "SELECT disabled FROM account_pools WHERE id = ? AND COALESCE(NULLIF(provider, ''), 'trae') = 'xhx'", poolID)
+	if err != nil || len(rows) == 0 {
+		return false
+	}
+	return asInt64Value(rows[0]["disabled"]) != 0
+}
+
+// handleAdminPoolOrder 保存 Xhx 账号池的展示顺序。
+func (p *Provider) handleAdminPoolOrder(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeAdminError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if p.db == nil || p.db.Read() == nil || p.db.Write() == nil {
+		writeAdminError(w, http.StatusInternalServerError, "database unavailable")
+		return
+	}
+	var body struct {
+		IDs []string `json:"ids"`
+	}
+	if err := decodeAdminJSON(r, &body); err != nil {
+		writeAdminError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	rows, err := queryAdminRows(p.db.Read(), "SELECT id FROM account_pools WHERE COALESCE(NULLIF(provider, ''), 'trae') = 'xhx' ORDER BY sort_order ASC, created_at ASC")
+	if err != nil {
+		writeAdminError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	existing := make([]string, 0, len(rows))
+	for _, row := range rows {
+		existing = append(existing, asStringValue(row["id"]))
+	}
+	ordered := adminapi.OrderIDs(existing, body.IDs)
+	now := time.Now().Unix()
+	tx, err := p.db.Write().BeginTx(r.Context(), nil)
+	if err != nil {
+		writeAdminError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	defer func() { _ = tx.Rollback() }()
+	for index, id := range ordered {
+		if _, err := tx.ExecContext(r.Context(), "UPDATE account_pools SET sort_order = ?, updated_at = ? WHERE id = ? AND COALESCE(NULLIF(provider, ''), 'trae') = 'xhx'", index, now, id); err != nil {
+			writeAdminError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		writeAdminError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	adminapi.WriteJSON(w, http.StatusOK, map[string]any{"ok": true, "order": ordered})
+}
+
 func (p *Provider) handleAdminPoolItem(w http.ResponseWriter, r *http.Request, poolID string) {
 	poolID = strings.TrimSpace(poolID)
 	if poolID == "" || p.db == nil || p.db.Read() == nil || p.db.Write() == nil {
@@ -156,10 +243,18 @@ func (p *Provider) handleAdminPoolItem(w http.ResponseWriter, r *http.Request, p
 			Note           *string `json:"note"`
 			CheckinEnabled *bool   `json:"checkin_enabled"`
 			Disabled       *bool   `json:"disabled"`
+			DisableMode    *string `json:"disable_mode"`
 		}
 		if err := decodeAdminJSON(r, &body); err != nil {
 			writeAdminError(w, http.StatusBadRequest, "invalid JSON body")
 			return
+		}
+		if body.DisableMode != nil {
+			mode := strings.TrimSpace(*body.DisableMode)
+			if mode != "" && mode != "checkin_only" && mode != "full" {
+				writeAdminError(w, http.StatusBadRequest, "disable_mode 只支持 checkin_only / full")
+				return
+			}
 		}
 		sets := []string{}
 		args := []any{}
@@ -177,15 +272,21 @@ func (p *Provider) handleAdminPoolItem(w http.ResponseWriter, r *http.Request, p
 			args = append(args, truncateString(strings.TrimSpace(*body.Note), 200))
 		}
 		if body.Disabled != nil {
-			v := 0
 			if *body.Disabled {
-				v = 1
-			}
-			sets = append(sets, "disabled = ?")
-			args = append(args, v)
-			if !*body.Disabled {
+				mode := "checkin_only"
+				if body.DisableMode != nil && strings.TrimSpace(*body.DisableMode) == "full" {
+					mode = "full"
+				}
+				sets = append(sets, "disabled = ?", "disable_mode = ?")
+				args = append(args, 1, mode)
+			} else {
+				sets = append(sets, "disabled = ?", "disable_mode = ?")
+				args = append(args, 0, "")
 				egress.ResetPoolFailures("xhx", poolID)
 			}
+		} else if body.DisableMode != nil && strings.TrimSpace(*body.DisableMode) != "" {
+			sets = append(sets, "disable_mode = ?")
+			args = append(args, strings.TrimSpace(*body.DisableMode))
 		}
 		if len(sets) > 0 {
 			sets = append(sets, "updated_at = ?")

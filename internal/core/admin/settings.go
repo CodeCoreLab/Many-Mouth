@@ -38,7 +38,8 @@ var persistedSettingKeys = []string{
 	"model_gateway", "auth_host",
 	"checkin_auto", "checkin_auto_time", "checkin_ungrouped", "account_stagger_seconds",
 	"account_jitter_seconds", "schedule_jitter_minutes", "token_refresh_margin_hours", "keepalive_time",
-	"credit_refresh_times", "catalog_refresh_time", "ide_version", "ide_version_code",
+	"credit_refresh_times", "catalog_refresh_time", "cached_infer_precision", "cached_infer_min_credits",
+	"ide_version", "ide_version_code",
 	"account_rotation_idle_seconds", "conversation_affinity_ttl", "native_history_ttl",
 	"stream_heartbeat", "stream_heartbeat_failover", "stream_smooth", "native_available_tools",
 	"login_app_version", "native_app_version", "completion_version_code", "native_master_key",
@@ -64,7 +65,8 @@ var settingsAllowed = map[string]bool{
 	"checkin_auto": true, "checkin_auto_time": true, "checkin_ungrouped": true,
 	"account_stagger_seconds": true, "account_jitter_seconds": true, "schedule_jitter_minutes": true,
 	"token_refresh_margin_hours": true, "keepalive_time": true, "credit_refresh_times": true,
-	"catalog_refresh_time": true, "ide_version": true, "ide_version_code": true,
+	"catalog_refresh_time": true, "cached_infer_precision": true, "cached_infer_min_credits": true,
+	"ide_version": true, "ide_version_code": true,
 	"account_rotation_idle_seconds": true, "conversation_affinity_ttl": true, "native_history_ttl": true,
 	"stream_heartbeat": true, "stream_heartbeat_failover": true, "stream_smooth": true,
 	"login_app_version": true, "native_app_version": true, "completion_version_code": true,
@@ -85,6 +87,7 @@ var settingsIntKeys = map[string]bool{
 
 var settingsFloatKeys = map[string]bool{
 	"min_account_credits": true, "session_credit_share": true, "native_interval": true,
+	"cached_infer_min_credits": true,
 }
 
 var settingsPersistKeys = map[string]bool{
@@ -107,6 +110,8 @@ var settingsPersistKeys = map[string]bool{
 	"schedule_jitter_minutes":    true,
 	"token_refresh_margin_hours": true, "keepalive_time": true, "credit_refresh_times": true,
 	"catalog_refresh_time":          true,
+	"cached_infer_precision":        true,
+	"cached_infer_min_credits":      true,
 	"account_rotation_idle_seconds": true, "conversation_affinity_ttl": true, "native_history_ttl": true,
 	"stream_heartbeat": true, "stream_heartbeat_failover": true, "stream_smooth": true,
 	"login_app_version": true, "native_app_version": true, "completion_version_code": true,
@@ -154,6 +159,7 @@ var settingsRangeRules = map[string]settingRangeRule{
 	"account_jitter_seconds":          {0, 3600, "随机抖动上限", "秒"},
 	"schedule_jitter_minutes":         {0, 180, "定时抖动", "分钟"},
 	"token_refresh_margin_hours":      {1, 336, "令牌刷新提前量", "小时"},
+	"cached_infer_min_credits":        {0, 0, "最低反推积分", "积分"},
 }
 
 func formatRangeNumber(v float64) string {
@@ -225,7 +231,9 @@ func (a *Admin) settingsPayload() map[string]any {
 		"schedule_jitter_minutes":    cfg.ScheduleJitterMinutes,
 		"token_refresh_margin_hours": cfg.TokenRefreshMarginHours, "keepalive_time": cfg.KeepaliveTime,
 		"credit_refresh_times": cfg.CreditRefreshTimes, "catalog_refresh_time": cfg.CatalogRefreshTime,
-		"version": a.version(),
+		"cached_infer_precision":   cfg.CachedInferPrecision,
+		"cached_infer_min_credits": cfg.CachedInferMinCredits,
+		"version":                  a.version(),
 	}
 }
 
@@ -308,7 +316,9 @@ func (a *Admin) settingsResponse(r *http.Request) map[string]any {
 		"schedule_jitter_minutes":    cfg.ScheduleJitterMinutes,
 		"token_refresh_margin_hours": cfg.TokenRefreshMarginHours, "keepalive_time": cfg.KeepaliveTime,
 		"credit_refresh_times": cfg.CreditRefreshTimes, "catalog_refresh_time": cfg.CatalogRefreshTime,
-		"host": cfg.Host, "port": cfg.Port, "workers": cfg.Workers, "session_ttl": cfg.SessionTTL,
+		"cached_infer_precision":   cfg.CachedInferPrecision,
+		"cached_infer_min_credits": cfg.CachedInferMinCredits,
+		"host":                     cfg.Host, "port": cfg.Port, "workers": cfg.Workers, "session_ttl": cfg.SessionTTL,
 		"import_code_ttl": cfg.ImportCodeTTL, "stream_heartbeat": cfg.StreamHeartbeat,
 		"stream_heartbeat_failover":     cfg.StreamHeartbeatFailover,
 		"stream_smooth":                 cfg.StreamSmooth,
@@ -428,6 +438,16 @@ func (a *Admin) patchSettings(w http.ResponseWriter, r *http.Request, userID str
 				return
 			}
 			values[key] = strings.Join(slots, ",")
+		case "cached_infer_precision":
+			mode := strings.ToLower(strings.TrimSpace(asString(value)))
+			if mode == "" {
+				mode = "high"
+			}
+			if mode != "off" && mode != "standard" && mode != "high" {
+				writeAdminError(w, http.StatusBadRequest, "反推精度只能是 off / standard / high")
+				return
+			}
+			values[key] = mode
 		}
 	}
 	keys := make([]string, 0, len(values))
@@ -873,6 +893,23 @@ func (a *Admin) applySettingValue(key string, value any, sideEffects bool) (any,
 		}
 		cfg.CatalogRefreshTime = text
 		return text, nil
+	case "cached_infer_precision":
+		mode := strings.ToLower(strings.TrimSpace(asString(value)))
+		if mode == "" {
+			mode = "high"
+		}
+		if mode != "off" && mode != "standard" && mode != "high" {
+			return value, errors.New("反推精度只能是 off / standard / high")
+		}
+		cfg.CachedInferPrecision = mode
+		return mode, nil
+	case "cached_infer_min_credits":
+		n, err := floatOf()
+		if err != nil {
+			return value, err
+		}
+		cfg.CachedInferMinCredits = clampFloat(n, 0, -1)
+		return cfg.CachedInferMinCredits, nil
 	case "ide_version":
 		text := strings.TrimSpace(asString(value))
 		if text != "" && !versionRe.MatchString(text) {

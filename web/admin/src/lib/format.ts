@@ -90,11 +90,11 @@ export function formatClock(epoch: number): string {
   return `${date.getMonth() + 1}/${date.getDate()} ${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
 }
 
-/** 账号显示名兜底：用户名 → 标签 → ID。 */
+/** 账号显示名兜底：用户名 → ID。 */
 export function accountDisplayName(
-  account: Pick<Account, "username" | "label" | "id">,
+  account: Pick<Account, "username" | "id">,
 ): string {
-  return account.username || account.label || account.id;
+  return account.username || account.id;
 }
 
 export function daysUntil(seconds: unknown): number | null {

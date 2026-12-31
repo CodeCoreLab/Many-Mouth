@@ -926,7 +926,7 @@ func (a *Admin) allCredits(ctx context.Context, refresh bool, poolID, accountID 
 	items := make([]map[string]any, 0)
 	for _, rec := range records {
 		usedToday, hasUsage := todayCredits[rec.ID]
-		if rec.Status != account.StatusActive && (!hasUsage || usedToday <= 0) {
+		if rec.Status != account.StatusActive && !maintenance.CreditExhausted(rec) && (!hasUsage || usedToday <= 0) {
 			continue
 		}
 		cached := p.AccountCredits(ctx, rec.ID)
@@ -1289,7 +1289,7 @@ func (a *Admin) handleCheckinAuto(w http.ResponseWriter, r *http.Request) {
 	if a.trae != nil {
 		if records, err := a.trae.ListAccounts(r.Context()); err == nil {
 			for _, rec := range records {
-				if rec.Status != account.StatusActive {
+				if !maintenance.AutoCheckinEligible(rec.Status, rec.CooldownUntil) {
 					continue
 				}
 				allowed := cfg.CheckinUngrouped

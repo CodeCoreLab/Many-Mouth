@@ -48,10 +48,7 @@ var NativeExtraHeaders = map[string]string{
 	"x-user-region": "CN", "x-lgw-req-sdk-type": "3", "x-lscbd-aid": "787976",
 	"x-lscbd-platform": "windows", "x-ss-dp": "787976", "x-ahanet-timeout": "86400",
 	"x-bridge-transport": "http",
-	// 2026-12-26 起 Trae CN 网关对 create_agent_task 校验 SDK 头：缺 X-Helios 或 X-Medusa 任一
-	// 即返回 403 {"code":4011,"message":"access_rejected [U002]"}，任意值即可通过
-	//（参考 magpie-community/plugins#2998 实测）。
-	"x-helios": "1:abc:def", "x-medusa": "mabc",
+	// x-helios / x-medusa 由 addTraeSDKBaseHeaders 按官方形态每次随机生成（占位；上游只校验存在不验签）。
 }
 
 var NativeExtraConfig = map[string]any{

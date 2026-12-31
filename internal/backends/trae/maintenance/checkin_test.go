@@ -28,8 +28,8 @@ func TestAutoCheckinEligible(t *testing.T) {
 		{"invalid", account.StatusInvalid, 0, false},
 		{"unknown status", "paused", future, false},
 	} {
-		if got := autoCheckinEligible(tc.status, tc.cooldownUntil); got != tc.want {
-			t.Errorf("autoCheckinEligible(%q, %d) = %v, want %v", tc.status, tc.cooldownUntil, got, tc.want)
+		if got := AutoCheckinEligible(tc.status, tc.cooldownUntil); got != tc.want {
+			t.Errorf("AutoCheckinEligible(%q, %d) = %v, want %v", tc.status, tc.cooldownUntil, got, tc.want)
 		}
 	}
 }

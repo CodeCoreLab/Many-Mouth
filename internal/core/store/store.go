@@ -793,6 +793,7 @@ var poolColumns = []columnDef{
 	{"checkin_enabled", "INTEGER NOT NULL DEFAULT 1"},
 	{"provider", "TEXT NOT NULL DEFAULT 'trae'"},
 	{"disabled", "INTEGER NOT NULL DEFAULT 0"},
+	{"disable_mode", "TEXT NOT NULL DEFAULT ''"},
 }
 
 var apiKeyColumns = []columnDef{

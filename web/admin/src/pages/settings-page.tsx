@@ -314,6 +314,12 @@ type BuddySettingsData = {
   native?: Record<string, unknown>;
 };
 
+const CACHED_INFER_PRECISION_OPTIONS = [
+  { value: "high", label: "高精度（5 位小数积分）" },
+  { value: "standard", label: "标准（2 位小数积分）" },
+  { value: "off", label: "关闭" },
+];
+
 const BUDDY_PLATFORM_OPTIONS = [
   { value: "workbuddy", label: "WorkBuddy" },
   { value: "codebuddy", label: "CodeBuddy" },
@@ -1434,6 +1440,26 @@ const TraeSettingsPanel = memo(function TraeSettingsPanel({ tab, onSavingChange 
                 hint="每天此时轮换一个账号拉取目录；留空关闭"
                 value={values.catalog_refresh_time}
                 onChange={field("catalog_refresh_time")}
+              />
+            </div>
+          </SectionCard>
+          <SectionCard
+            title="缓存命中反推"
+            description="上游账单不报缓存命中时，用模型倍率与真实积分反推缓存 token；精度越高越准"
+          >
+            <div className="grid gap-3 md:grid-cols-2">
+              <SelectField
+                label="反推精度"
+                hint="高精度用 credits_by_source 的 5 位小数积分；标准用 2 位小数账单积分；关闭则不反推"
+                value={String(values.cached_infer_precision ?? "high")}
+                onValueChange={field("cached_infer_precision")}
+                options={CACHED_INFER_PRECISION_OPTIONS}
+              />
+              <NumberField
+                label="最低反推积分"
+                hint="本次结算积分低于此值时不反推，避免舍入误差放大；0 表示不限制"
+                value={values.cached_infer_min_credits}
+                onChange={field("cached_infer_min_credits")}
               />
             </div>
           </SectionCard>

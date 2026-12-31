@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -499,6 +500,7 @@ func SessionUsage(ctx context.Context, client *http.Client, opts ActivityOptions
 		"session_id":         stringField(group, "session_id"),
 		"model_name":         stringField(group, "model_name"),
 		"credits":            round4(numberOrZero(group["credits_float"])),
+		"credits_exact":      exactSessionCredits(group),
 		"input_tokens":       intOrZero(extra["input_token"]),
 		"output_tokens":      intOrZero(extra["output_token"]),
 		"cached_tokens":      intOrZero(extra["cache_read_token"]),
@@ -713,6 +715,50 @@ func GetModeInfo(ctx context.Context, client *http.Client, opts ActivityOptions,
 	body := modeInfoBody(params)
 	return activityPostHosts(ctx, client, usageHosts(opts.UsageAPIHost), ModeInfoPath,
 		modeInfoHeaders(opts, token, device), body)
+}
+
+// exactSessionCredits 从 usage_group_details[].credits_by_source 取 5 位小数的精确积分；
+// 上游 credits_float 只保留 2 位，反推缓存命中时舍入误差会被放大。
+func exactSessionCredits(group map[string]any) float64 {
+	details, ok := group["usage_group_details"].([]any)
+	if !ok {
+		return 0
+	}
+	total, found := 0.0, false
+	for _, raw := range details {
+		item, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		bySource, ok := item["credits_by_source"].(map[string]any)
+		if !ok {
+			continue
+		}
+		for _, v := range bySource {
+			var f float64
+			switch n := v.(type) {
+			case string:
+				parsed, err := strconv.ParseFloat(strings.TrimSpace(n), 64)
+				if err != nil {
+					continue
+				}
+				f = parsed
+			default:
+				var ok bool
+				if f, ok = toFloat(n); !ok {
+					continue
+				}
+			}
+			if f > 0 {
+				total += f
+				found = true
+			}
+		}
+	}
+	if !found {
+		return 0
+	}
+	return float64(int64(total*1e5+0.5)) / 1e5
 }
 
 func numberOrZero(v any) float64 {

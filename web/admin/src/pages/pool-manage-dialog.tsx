@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { Layers, Pencil, Plus, Trash2 } from "lucide-react";
+import { ArrowDown, ArrowUp, Layers, Pencil, Plus, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import { apiDelete, apiPatch, apiPost, errorMessage } from "../lib/api";
 import { cn } from "../lib/cn";
@@ -53,6 +53,7 @@ type PoolRow = {
   total: number;
   stats: PoolStats | undefined;
   disabled: boolean;
+  disableMode: "checkin_only" | "full";
   pseudo: boolean;
   pool: AccountPool | null;
 };
@@ -100,6 +101,8 @@ export function PoolManageDialog({
     pool: null,
   });
   const [deleteTarget, setDeleteTarget] = useState<AccountPool | null>(null);
+  const [disableTarget, setDisableTarget] = useState<AccountPool | null>(null);
+  const [modelOnly, setModelOnly] = useState(true);
 
   const invalidatePoolViews = () => {
     queryClient.invalidateQueries({ queryKey: ["admin", "pools"] });
@@ -108,14 +111,50 @@ export function PoolManageDialog({
   };
 
   const togglePool = useMutation({
-    mutationFn: ({ id, disabled }: { id: string; disabled: boolean }) =>
-      apiPatch(`/pools/${id}`, { disabled }),
+    mutationFn: ({
+      id,
+      disabled,
+      disableMode,
+    }: {
+      id: string;
+      disabled: boolean;
+      disableMode?: "checkin_only" | "full";
+    }) =>
+      apiPatch(
+        `/pools/${id}`,
+        disabled ? { disabled: true, disable_mode: disableMode ?? "checkin_only" } : { disabled: false },
+      ),
     onSuccess: (_data, vars) => {
-      toast.success(vars.disabled ? "号池已停用" : "号池已启用");
+      toast.success(
+        !vars.disabled
+          ? "号池已启用"
+          : vars.disableMode === "full"
+            ? "号池已完整停用"
+            : "号池已停用，池内账号仅签到",
+      );
       invalidatePoolViews();
     },
     onError: (error) => toast.error(errorMessage(error)),
   });
+
+  const reorderPools = useMutation({
+    mutationFn: (ids: string[]) => apiPost("/pools/order", { ids }),
+    onSuccess: () => invalidatePoolViews(),
+    onError: (error) => {
+      toast.error(errorMessage(error));
+      invalidatePoolViews();
+    },
+  });
+
+  // movePool 把指定号池与相邻号池交换位置后写回后端顺序。
+  const movePool = (id: string, delta: number) => {
+    const ids = pools.map((pool) => pool.id);
+    const from = ids.indexOf(id);
+    const to = from + delta;
+    if (from < 0 || to < 0 || to >= ids.length) return;
+    [ids[from], ids[to]] = [ids[to], ids[from]];
+    reorderPools.mutate(ids);
+  };
 
   const deletePool = useMutation({
     mutationFn: (id: string) => apiDelete(`/pools/${id}`),
@@ -153,6 +192,7 @@ export function PoolManageDialog({
       total: accounts.length,
       stats: totalStats,
       disabled: false,
+      disableMode: "checkin_only",
       pseudo: true,
       pool: null,
     };
@@ -164,6 +204,7 @@ export function PoolManageDialog({
       total: loose.length,
       stats: looseStats,
       disabled: false,
+      disableMode: "checkin_only",
       pseudo: true,
       pool: null,
     };
@@ -175,23 +216,34 @@ export function PoolManageDialog({
       total: pool.account_count || 0,
       stats: poolStats.get(pool.id),
       disabled: Boolean(pool.disabled),
+      disableMode: pool.disable_mode === "full" ? "full" : "checkin_only",
       pseudo: false,
       pool,
     }));
     return [all, ungrouped, ...real];
   }, [accounts.length, loose.length, looseStats, pools, poolStats, totalStats]);
 
+  // 只要有二级弹窗打开着，父弹窗就不响应点到外面/Esc 关闭
+  const nestedOpen = editor.open || disableTarget !== null || deleteTarget !== null;
+
   return (
-    <>
-      <Dialog open={open} onOpenChange={onOpenChange}>
-        <DialogContent className="flex h-[min(620px,84vh)] max-h-none w-[min(1080px,94vw)] max-w-none flex-col gap-4 overflow-hidden">
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent
+        className="flex h-[min(620px,84vh)] max-h-none w-[min(1080px,94vw)] max-w-none flex-col gap-4 overflow-hidden"
+        onPointerDownOutside={(event) => {
+          if (nestedOpen) event.preventDefault();
+        }}
+        onEscapeKeyDown={(event) => {
+          if (nestedOpen) event.preventDefault();
+        }}
+      >
           <DialogHeader className="shrink-0">
             <DialogTitle className="flex items-center gap-2">
               <Layers className="h-4 w-4 text-accent" aria-hidden />
               号池管理
             </DialogTitle>
             <DialogDescription>
-              按号池给账号分组：支持新增、重命名、停用/启用与删除；停用后池内账号不再参与模型请求。「全部账号」「未分组」为固定项，不可修改。
+              按号池给账号分组：支持新增、重命名、排序、停用/启用与删除；停用可选「仅签到停用」（池内账号显示为正常·仅签到、继续签到）或「完整停用」（不参与模型请求也不签到）。「全部账号」「未分组」为固定项，不可修改。
             </DialogDescription>
           </DialogHeader>
 
@@ -210,15 +262,15 @@ export function PoolManageDialog({
               <TableHeader className="sticky top-0 z-10 bg-card">
                 <TableRow>
                   {[
-                    { label: "号池", width: "13%" },
+                    { label: "号池", width: "11%" },
                     { label: "备注", width: "11%" },
                     { label: "账号（正常/全部）", width: "11%" },
                     { label: "绑定密钥", width: "8%" },
                     { label: "积分合计", width: "12%" },
                     { label: "今日消耗", width: "11%" },
-                    { label: "临期积分", width: "18%" },
-                    { label: "状态", width: "8%" },
-                    { label: "操作", width: "8%" },
+                    { label: "临期积分", width: "14%" },
+                    { label: "状态", width: "10%" },
+                    { label: "操作", width: "12%" },
                   ].map((column) => (
                     <TableHead
                       key={column.label}
@@ -233,6 +285,9 @@ export function PoolManageDialog({
               <TableBody>
                 {rows.map((row) => {
                   const expiring = expiringSummary(row.stats);
+                  const poolIndex = row.pseudo
+                    ? -1
+                    : pools.findIndex((pool) => pool.id === row.id);
                   return (
                     <TableRow key={row.id}>
                       <TableCell
@@ -285,24 +340,56 @@ export function PoolManageDialog({
                           <span className="inline-flex items-center justify-center gap-2">
                             <Switch
                               checked={!row.disabled}
-                              onCheckedChange={(checked) =>
-                                togglePool.mutate({ id: row.id, disabled: !checked })
-                              }
+                              onCheckedChange={(checked) => {
+                                if (checked) {
+                                  togglePool.mutate({ id: row.id, disabled: false });
+                                  return;
+                                }
+                                if (row.pool) {
+                                  setModelOnly(true);
+                                  setDisableTarget(row.pool);
+                                }
+                              }}
                               aria-label={`${row.disabled ? "启用" : "停用"}号池 ${row.name}`}
                             />
                             <span
                               className={cn(
-                                "text-xs",
+                                "text-xs whitespace-nowrap",
                                 row.disabled ? "text-danger" : "text-muted",
                               )}
                             >
-                              {row.disabled ? "停用" : "启用"}
+                              {row.disabled
+                                ? row.disableMode === "full"
+                                  ? "完整停用"
+                                  : "仅签到停用"
+                                : "启用"}
                             </span>
                           </span>
                         )}
                       </TableCell>
                       <TableCell>
                         <div className="flex items-center justify-center gap-1">
+                          <IconAction
+                            label={row.pseudo ? "固定号池不可排序" : "上移号池"}
+                            disabled={
+                              row.pseudo || poolIndex <= 0 || reorderPools.isPending
+                            }
+                            onClick={() => movePool(row.id, -1)}
+                          >
+                            <ArrowUp className="h-4 w-4" />
+                          </IconAction>
+                          <IconAction
+                            label={row.pseudo ? "固定号池不可排序" : "下移号池"}
+                            disabled={
+                              row.pseudo ||
+                              poolIndex < 0 ||
+                              poolIndex >= pools.length - 1 ||
+                              reorderPools.isPending
+                            }
+                            onClick={() => movePool(row.id, 1)}
+                          >
+                            <ArrowDown className="h-4 w-4" />
+                          </IconAction>
                           <IconAction
                             label={row.pseudo ? "固定号池不可重命名" : "重命名号池"}
                             disabled={row.pseudo}
@@ -338,10 +425,8 @@ export function PoolManageDialog({
               关闭
             </Button>
           </DialogFooter>
-        </DialogContent>
-      </Dialog>
-
-      <PoolEditorDialog
+        {/* 嵌套弹窗要渲染在父弹窗内容里面，否则父弹窗会把焦点移动当成点到外面而关闭 */}
+        <PoolEditorDialog
         open={editor.open}
         pool={editor.pool}
         onClose={() => setEditor({ open: false, pool: null })}
@@ -350,6 +435,55 @@ export function PoolManageDialog({
           invalidatePoolViews();
         }}
       />
+
+      <Dialog
+        open={disableTarget !== null}
+        onOpenChange={(next) => {
+          if (!next) setDisableTarget(null);
+        }}
+      >
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>停用号池</DialogTitle>
+            <DialogDescription>
+              停用「{disableTarget?.name ?? ""}」后池内账号不再参与模型请求。
+            </DialogDescription>
+          </DialogHeader>
+          <div className="flex items-start justify-between gap-4 rounded-tile border border-border bg-canvas px-3 py-2.5">
+            <div className="min-w-0">
+              <p className="text-13 text-ink">仅停用账号模型请求</p>
+              <p className="mt-0.5 text-xs text-muted">
+                开启后仅停模型请求，签到照常（显示为「正常·仅签到」）；关闭则完整停用，账号也不签到。
+              </p>
+            </div>
+            <Switch
+              checked={modelOnly}
+              onCheckedChange={setModelOnly}
+              aria-label="仅停用账号模型请求"
+            />
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setDisableTarget(null)}>
+              取消
+            </Button>
+            <Button
+              variant="danger"
+              disabled={togglePool.isPending}
+              onClick={() => {
+                if (!disableTarget) return;
+                togglePool.mutate({
+                  id: disableTarget.id,
+                  disabled: true,
+                  disableMode: modelOnly ? "checkin_only" : "full",
+                });
+                setDisableTarget(null);
+              }}
+            >
+              停用
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       <ConfirmDialog
         open={deleteTarget !== null}
@@ -365,7 +499,8 @@ export function PoolManageDialog({
           if (deleteTarget) deletePool.mutate(deleteTarget.id);
         }}
       />
-    </>
+      </DialogContent>
+    </Dialog>
   );
 }
 
